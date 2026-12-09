@@ -449,6 +449,19 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         )
     }
 
+    fun updateFirmwareChunkSize(bytes: Int) {
+        val clamped = bytes.coerceIn(4, Mt7601uProtocol.MCU_FW_URB_MAX_PAYLOAD) and 3.inv()
+        _uiState.update {
+            it.copy(firmwareState = it.firmwareState.copy(chunkPayloadBytes = clamped))
+        }
+        val tag = if (clamped == Mt7601uProtocol.MCU_FW_URB_MAX_PAYLOAD) {
+            "mcu.c default MCU_FW_URB_MAX_PAYLOAD"
+        } else {
+            "UNSURE test size <= MCU_FW_URB_MAX_PAYLOAD"
+        }
+        appendLog(LogLevel.INFO, "Selected FW chunk payload: $clamped B (0x%04X) [$tag]".format(clamped))
+    }
+
     fun importFirmwareFromUri(uri: Uri) {
         appendLog(LogLevel.STEP, "Importing mt7601u.bin from file picker...", uri.toString())
         viewModelScope.launch {
@@ -589,6 +602,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         fw: Mt7601uFirmwareImage,
     ) {
         val summary = device.toSummary(true)
+        val maxChunkPayload = _uiState.value.firmwareState.chunkPayloadBytes
+            .coerceIn(4, Mt7601uProtocol.MCU_FW_URB_MAX_PAYLOAD) and 3.inv()
         _uiState.update {
             it.copy(
                 phase = SwitchPhase.UploadingFirmware(summary),
@@ -851,11 +866,23 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         return@withContext
                     }
 
+                    // Pre-upload diagnostic read-only snapshot (verified regs from regs.h/mcu.h)
+                    readMt7601uRegister(connection, "PRE_DMA MT_MCU_COM_REG1", Mt7601uProtocol.MT_MCU_COM_REG1)
+                    readMt7601uRegister(connection, "PRE_DMA MT_FCE_DMA_ADDR", Mt7601uProtocol.MT_FCE_DMA_ADDR)
+                    readMt7601uRegister(connection, "PRE_DMA MT_FCE_DMA_LEN", Mt7601uProtocol.MT_FCE_DMA_LEN)
+                    readMt7601uRegister(connection, "PRE_DMA MT_TX_CPU_FROM_FCE_CPU_DESC_IDX", Mt7601uProtocol.MT_TX_CPU_FROM_FCE_CPU_DESC_IDX)
+
+                    val chunkSizeNote = if (maxChunkPayload == Mt7601uProtocol.MCU_FW_URB_MAX_PAYLOAD) {
+                        "chunkMax=$maxChunkPayload B (0x%04X, verbatim mcu.c MCU_FW_URB_MAX_PAYLOAD)".format(maxChunkPayload)
+                    } else {
+                        "UNSURE chunkMax=$maxChunkPayload B (0x%04X, mcu.c max=0x3800)".format(maxChunkPayload)
+                    }
+
                     // Line 391: mt7601u_upload_firmware(dev, fw) -> ILM to 0x40 & DLM to 0x80000
                     appendLog(
                         LogLevel.STEP,
                         "Step 3.4: Uploading ILM (${fw.ilmBody.size} B -> 0x40) & DLM (${fw.dlmBody.size} B -> 0x80000)",
-                        "TXD from dma.h: MT_TXD_INFO_TYPE=DMA_PACKET(0), MT_TXD_INFO_D_PORT=CPU_TX_PORT(2)",
+                        "TXD from dma.h: MT_TXD_INFO_TYPE=DMA_PACKET(0), MT_TXD_INFO_D_PORT=CPU_TX_PORT(2) | $chunkSizeNote",
                     )
 
                     val ilmOk = uploadFirmwareSegment(
@@ -864,6 +891,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         segmentName = "ILM",
                         data = fw.ilmBody,
                         baseDstAddr = Mt7601uProtocol.MT_MCU_IVB_SIZE,
+                        maxChunkPayload = maxChunkPayload,
                     )
                     if (!ilmOk) return@withContext
 
@@ -873,6 +901,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         segmentName = "DLM",
                         data = fw.dlmBody,
                         baseDstAddr = Mt7601uProtocol.MT_MCU_DLM_OFFSET,
+                        maxChunkPayload = maxChunkPayload,
                     )
                     if (!dlmOk) return@withContext
 
@@ -978,12 +1007,13 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         segmentName: String,
         data: ByteArray,
         baseDstAddr: Int,
+        maxChunkPayload: Int,
     ): Boolean {
         var offset = 0
         var chunkIndex = 0
         while (offset < data.size) {
             chunkIndex++
-            val chunkLen = minOf(Mt7601uProtocol.MCU_FW_URB_MAX_PAYLOAD, data.size - offset)
+            val chunkLen = minOf(maxChunkPayload, data.size - offset)
             val chunk = data.copyOfRange(offset, offset + chunkLen)
             val dstAddr = baseDstAddr + offset
             val lenAligned = Mt7601uProtocol.roundUp4(chunkLen)
@@ -1106,6 +1136,14 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     "MCU did not acknowledge chunk within ${Mt7601uProtocol.MCU_POLL_TIMEOUT_MS}ms.",
                 )
                 return false
+            }
+
+            if (chunkIndex == 1 && segmentName == "ILM") {
+                readMt7601uRegister(
+                    connection = connection,
+                    registerName = "POST_CHUNK1 MT_FCE_DMA_LEN",
+                    offset = Mt7601uProtocol.MT_FCE_DMA_LEN,
+                )
             }
 
             offset += chunkLen

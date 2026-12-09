@@ -101,6 +101,7 @@ data class FirmwareUiState(
     val cachedFirmware: CachedFirmwareState? = null,
     val firmwareRunning: Boolean? = null,
     val lastComReg0Value: Int? = null,
+    val chunkPayloadBytes: Int = Mt7601uProtocol.DEFAULT_FW_CHUNK_SIZE,
     val statusNote: String? = null,
 )
 

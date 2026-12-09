@@ -139,6 +139,7 @@ fun UsbSwitcherScreen(
     onDownloadFirmware: () -> Unit,
     onDeleteCachedFirmware: () -> Unit,
     onImportFirmwareFromUri: (Uri) -> Unit,
+    onUpdateFirmwareChunkSize: (Int) -> Unit,
     onUploadFirmware: () -> Unit,
     onCheckFirmwareRunning: () -> Unit,
     onClearLogs: () -> Unit,
@@ -309,6 +310,7 @@ fun UsbSwitcherScreen(
                             onDownloadFirmware = onDownloadFirmware,
                             onDeleteCachedFirmware = onDeleteCachedFirmware,
                             onPickFirmwareFile = { firmwarePickerLauncher.launch(arrayOf("*/*")) },
+                            onUpdateFirmwareChunkSize = onUpdateFirmwareChunkSize,
                             onUploadFirmware = onUploadFirmware,
                             onCheckFirmwareRunning = onCheckFirmwareRunning,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
@@ -359,6 +361,7 @@ fun UsbSwitcherScreen(
                             onDownloadFirmware = onDownloadFirmware,
                             onDeleteCachedFirmware = onDeleteCachedFirmware,
                             onPickFirmwareFile = { firmwarePickerLauncher.launch(arrayOf("*/*")) },
+                            onUpdateFirmwareChunkSize = onUpdateFirmwareChunkSize,
                             onUploadFirmware = onUploadFirmware,
                             onCheckFirmwareRunning = onCheckFirmwareRunning,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
@@ -400,6 +403,7 @@ private fun ControlPaneContent(
     onDownloadFirmware: () -> Unit,
     onDeleteCachedFirmware: () -> Unit,
     onPickFirmwareFile: () -> Unit,
+    onUpdateFirmwareChunkSize: (Int) -> Unit,
     onUploadFirmware: () -> Unit,
     onCheckFirmwareRunning: () -> Unit,
     onDownloadUpdate: () -> Unit,
@@ -452,6 +456,7 @@ private fun ControlPaneContent(
         onDownload = onDownloadFirmware,
         onDeleteCached = onDeleteCachedFirmware,
         onPickFile = onPickFirmwareFile,
+        onUpdateChunkSize = onUpdateFirmwareChunkSize,
         onUpload = onUploadFirmware,
         onCheckRunning = onCheckFirmwareRunning,
     )
@@ -1104,6 +1109,7 @@ private fun Mt7601uFirmwareCard(
     onDownload: () -> Unit,
     onDeleteCached: () -> Unit,
     onPickFile: () -> Unit,
+    onUpdateChunkSize: (Int) -> Unit,
     onUpload: () -> Unit,
     onCheckRunning: () -> Unit,
 ) {
@@ -1315,6 +1321,40 @@ private fun Mt7601uFirmwareCard(
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = "DMA chunk payload (mcu.c max 0x3800 = 14336 B)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Mt7601uProtocol.FW_CHUNK_SIZE_OPTIONS.forEach { sizeBytes ->
+                        val label = if (sizeBytes == Mt7601uProtocol.MCU_FW_URB_MAX_PAYLOAD) {
+                            "${sizeBytes}B (0x3800)"
+                        } else {
+                            "${sizeBytes / 1024}KB (UNSURE)"
+                        }
+                        FilterChip(
+                            selected = firmwareState.chunkPayloadBytes == sizeBytes,
+                            onClick = { onUpdateChunkSize(sizeBytes) },
+                            enabled = !isBusyAny,
+                            label = {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                            },
+                            modifier = Modifier.testTag("fw_chunk_${sizeBytes}_chip"),
+                        )
+                    }
+                }
             }
 
             Row(

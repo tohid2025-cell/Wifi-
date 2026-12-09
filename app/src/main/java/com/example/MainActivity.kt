@@ -40,6 +40,7 @@ class MainActivity : ComponentActivity() {
                     onDownloadFirmware = viewModel::downloadFirmwareFromUrl,
                     onDeleteCachedFirmware = viewModel::deleteCachedFirmware,
                     onImportFirmwareFromUri = viewModel::importFirmwareFromUri,
+                    onUpdateFirmwareChunkSize = viewModel::updateFirmwareChunkSize,
                     onUploadFirmware = viewModel::uploadFirmwareToMt7601u,
                     onCheckFirmwareRunning = viewModel::checkFirmwareRunningStatus,
                     onClearLogs = viewModel::clearLogs,

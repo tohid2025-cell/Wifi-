@@ -54,6 +54,8 @@ class Mt7601uProtocolTest {
         assertEquals(5L, Mt7601uProtocol.MT_VEND_RETRY_DELAY_MS)
         assertEquals(2, Mt7601uProtocol.CPU_TX_PORT)
         assertEquals(0, Mt7601uProtocol.DMA_PACKET)
+        assertEquals(0x3800, Mt7601uProtocol.MCU_FW_URB_MAX_PAYLOAD)
+        assertEquals(0x1000, Mt7601uProtocol.DEFAULT_FW_CHUNK_SIZE)
     }
 
     @Test

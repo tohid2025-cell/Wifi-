@@ -81,6 +81,8 @@ object Mt7601uProtocol {
     const val MT_MCU_IVB_SIZE = 0x40 // 64 bytes (mcu.h)
     const val MT_MCU_DLM_OFFSET = 0x80000 // mcu.h
     const val MCU_FW_URB_MAX_PAYLOAD = 0x3800 // 14,336 bytes (mcu.c)
+    const val DEFAULT_FW_CHUNK_SIZE = 0x1000 // 4,096 bytes (UNSURE Android OTG <= 0x3800 test size)
+    val FW_CHUNK_SIZE_OPTIONS = listOf(0x0800, 0x1000, 0x2000, MCU_FW_URB_MAX_PAYLOAD)
     const val MT_DMA_HDR_LEN = 4 // dma.h
 
     // Verified from dma.h: enum mt76_msg_port -> WLAN_PORT=0, CPU_RX_PORT=1, CPU_TX_PORT=2
