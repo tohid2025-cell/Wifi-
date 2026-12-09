@@ -42,6 +42,16 @@ object Mt7601uFirmwareStorage {
         return File(dir, FIRMWARE_FILE_NAME)
     }
 
+    fun deleteCachedFirmware(context: Context): Boolean {
+        val file = getFirmwareFile(context)
+        val deleted = if (file.exists()) file.delete() else false
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_FIRMWARE_SOURCE)
+            .apply()
+        return deleted
+    }
+
     fun loadCachedFirmware(context: Context): Result<CachedFirmwareState>? {
         val file = getFirmwareFile(context)
         if (!file.exists()) return null

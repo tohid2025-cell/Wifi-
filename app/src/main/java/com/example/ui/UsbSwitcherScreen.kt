@@ -43,6 +43,7 @@ import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
@@ -136,6 +137,7 @@ fun UsbSwitcherScreen(
     onUpdateFirmwareUrl: (String) -> Unit,
     onResetFirmwareUrl: () -> Unit,
     onDownloadFirmware: () -> Unit,
+    onDeleteCachedFirmware: () -> Unit,
     onImportFirmwareFromUri: (Uri) -> Unit,
     onUploadFirmware: () -> Unit,
     onCheckFirmwareRunning: () -> Unit,
@@ -305,6 +307,7 @@ fun UsbSwitcherScreen(
                             onUpdateFirmwareUrl = onUpdateFirmwareUrl,
                             onResetFirmwareUrl = onResetFirmwareUrl,
                             onDownloadFirmware = onDownloadFirmware,
+                            onDeleteCachedFirmware = onDeleteCachedFirmware,
                             onPickFirmwareFile = { firmwarePickerLauncher.launch(arrayOf("*/*")) },
                             onUploadFirmware = onUploadFirmware,
                             onCheckFirmwareRunning = onCheckFirmwareRunning,
@@ -354,6 +357,7 @@ fun UsbSwitcherScreen(
                             onUpdateFirmwareUrl = onUpdateFirmwareUrl,
                             onResetFirmwareUrl = onResetFirmwareUrl,
                             onDownloadFirmware = onDownloadFirmware,
+                            onDeleteCachedFirmware = onDeleteCachedFirmware,
                             onPickFirmwareFile = { firmwarePickerLauncher.launch(arrayOf("*/*")) },
                             onUploadFirmware = onUploadFirmware,
                             onCheckFirmwareRunning = onCheckFirmwareRunning,
@@ -394,6 +398,7 @@ private fun ControlPaneContent(
     onUpdateFirmwareUrl: (String) -> Unit,
     onResetFirmwareUrl: () -> Unit,
     onDownloadFirmware: () -> Unit,
+    onDeleteCachedFirmware: () -> Unit,
     onPickFirmwareFile: () -> Unit,
     onUploadFirmware: () -> Unit,
     onCheckFirmwareRunning: () -> Unit,
@@ -445,6 +450,7 @@ private fun ControlPaneContent(
         onUpdateUrl = onUpdateFirmwareUrl,
         onResetUrl = onResetFirmwareUrl,
         onDownload = onDownloadFirmware,
+        onDeleteCached = onDeleteCachedFirmware,
         onPickFile = onPickFirmwareFile,
         onUpload = onUploadFirmware,
         onCheckRunning = onCheckFirmwareRunning,
@@ -1096,6 +1102,7 @@ private fun Mt7601uFirmwareCard(
     onUpdateUrl: (String) -> Unit,
     onResetUrl: () -> Unit,
     onDownload: () -> Unit,
+    onDeleteCached: () -> Unit,
     onPickFile: () -> Unit,
     onUpload: () -> Unit,
     onCheckRunning: () -> Unit,
@@ -1256,11 +1263,32 @@ private fun Mt7601uFirmwareCard(
                         modifier = Modifier.padding(10.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        Text(
-                            text = "Cached: ${cached.image.totalSize} bytes (ILM=${cached.image.ilmLen} B, DLM=${cached.image.dlmLen} B)",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.tertiary,
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "Cached: ${cached.image.totalSize} bytes (ILM=${cached.image.ilmLen} B, DLM=${cached.image.dlmLen} B)",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.tertiary,
+                                modifier = Modifier.weight(1f),
+                            )
+                            IconButton(
+                                onClick = onDeleteCached,
+                                enabled = !isBusyAny,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("delete_cached_firmware_button"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.DeleteOutline,
+                                    contentDescription = stringResource(R.string.action_delete_cached_firmware),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
                         Text(
                             text = "fw_ver=0x%04X · build_ver=0x%04X · build_time='%s'".format(
                                 cached.image.fwVer,

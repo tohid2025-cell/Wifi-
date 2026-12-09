@@ -12,40 +12,53 @@ object Mt7601uProtocol {
     // enum mt_vendor_req (drivers/net/wireless/mediatek/mt7601u/usb.h)
     const val MT_VEND_DEV_MODE = 0x01
     const val MT_VEND_WRITE = 0x02
-    const val MT_VEND_POWER_ON = 0x04
-    const val MT_VEND_MULTI_WRITE = 0x06
     const val MT_VEND_MULTI_READ = 0x07
-    const val MT_VEND_READ_EEPROM = 0x09
     const val MT_VEND_WRITE_FCE = 0x42
-    const val MT_VEND_WRITE_CFG = 0x46
-    const val MT_VEND_READ_CFG = 0x47
 
-    // MT_VEND_DEV_MODE wValue constants (usb.h / mcu.c)
+    // MT_VEND_DEV_MODE wValue constants (usb.h & mcu.c)
     const val MT_VEND_DEV_MODE_RESET = 0x0001
     const val MT_VEND_DEV_MODE_IVB = 0x0012
 
-    // USB bmRequestType values (direction | USB_TYPE_VENDOR (0x40) | USB_RECIP_DEVICE (0x00))
+    // USB bmRequestType values (usb.c: direction | USB_TYPE_VENDOR | USB_RECIP_DEVICE)
     const val BM_REQUEST_TYPE_VENDOR_IN = 0xC0
     const val BM_REQUEST_TYPE_VENDOR_OUT = 0x40
 
-    // Register offsets (drivers/net/wireless/mediatek/mt7601u/regs.h & mcu.c)
+    // Register offsets verbatim from regs.h, mcu.h, and mcu.c
     const val MT_ASIC_VERSION = 0x0000
+    const val MT_CMB_CTRL = 0x0020
+    const val MT_WLAN_FUN_CTRL = 0x0080
     const val MT_FCE_DMA_ADDR = 0x0230
     const val MT_FCE_DMA_LEN = 0x0234
     const val MT_USB_DMA_CFG = 0x0238
+    const val MT_PBF_SYS_CTRL = 0x0400
     const val MT_PBF_CFG = 0x0404
     const val MT_MCU_COM_REG0 = 0x0730
     const val MT_MCU_COM_REG1 = 0x0734
     const val MT_FCE_PSE_CTRL = 0x0800
+    const val MT_TX_CPU_FROM_FCE_BASE_PTR = 0x09A0
+    const val MT_TX_CPU_FROM_FCE_MAX_COUNT = 0x09A4
     const val MT_TX_CPU_FROM_FCE_CPU_DESC_IDX = 0x09A8
+    const val MT_FCE_PDMA_GLOBAL_CONF = 0x09C4
+    const val MT_FCE_SKIP_FS = 0x0A6C
     const val MT_MAC_CSR0 = 0x1000
 
-    // Unnamed magic register writes in mcu.c mt7601u_load_firmware() (copied verbatim from Linux driver)
+    // MT_CMB_CTRL bits (regs.h)
+    const val MT_CMB_CTRL_XTAL_RDY = 1 shl 22
+    const val MT_CMB_CTRL_PLL_LD = 1 shl 23
+
+    // MT_WLAN_FUN_CTRL bits (regs.h)
+    const val MT_WLAN_FUN_CTRL_WLAN_EN = 1 shl 0
+    const val MT_WLAN_FUN_CTRL_WLAN_CLK_EN = 1 shl 1
+
+    // Literal register addresses & values written in mcu.c mt7601u_load_firmware()
     const val MT_MCU_INIT_REG_094C = 0x094C
     const val MT_MCU_INIT_REG_0A44 = 0x0A44
-    const val MT_MCU_INIT_REG_0230_VAL = 0x00084210 // written to 0x0230 right after reset
-    const val MT_MCU_INIT_REG_0400 = 0x0400
-    const val MT_MCU_INIT_REG_0400_VAL = 0x00080C00
+    const val MT_FCE_DMA_ADDR_INIT_VAL = 0x00084210 // mcu.c: mt7601u_wr(dev, 0x230, 0x84210)
+    const val MT_PBF_SYS_CTRL_INIT_VAL = 0x00080C00 // mcu.c: mt7601u_wr(dev, 0x400, 0x80c00)
+    const val MT_TX_CPU_FROM_FCE_BASE_PTR_VAL = 0x00400230 // mcu.c
+    const val MT_TX_CPU_FROM_FCE_MAX_COUNT_VAL = 1         // mcu.c
+    const val MT_FCE_PDMA_GLOBAL_CONF_VAL = 0x44           // mcu.c
+    const val MT_FCE_SKIP_FS_VAL = 3                       // mcu.c
 
     // MT_PBF_CFG TX queue enable bits (regs.h)
     const val MT_PBF_CFG_TX0Q_EN = 1 shl 0
@@ -60,28 +73,28 @@ object Mt7601uProtocol {
     const val MT_USB_DMA_CFG_RX_BULK_EN = 1 shl 22  // BIT(22) = 0x00400000
     const val MT_USB_DMA_CFG_TX_BULK_EN = 1 shl 23  // BIT(23) = 0x00800000
 
-    // MT_MCU_COM_REG1 handshake bit (mcu.c)
+    // MT_MCU_COM_REG1 handshake bit (mcu.c: mt76_poll_msec(dev, MT_MCU_COM_REG1, BIT(31), BIT(31), 500))
     const val MT_MCU_COM_REG1_FW_READY_BIT = 1 shl 31 // BIT(31) = 0x80000000
 
     // Firmware layout & DMA transfer constants (mcu.h / mcu.c / dma.h)
-    const val MT_FW_HEADER_SIZE = 32
-    const val MT_MCU_IVB_SIZE = 0x40 // 64 bytes
-    const val MT_MCU_DLM_OFFSET = 0x80000
-    const val MCU_FW_URB_MAX_PAYLOAD = 0x3800 // 14,336 bytes
-    const val MT_DMA_HDR_LEN = 4
+    const val MT_FW_HEADER_SIZE = 32 // sizeof(struct mt76_fw_header)
+    const val MT_MCU_IVB_SIZE = 0x40 // 64 bytes (mcu.h)
+    const val MT_MCU_DLM_OFFSET = 0x80000 // mcu.h
+    const val MCU_FW_URB_MAX_PAYLOAD = 0x3800 // 14,336 bytes (mcu.c)
+    const val MT_DMA_HDR_LEN = 4 // dma.h
 
-    // NOTE: In dma.h, enum dma_msg_port orders:
-    // WLAN_PORT=0, CPU_RX_PORT=1, CPU_TX_PORT=2, HOST_PORT=3, VIRTUAL_CPU_RX_PORT=4, VIRTUAL_CPU_TX_PORT=5.
-    // Some Ralink/mt7601u references list CPU_TX_PORT=5; verify against live chip response if upload stalls.
+    // Verified from dma.h: enum mt76_msg_port -> WLAN_PORT=0, CPU_RX_PORT=1, CPU_TX_PORT=2
     const val CPU_TX_PORT = 2
 
-    // NOTE: In dma.h, enum mt76_info_type orders DMA_PACKET=0, DMA_COMMAND=1.
+    // Verified from dma.h: enum mt76_info_type -> DMA_PACKET=0, DMA_COMMAND=1
     const val DMA_PACKET = 0
 
-    // mt7601u_vendor_request parameters
+    // mt7601u_vendor_request & polling parameters (usb.h / usb.c / mcu.c / init.c)
     const val MT_VEND_BUF_SIZE = 4 // sizeof(__le32)
     const val MT_VEND_REQ_MAX_RETRY = 10
-    const val MT_VEND_REQ_TOUT_MS = 500
+    const val MT_VEND_REQ_TOUT_MS = 300
+    const val MT_VEND_RETRY_DELAY_MS = 5L // usb.c: msleep(5)
+    const val MCU_FW_URB_TIMEOUT_MS = 1000 // mcu.c: wait_for_completion_timeout(..., 1000ms)
     const val MCU_POLL_TIMEOUT_MS = 500L
     const val FIRMWARE_RUNNING_POLL_ATTEMPTS = 100
     const val FIRMWARE_RUNNING_POLL_INTERVAL_MS = 10L

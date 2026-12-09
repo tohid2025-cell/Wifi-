@@ -41,7 +41,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
     companion object {
         private const val ACTION_USB_PERMISSION = "com.example.usb.ACTION_USB_PERMISSION"
-        private const val MAX_LOG_ENTRIES = 1200
+        private const val MAX_LOG_ENTRIES = 2500
     }
 
     private val appContext: Context = application.applicationContext
@@ -366,6 +366,25 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         val url = _uiState.value.firmwareState.downloadUrl.trim()
         if (_uiState.value.firmwareState.isDownloading) return
 
+        // Keep downloaded firmware in app private storage and only download again if missing
+        val existing = Mt7601uFirmwareStorage.loadCachedFirmware(appContext)?.getOrNull()
+        if (existing != null) {
+            _uiState.update {
+                it.copy(
+                    firmwareState = it.firmwareState.copy(
+                        cachedFirmware = existing,
+                        statusNote = "Kept existing file (${existing.image.totalSize} B) in app storage",
+                    ),
+                )
+            }
+            appendLog(
+                LogLevel.INFO,
+                "Firmware file already in private storage (${existing.image.totalSize} bytes) — keeping without re-download",
+                formatFirmwareSummary(existing),
+            )
+            return
+        }
+
         _uiState.update {
             it.copy(
                 firmwareState = it.firmwareState.copy(
@@ -374,7 +393,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 ),
             )
         }
-        appendLog(LogLevel.STEP, "Downloading mt7601u.bin at runtime...", url)
+        appendLog(LogLevel.STEP, "Firmware missing in storage — downloading mt7601u.bin...", url)
 
         viewModelScope.launch {
             val result = Mt7601uFirmwareStorage.downloadFirmware(appContext, url)
@@ -410,6 +429,24 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 )
             }
         }
+    }
+
+    fun deleteCachedFirmware() {
+        val deleted = Mt7601uFirmwareStorage.deleteCachedFirmware(appContext)
+        _uiState.update {
+            it.copy(
+                firmwareState = it.firmwareState.copy(
+                    cachedFirmware = null,
+                    firmwareRunning = null,
+                    lastComReg0Value = null,
+                    statusNote = if (deleted) "Deleted cached mt7601u.bin" else "No cached file to delete",
+                ),
+            )
+        }
+        appendLog(
+            LogLevel.INFO,
+            if (deleted) "Removed cached mt7601u.bin from private storage" else "No cached mt7601u.bin found",
+        )
     }
 
     fun importFirmwareFromUri(uri: Uri) {
@@ -602,23 +639,94 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     }
                     claimedInterface = intf0
 
-                    // Following drivers/net/wireless/mediatek/mt7601u/mcu.c: mt7601u_load_firmware()
+                    // Following init.c: mt7601u_init_hardware() -> mt7601u_chip_onoff(dev, true, false) -> mt7601u_wait_asic_ready()
                     appendLog(
                         LogLevel.STEP,
-                        "Step 3.2: Checking firmware_running() & preparing FCE/PBF/USB DMA (mt7601u_load_firmware)",
+                        "Step 3.2: Hardware power-on (init.c: mt7601u_chip_onoff(true, false) & wait_asic_ready)",
                     )
 
-                    // 1) if (firmware_running(dev)) return 0
+                    val macPre = readMt7601uRegister(connection, "MT_MAC_CSR0", Mt7601uProtocol.MT_MAC_CSR0)
+                    if (macPre.decodedValue == null || macPre.decodedValue == 0 || macPre.decodedValue == -1) {
+                        failFirmwareUpload("MT_MAC_CSR0 not ready (${macPre.valueHex()})", macPre.error)
+                        return@withContext
+                    }
+
+                    // mt7601u_chip_onoff(dev, true, false):
+                    // val = mt7601u_rr(dev, MT_WLAN_FUN_CTRL); mt7601u_wr(dev, MT_WLAN_FUN_CTRL, val); udelay(20);
+                    val funCtrlRead = readMt7601uRegister(connection, "MT_WLAN_FUN_CTRL", Mt7601uProtocol.MT_WLAN_FUN_CTRL)
+                    val funCtrlInitial = funCtrlRead.decodedValue
+                    if (funCtrlInitial == null) {
+                        failFirmwareUpload("Failed reading MT_WLAN_FUN_CTRL (0x0080)", funCtrlRead.error)
+                        return@withContext
+                    }
+                    if (!writeMt7601uReg32(connection, "MT_WLAN_FUN_CTRL", Mt7601uProtocol.MT_WLAN_FUN_CTRL, funCtrlInitial)) {
+                        failFirmwareUpload("Failed writing MT_WLAN_FUN_CTRL (0x0080)", null)
+                        return@withContext
+                    }
+                    delay(1)
+
+                    // mt7601u_set_wlan_state(dev, val, true): enable WLAN_EN | WLAN_CLK_EN
+                    val funCtrlEnabled = funCtrlInitial or
+                        Mt7601uProtocol.MT_WLAN_FUN_CTRL_WLAN_EN or
+                        Mt7601uProtocol.MT_WLAN_FUN_CTRL_WLAN_CLK_EN
+                    if (!writeMt7601uReg32(connection, "MT_WLAN_FUN_CTRL (+WLAN_EN|CLK_EN)", Mt7601uProtocol.MT_WLAN_FUN_CTRL, funCtrlEnabled)) {
+                        failFirmwareUpload("Failed enabling WLAN clock/power in MT_WLAN_FUN_CTRL", null)
+                        return@withContext
+                    }
+                    delay(1)
+
+                    var xtalPllReady = false
+                    for (attempt in 1..200) {
+                        val cmb = readMt7601uRegister(
+                            connection,
+                            "MT_CMB_CTRL (poll #$attempt)",
+                            Mt7601uProtocol.MT_CMB_CTRL,
+                            logSuccess = attempt == 1,
+                        )
+                        val v = cmb.decodedValue
+                        if (v != null &&
+                            (v and Mt7601uProtocol.MT_CMB_CTRL_XTAL_RDY) != 0 &&
+                            (v and Mt7601uProtocol.MT_CMB_CTRL_PLL_LD) != 0
+                        ) {
+                            appendLog(
+                                LogLevel.INFO,
+                                "MT_CMB_CTRL (0x0020) = ${cmb.valueHex()} -> XTAL_RDY & PLL_LD ready (poll #$attempt)",
+                            )
+                            xtalPllReady = true
+                            break
+                        }
+                        delay(1)
+                    }
+                    if (!xtalPllReady) {
+                        appendLog(LogLevel.WARN, "PLL and XTAL check did not report ready within 200 polls (continuing per init.c)")
+                    }
+
+                    // Following mcu.c: mt7601u_load_firmware() verbatim
+                    appendLog(
+                        LogLevel.STEP,
+                        "Step 3.3: Executing mt7601u_load_firmware() register sequence (mcu.c)",
+                    )
+
+                    val dmaBulkBits = Mt7601uProtocol.MT_USB_DMA_CFG_RX_BULK_EN or
+                        Mt7601uProtocol.MT_USB_DMA_CFG_TX_BULK_EN
+
+                    // Line 316: mt7601u_wr(dev, MT_USB_DMA_CFG, (RX_BULK_EN | TX_BULK_EN));
+                    if (!writeMt7601uReg32(connection, "MT_USB_DMA_CFG", Mt7601uProtocol.MT_USB_DMA_CFG, dmaBulkBits)) {
+                        failFirmwareUpload("Failed writing MT_USB_DMA_CFG", null)
+                        return@withContext
+                    }
+
+                    // Line 319: if (firmware_running(dev)) return ...
                     val preCheck = readMt7601uRegister(
                         connection = connection,
-                        registerName = "MT_MCU_COM_REG0 (pre-check)",
+                        registerName = "MT_MCU_COM_REG0 (firmware_running)",
                         offset = Mt7601uProtocol.MT_MCU_COM_REG0,
                     )
                     if (preCheck.decodedValue == 1) {
                         appendLog(
                             LogLevel.SUCCESS,
                             "Chip reports firmware already running (MT_MCU_COM_REG0 == 0x00000001)!",
-                            "Skipping re-upload per mt7601u_load_firmware().",
+                            "Skipping reset & upload per mt7601u_load_firmware().",
                         )
                         _uiState.update {
                             it.copy(
@@ -626,7 +734,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                                     isUploading = false,
                                     firmwareRunning = true,
                                     lastComReg0Value = 1,
-                                    statusNote = "Firmware already running (REG0=0x00000001)",
+                                    statusNote = "Firmware already running (COM_REG0=0x00000001)",
                                 ),
                                 phase = SwitchPhase.FirmwareLoaded(summary, running = true, comReg0Value = 1),
                             )
@@ -634,112 +742,120 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         return@withContext
                     }
 
-                    // 2) mt7601u_wr(dev, 0x94c, 0); mt7601u_wr(dev, MT_FCE_PSE_CTRL, 0);
-                    if (!writeMt7601uReg32(connection, "MCU_INIT_0x094C (unnamed in mcu.c)", Mt7601uProtocol.MT_MCU_INIT_REG_094C, 0)) {
-                        failFirmwareUpload("Failed writing 0x094C = 0", null)
+                    // Line 358: mt7601u_wr(dev, 0x94c, 0);
+                    if (!writeMt7601uReg32(connection, "REG_0x094C (literal in mcu.c)", Mt7601uProtocol.MT_MCU_INIT_REG_094C, 0)) {
+                        failFirmwareUpload("Failed writing 0x094C = 0x00000000", null)
                         return@withContext
                     }
+                    // Line 359: mt7601u_wr(dev, MT_FCE_PSE_CTRL, 0);
                     if (!writeMt7601uReg32(connection, "MT_FCE_PSE_CTRL", Mt7601uProtocol.MT_FCE_PSE_CTRL, 0)) {
-                        failFirmwareUpload("Failed writing MT_FCE_PSE_CTRL = 0", null)
+                        failFirmwareUpload("Failed writing MT_FCE_PSE_CTRL (0x0800) = 0", null)
                         return@withContext
                     }
 
-                    // 3) mt7601u_vendor_reset(dev) -> MT_VEND_DEV_MODE (0x01), wValue=1, wIndex=0; msleep(5);
-                    val resetRet = connection.controlTransfer(
-                        Mt7601uProtocol.BM_REQUEST_TYPE_VENDOR_OUT,
-                        Mt7601uProtocol.MT_VEND_DEV_MODE,
-                        Mt7601uProtocol.MT_VEND_DEV_MODE_RESET,
-                        0x0000,
-                        null,
-                        0,
-                        Mt7601uProtocol.MT_VEND_REQ_TOUT_MS,
-                    )
-                    appendLog(
-                        if (resetRet >= 0) LogLevel.TX else LogLevel.ERROR,
-                        "controlTransfer OUT: MT_VEND_DEV_MODE_RESET -> ret=$resetRet",
-                        "bmRequestType=0x40, bRequest=0x01, wValue=0x0001, wIndex=0x0000, len=0",
+                    // Line 361-362: mt7601u_vendor_reset(dev); msleep(5);
+                    val resetRet = controlTransferOutWithRetry(
+                        connection = connection,
+                        label = "MT_VEND_DEV_MODE_RESET",
+                        req = Mt7601uProtocol.MT_VEND_DEV_MODE,
+                        wValue = Mt7601uProtocol.MT_VEND_DEV_MODE_RESET,
+                        wIndex = 0x0000,
+                        data = null,
                     )
                     if (resetRet < 0) {
                         failFirmwareUpload("mt7601u_vendor_reset failed (ret=$resetRet)", null)
                         return@withContext
                     }
-
                     delay(5)
 
-                    // 4) Exact post-reset FCE/PBF setup from mcu.c (0xa44=0, 0x230=0x84210, 0x400=0x80c00, 0x800=1)
-                    if (!writeMt7601uReg32(connection, "MCU_INIT_0x0A44 (unnamed in mcu.c)", Mt7601uProtocol.MT_MCU_INIT_REG_0A44, 0)) {
-                        failFirmwareUpload("Failed writing 0x0A44 = 0", null)
+                    // Line 364-367:
+                    // mt7601u_wr(dev, 0xa44, 0);
+                    // mt7601u_wr(dev, 0x230, 0x84210);
+                    // mt7601u_wr(dev, 0x400, 0x80c00);
+                    // mt7601u_wr(dev, 0x800, 1);
+                    if (!writeMt7601uReg32(connection, "REG_0x0A44 (literal in mcu.c)", Mt7601uProtocol.MT_MCU_INIT_REG_0A44, 0)) {
+                        failFirmwareUpload("Failed writing 0x0A44 = 0x00000000", null)
                         return@withContext
                     }
-                    if (!writeMt7601uReg32(connection, "MT_FCE_DMA_ADDR_INIT (0x0230 in mcu.c)", Mt7601uProtocol.MT_FCE_DMA_ADDR, Mt7601uProtocol.MT_MCU_INIT_REG_0230_VAL)) {
-                        failFirmwareUpload("Failed writing 0x0230 = 0x84210", null)
+                    if (!writeMt7601uReg32(connection, "MT_FCE_DMA_ADDR (0x0230 literal in mcu.c)", Mt7601uProtocol.MT_FCE_DMA_ADDR, Mt7601uProtocol.MT_FCE_DMA_ADDR_INIT_VAL)) {
+                        failFirmwareUpload("Failed writing MT_FCE_DMA_ADDR (0x0230) = 0x00084210", null)
                         return@withContext
                     }
-                    if (!writeMt7601uReg32(connection, "MCU_INIT_0x0400 (unnamed in mcu.c)", Mt7601uProtocol.MT_MCU_INIT_REG_0400, Mt7601uProtocol.MT_MCU_INIT_REG_0400_VAL)) {
-                        failFirmwareUpload("Failed writing 0x0400 = 0x80C00", null)
+                    if (!writeMt7601uReg32(connection, "MT_PBF_SYS_CTRL (0x0400 literal in mcu.c)", Mt7601uProtocol.MT_PBF_SYS_CTRL, Mt7601uProtocol.MT_PBF_SYS_CTRL_INIT_VAL)) {
+                        failFirmwareUpload("Failed writing MT_PBF_SYS_CTRL (0x0400) = 0x00080C00", null)
                         return@withContext
                     }
-                    if (!writeMt7601uReg32(connection, "MT_FCE_PSE_CTRL (0x0800)", Mt7601uProtocol.MT_FCE_PSE_CTRL, 1)) {
-                        failFirmwareUpload("Failed writing MT_FCE_PSE_CTRL = 1", null)
+                    if (!writeMt7601uReg32(connection, "MT_FCE_PSE_CTRL (0x0800 literal in mcu.c)", Mt7601uProtocol.MT_FCE_PSE_CTRL, 1)) {
+                        failFirmwareUpload("Failed writing MT_FCE_PSE_CTRL (0x0800) = 1", null)
                         return@withContext
                     }
 
-                    // 5) mt7601u_rmw(dev, MT_PBF_CFG, 0, TX0Q_EN | TX1Q_EN | TX2Q_EN | TX3Q_EN)
+                    // Line 369-372: mt7601u_rmw(dev, MT_PBF_CFG, 0, TX0Q_EN | TX1Q_EN | TX2Q_EN | TX3Q_EN);
                     val curPbfCfg = readMt7601uRegister(
                         connection,
                         "MT_PBF_CFG",
                         Mt7601uProtocol.MT_PBF_CFG,
                     )
                     if (curPbfCfg.decodedValue == null) {
-                        failFirmwareUpload("Failed reading MT_PBF_CFG", curPbfCfg.error)
+                        failFirmwareUpload("Failed reading MT_PBF_CFG (0x0404)", curPbfCfg.error)
                         return@withContext
                     }
                     val nextPbfCfg = curPbfCfg.decodedValue or Mt7601uProtocol.MT_PBF_CFG_TXQ_EN_MASK
                     if (!writeMt7601uReg32(connection, "MT_PBF_CFG (+TX0Q..TX3Q)", Mt7601uProtocol.MT_PBF_CFG, nextPbfCfg)) {
-                        failFirmwareUpload("Failed writing MT_PBF_CFG", null)
+                        failFirmwareUpload("Failed writing MT_PBF_CFG (0x0404)", null)
                         return@withContext
                     }
 
-                    // 6) mt7601u_wr(dev, MT_FCE_PSE_CTRL, 1)
+                    // Line 374: mt7601u_wr(dev, MT_FCE_PSE_CTRL, 1);
                     if (!writeMt7601uReg32(connection, "MT_FCE_PSE_CTRL", Mt7601uProtocol.MT_FCE_PSE_CTRL, 1)) {
-                        failFirmwareUpload("Failed writing MT_FCE_PSE_CTRL = 1", null)
+                        failFirmwareUpload("Failed writing MT_FCE_PSE_CTRL (0x0800) = 1", null)
                         return@withContext
                     }
 
-                    // 7) mt7601u_wr(dev, MT_USB_DMA_CFG, RX_BULK_EN | TX_BULK_EN)
-                    val dmaBulkBits = Mt7601uProtocol.MT_USB_DMA_CFG_RX_BULK_EN or
-                        Mt7601uProtocol.MT_USB_DMA_CFG_TX_BULK_EN
+                    // Line 376-380: MT_USB_DMA_CFG + TX_CLR toggle
                     if (!writeMt7601uReg32(connection, "MT_USB_DMA_CFG", Mt7601uProtocol.MT_USB_DMA_CFG, dmaBulkBits)) {
-                        failFirmwareUpload("Failed writing MT_USB_DMA_CFG = 0x%08X".format(dmaBulkBits), null)
+                        failFirmwareUpload("Failed writing MT_USB_DMA_CFG (0x0238)", null)
                         return@withContext
                     }
-
-                    // 8) Pulse MT_USB_DMA_CFG_TX_CLR
-                    val curDmaCfg = readMt7601uRegister(
-                        connection,
-                        "MT_USB_DMA_CFG",
-                        Mt7601uProtocol.MT_USB_DMA_CFG,
-                    )
+                    val curDmaCfg = readMt7601uRegister(connection, "MT_USB_DMA_CFG", Mt7601uProtocol.MT_USB_DMA_CFG)
                     if (curDmaCfg.decodedValue == null) {
-                        failFirmwareUpload("Failed reading MT_USB_DMA_CFG", curDmaCfg.error)
+                        failFirmwareUpload("Failed reading MT_USB_DMA_CFG (0x0238)", curDmaCfg.error)
                         return@withContext
                     }
                     val withClr = curDmaCfg.decodedValue or Mt7601uProtocol.MT_USB_DMA_CFG_TX_CLR
-                    if (!writeMt7601uReg32(connection, "MT_USB_DMA_CFG(+TX_CLR)", Mt7601uProtocol.MT_USB_DMA_CFG, withClr)) {
+                    if (!writeMt7601uReg32(connection, "MT_USB_DMA_CFG (+TX_CLR)", Mt7601uProtocol.MT_USB_DMA_CFG, withClr)) {
                         failFirmwareUpload("Failed setting MT_USB_DMA_CFG_TX_CLR", null)
                         return@withContext
                     }
                     val withoutClr = withClr and Mt7601uProtocol.MT_USB_DMA_CFG_TX_CLR.inv()
-                    if (!writeMt7601uReg32(connection, "MT_USB_DMA_CFG(-TX_CLR)", Mt7601uProtocol.MT_USB_DMA_CFG, withoutClr)) {
+                    if (!writeMt7601uReg32(connection, "MT_USB_DMA_CFG (-TX_CLR)", Mt7601uProtocol.MT_USB_DMA_CFG, withoutClr)) {
                         failFirmwareUpload("Failed clearing MT_USB_DMA_CFG_TX_CLR", null)
                         return@withContext
                     }
 
-                    // 7) Upload ILM (offset 0x40) and DLM (offset 0x80000)
+                    // Line 382-389: FCE TX FS & PDMA setup
+                    if (!writeMt7601uReg32(connection, "MT_TX_CPU_FROM_FCE_BASE_PTR", Mt7601uProtocol.MT_TX_CPU_FROM_FCE_BASE_PTR, Mt7601uProtocol.MT_TX_CPU_FROM_FCE_BASE_PTR_VAL)) {
+                        failFirmwareUpload("Failed writing MT_TX_CPU_FROM_FCE_BASE_PTR (0x09A0)", null)
+                        return@withContext
+                    }
+                    if (!writeMt7601uReg32(connection, "MT_TX_CPU_FROM_FCE_MAX_COUNT", Mt7601uProtocol.MT_TX_CPU_FROM_FCE_MAX_COUNT, Mt7601uProtocol.MT_TX_CPU_FROM_FCE_MAX_COUNT_VAL)) {
+                        failFirmwareUpload("Failed writing MT_TX_CPU_FROM_FCE_MAX_COUNT (0x09A4)", null)
+                        return@withContext
+                    }
+                    if (!writeMt7601uReg32(connection, "MT_FCE_PDMA_GLOBAL_CONF", Mt7601uProtocol.MT_FCE_PDMA_GLOBAL_CONF, Mt7601uProtocol.MT_FCE_PDMA_GLOBAL_CONF_VAL)) {
+                        failFirmwareUpload("Failed writing MT_FCE_PDMA_GLOBAL_CONF (0x09C4)", null)
+                        return@withContext
+                    }
+                    if (!writeMt7601uReg32(connection, "MT_FCE_SKIP_FS", Mt7601uProtocol.MT_FCE_SKIP_FS, Mt7601uProtocol.MT_FCE_SKIP_FS_VAL)) {
+                        failFirmwareUpload("Failed writing MT_FCE_SKIP_FS (0x0A6C)", null)
+                        return@withContext
+                    }
+
+                    // Line 391: mt7601u_upload_firmware(dev, fw) -> ILM to 0x40 & DLM to 0x80000
                     appendLog(
                         LogLevel.STEP,
-                        "Step 3.3: Uploading ILM (${fw.ilmBody.size} B -> 0x40) & DLM (${fw.dlmBody.size} B -> 0x80000)",
-                        "NOTE: TXD info uses DMA_PACKET=${Mt7601uProtocol.DMA_PACKET}, CPU_TX_PORT=${Mt7601uProtocol.CPU_TX_PORT} (from dma.h enum order; some variants use 5).",
+                        "Step 3.4: Uploading ILM (${fw.ilmBody.size} B -> 0x40) & DLM (${fw.dlmBody.size} B -> 0x80000)",
+                        "TXD from dma.h: MT_TXD_INFO_TYPE=DMA_PACKET(0), MT_TXD_INFO_D_PORT=CPU_TX_PORT(2)",
                     )
 
                     val ilmOk = uploadFirmwareSegment(
@@ -760,34 +876,28 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     )
                     if (!dlmOk) return@withContext
 
-                    // 8) Send IVB (64 bytes) via MT_VEND_DEV_MODE wValue=0x12
+                    // Send IVB (64 bytes) via MT_VEND_DEV_MODE wValue=0x12
                     appendLog(
                         LogLevel.STEP,
-                        "Step 3.4: Sending IVB (${fw.ivb.size} bytes) via MT_VEND_DEV_MODE (wValue=0x0012)",
+                        "Step 3.5: Sending IVB (${fw.ivb.size} bytes) via MT_VEND_DEV_MODE (wValue=0x0012)",
                     )
-                    val ivbRet = connection.controlTransfer(
-                        Mt7601uProtocol.BM_REQUEST_TYPE_VENDOR_OUT,
-                        Mt7601uProtocol.MT_VEND_DEV_MODE,
-                        Mt7601uProtocol.MT_VEND_DEV_MODE_IVB,
-                        0x0000,
-                        fw.ivb,
-                        fw.ivb.size,
-                        Mt7601uProtocol.MT_VEND_REQ_TOUT_MS * 2,
-                    )
-                    appendLog(
-                        if (ivbRet == fw.ivb.size) LogLevel.TX else LogLevel.ERROR,
-                        "controlTransfer OUT: IVB (MT_VEND_DEV_MODE wValue=0x0012) -> ret=$ivbRet / ${fw.ivb.size}",
-                        "bmRequestType=0x40, bRequest=0x01, wValue=0x0012, wIndex=0x0000\nIVB[0..15]: ${ScsiBotProtocol.formatHex(fw.ivb.copyOfRange(0, 16))}",
+                    val ivbRet = controlTransferOutWithRetry(
+                        connection = connection,
+                        label = "IVB (MT_VEND_DEV_MODE wValue=0x0012)",
+                        req = Mt7601uProtocol.MT_VEND_DEV_MODE,
+                        wValue = Mt7601uProtocol.MT_VEND_DEV_MODE_IVB,
+                        wIndex = 0x0000,
+                        data = fw.ivb,
                     )
                     if (ivbRet < 0) {
                         failFirmwareUpload("IVB upload controlTransfer failed (ret=$ivbRet)", null)
                         return@withContext
                     }
 
-                    // 9) Poll firmware_running() -> MT_MCU_COM_REG0 (0x0730) == 1
+                    // Poll firmware_running() -> MT_MCU_COM_REG0 (0x0730) == 1 up to 100 x 10ms
                     appendLog(
                         LogLevel.STEP,
-                        "Step 3.5: Polling MT_MCU_COM_REG0 (0x0730) for firmware_running == 1...",
+                        "Step 3.6: Polling MT_MCU_COM_REG0 (0x0730) for firmware_running() == 1...",
                     )
                     var running = false
                     var lastReg0: Int? = null
@@ -796,9 +906,14 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                             connection = connection,
                             registerName = "MT_MCU_COM_REG0 (poll #$attempt)",
                             offset = Mt7601uProtocol.MT_MCU_COM_REG0,
+                            logSuccess = attempt == 1 || attempt == Mt7601uProtocol.FIRMWARE_RUNNING_POLL_ATTEMPTS,
                         )
                         lastReg0 = reg0.decodedValue
                         if (reg0.decodedValue == 1) {
+                            appendLog(
+                                LogLevel.RX,
+                                "READ MT_MCU_COM_REG0 (0x0730) = 0x00000001 at poll #$attempt",
+                            )
                             running = true
                             break
                         }
@@ -815,7 +930,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         appendLog(
                             LogLevel.WARN,
                             "Timed out waiting for firmware_running == 1 (last MT_MCU_COM_REG0=${lastReg0?.let { Mt7601uProtocol.formatU32Hex(it) } ?: "N/A"})",
-                            "Verify CPU_TX_PORT / DMA handshake logs above.",
+                            "Verify chip response logs above.",
                         )
                     }
 
@@ -912,12 +1027,12 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 return false
             }
 
-            // 3) Bulk OUT on MT_EP_OUT_INBAND_CMD
+            // 3) Bulk OUT on MT_EP_OUT_INBAND_CMD (1000ms timeout per mcu.c)
             val bulkRet = connection.bulkTransfer(
                 epOut,
                 packet,
                 packet.size,
-                UsbTargetConstants.USB_BULK_TIMEOUT_MS,
+                Mt7601uProtocol.MCU_FW_URB_TIMEOUT_MS,
             )
             appendLog(
                 if (bulkRet == packet.size) LogLevel.TX else LogLevel.ERROR,
@@ -971,9 +1086,14 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     connection = connection,
                     registerName = "MT_MCU_COM_REG1 (poll #$reg1PollCount)",
                     offset = Mt7601uProtocol.MT_MCU_COM_REG1,
+                    logSuccess = reg1PollCount == 1,
                 )
                 val v = reg1.decodedValue
                 if (v != null && (v and Mt7601uProtocol.MT_MCU_COM_REG1_FW_READY_BIT) != 0) {
+                    appendLog(
+                        LogLevel.RX,
+                        "MT_MCU_COM_REG1 (0x0734) = ${reg1.valueHex()} -> BIT(31) ACK (poll #$reg1PollCount)",
+                    )
                     ready = true
                     break
                 }
@@ -994,7 +1114,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         return true
     }
 
-    private fun writeMt7601uReg32(
+    private suspend fun writeMt7601uReg32(
         connection: UsbDeviceConnection,
         regName: String,
         offset: Int,
@@ -1008,7 +1128,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         value32 = value32,
     )
 
-    private fun writeMt7601uVendorSingle(
+    private suspend fun writeMt7601uVendorSingle(
         connection: UsbDeviceConnection,
         req: Int,
         reqLabel: String,
@@ -1019,46 +1139,90 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         val lo16 = value32 and 0xFFFF
         val hi16 = (value32 ushr 16) and 0xFFFF
 
-        val retLo = connection.controlTransfer(
-            Mt7601uProtocol.BM_REQUEST_TYPE_VENDOR_OUT,
-            req,
-            lo16,
-            offset,
-            null,
-            0,
-            Mt7601uProtocol.MT_VEND_REQ_TOUT_MS,
-        )
-        appendLog(
-            if (retLo >= 0) LogLevel.TX else LogLevel.ERROR,
-            "controlTransfer OUT: $regName[lo] ($reqLabel) -> ret=$retLo",
-            "bmRequestType=0x40, bRequest=0x%02X, wValue=0x%04X, wIndex=0x%04X (full=0x%08X)".format(
-                req,
-                lo16,
-                offset,
-                value32,
-            ),
+        val retLo = controlTransferOutWithRetry(
+            connection = connection,
+            label = "WRITE $regName[lo] (addr=0x%04X, val=0x%08X, $reqLabel)".format(offset, value32),
+            req = req,
+            wValue = lo16,
+            wIndex = offset,
+            data = null,
         )
         if (retLo < 0) return false
 
-        val retHi = connection.controlTransfer(
-            Mt7601uProtocol.BM_REQUEST_TYPE_VENDOR_OUT,
-            req,
-            hi16,
-            offset + 2,
-            null,
-            0,
-            Mt7601uProtocol.MT_VEND_REQ_TOUT_MS,
-        )
-        appendLog(
-            if (retHi >= 0) LogLevel.TX else LogLevel.ERROR,
-            "controlTransfer OUT: $regName[hi] ($reqLabel) -> ret=$retHi",
-            "bmRequestType=0x40, bRequest=0x%02X, wValue=0x%04X, wIndex=0x%04X".format(
-                req,
-                hi16,
-                offset + 2,
-            ),
+        val retHi = controlTransferOutWithRetry(
+            connection = connection,
+            label = "WRITE $regName[hi] (addr=0x%04X, val=0x%08X, $reqLabel)".format(offset + 2, value32),
+            req = req,
+            wValue = hi16,
+            wIndex = offset + 2,
+            data = null,
         )
         return retHi >= 0
+    }
+
+    /**
+     * Mirrors usb.c mt7601u_vendor_request(): retries up to MT_VEND_REQ_MAX_RETRY (10)
+     * with MT_VEND_RETRY_DELAY_MS (5ms) between failures.
+     */
+    private suspend fun controlTransferOutWithRetry(
+        connection: UsbDeviceConnection,
+        label: String,
+        req: Int,
+        wValue: Int,
+        wIndex: Int,
+        data: ByteArray?,
+    ): Int {
+        val len = data?.size ?: 0
+        var lastRet = -1
+        for (attempt in 1..Mt7601uProtocol.MT_VEND_REQ_MAX_RETRY) {
+            val ret = connection.controlTransfer(
+                Mt7601uProtocol.BM_REQUEST_TYPE_VENDOR_OUT,
+                req,
+                wValue,
+                wIndex,
+                data,
+                len,
+                Mt7601uProtocol.MT_VEND_REQ_TOUT_MS,
+            )
+            lastRet = ret
+            if (ret >= 0) {
+                val extra = if (data != null && data.isNotEmpty()) {
+                    "\nPayload[0..15]: ${ScsiBotProtocol.formatHex(data.copyOfRange(0, minOf(16, data.size)))}"
+                } else {
+                    ""
+                }
+                appendLog(
+                    LogLevel.TX,
+                    "$label -> ret=$ret (try #$attempt)",
+                    "bmRequestType=0x40, bRequest=0x%02X, wValue=0x%04X, wIndex=0x%04X, len=%d%s".format(
+                        req,
+                        wValue,
+                        wIndex,
+                        len,
+                        extra,
+                    ),
+                )
+                return ret
+            }
+            appendLog(
+                LogLevel.WARN,
+                "$label attempt #$attempt/${Mt7601uProtocol.MT_VEND_REQ_MAX_RETRY} failed -> ret=$ret",
+                "bmRequestType=0x40, bRequest=0x%02X, wValue=0x%04X, wIndex=0x%04X, len=%d".format(
+                    req,
+                    wValue,
+                    wIndex,
+                    len,
+                ),
+            )
+            if (attempt < Mt7601uProtocol.MT_VEND_REQ_MAX_RETRY) {
+                delay(Mt7601uProtocol.MT_VEND_RETRY_DELAY_MS)
+            }
+        }
+        appendLog(
+            LogLevel.ERROR,
+            "$label failed after ${Mt7601uProtocol.MT_VEND_REQ_MAX_RETRY} tries -> ret=$lastRet",
+        )
+        return lastRet
     }
 
     private fun findInbandOutEndpoint(intf: UsbInterface): UsbEndpoint? {
@@ -1284,10 +1448,11 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
-    private fun readMt7601uRegister(
+    private suspend fun readMt7601uRegister(
         connection: UsbDeviceConnection,
         registerName: String,
         offset: Int,
+        logSuccess: Boolean = true,
     ): Mt7601uRegisterRead {
         val buf = ByteArray(Mt7601uProtocol.MT_VEND_BUF_SIZE)
         var ret = -1
@@ -1304,9 +1469,12 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             if (ret >= 0) break
             appendLog(
                 LogLevel.WARN,
-                "controlTransfer IN: $registerName attempt $attempt -> ret=$ret",
+                "controlTransfer IN: $registerName attempt $attempt/${Mt7601uProtocol.MT_VEND_REQ_MAX_RETRY} -> ret=$ret",
                 "bmRequestType=0xC0, bRequest=0x07, wValue=0x0000, wIndex=0x%04X, len=4".format(offset),
             )
+            if (attempt < Mt7601uProtocol.MT_VEND_REQ_MAX_RETRY) {
+                delay(Mt7601uProtocol.MT_VEND_RETRY_DELAY_MS)
+            }
         }
 
         if (ret < 0) {
@@ -1343,11 +1511,13 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         val value = Mt7601uProtocol.decodeLe32(rawSlice)
         val valueHex = Mt7601uProtocol.formatU32Hex(value)
         val rawHex = ScsiBotProtocol.formatHex(rawSlice)
-        appendLog(
-            LogLevel.RX,
-            "controlTransfer IN: $registerName (0x%04X) = $valueHex (ret=$ret)".format(offset),
-            "bmRequestType=0xC0, bRequest=0x07, wValue=0x0000, wIndex=0x%04X | Raw LE: $rawHex".format(offset),
-        )
+        if (logSuccess) {
+            appendLog(
+                LogLevel.RX,
+                "controlTransfer IN: $registerName (0x%04X) = $valueHex (ret=$ret)".format(offset),
+                "bmRequestType=0xC0, bRequest=0x07, wValue=0x0000, wIndex=0x%04X | Raw LE: $rawHex".format(offset),
+            )
+        }
         return Mt7601uRegisterRead(
             registerName = registerName,
             offset = offset,

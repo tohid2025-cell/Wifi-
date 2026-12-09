@@ -17,4 +17,5 @@
     <string name="action_reset_firmware_url">Reset default URL</string>
     <string name="action_upload_firmware">Upload firmware to MT7601U</string>
     <string name="action_check_fw_running">Check running</string>
+    <string name="action_delete_cached_firmware">Delete cached firmware</string>
 </resources>

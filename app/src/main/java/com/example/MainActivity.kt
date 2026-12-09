@@ -38,6 +38,7 @@ class MainActivity : ComponentActivity() {
                     onUpdateFirmwareUrl = viewModel::updateFirmwareUrl,
                     onResetFirmwareUrl = viewModel::resetFirmwareUrlToDefault,
                     onDownloadFirmware = viewModel::downloadFirmwareFromUrl,
+                    onDeleteCachedFirmware = viewModel::deleteCachedFirmware,
                     onImportFirmwareFromUri = viewModel::importFirmwareFromUri,
                     onUploadFirmware = viewModel::uploadFirmwareToMt7601u,
                     onCheckFirmwareRunning = viewModel::checkFirmwareRunningStatus,
