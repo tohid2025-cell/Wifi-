@@ -1,8 +1,11 @@
 package com.example
 
+import android.app.Application
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import com.example.usb.UsbSwitcherViewModel
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -17,5 +20,15 @@ class ExampleRobolectricTest {
     val context = ApplicationProvider.getApplicationContext<Context>()
     val appName = context.getString(R.string.app_name)
     assertEquals("USB Switcher", appName)
+  }
+
+  @Test
+  fun `app version is v1_2 and shown in first log line`() {
+    assertEquals("1.2", BuildConfig.VERSION_NAME)
+    assertEquals(3, BuildConfig.VERSION_CODE)
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    val viewModel = UsbSwitcherViewModel(app)
+    val firstLog = viewModel.uiState.value.logs.firstOrNull()
+    assertTrue("First log entry must exist and include v1.2", firstLog != null && firstLog.title.contains("v1.2"))
   }
 }

@@ -2,6 +2,7 @@ package com.example.usb
 
 import android.content.Context
 import android.net.Uri
+import com.example.BuildConfig
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.HttpURLConnection
@@ -75,7 +76,7 @@ object Mt7601uFirmwareStorage {
                     instanceFollowRedirects = false
                     connectTimeout = TIMEOUT_MS
                     readTimeout = TIMEOUT_MS
-                    setRequestProperty("User-Agent", "USBSwitcher-Android/1.2")
+                    setRequestProperty("User-Agent", "USBSwitcher-Android/${BuildConfig.VERSION_NAME}")
                 }
 
                 try {
