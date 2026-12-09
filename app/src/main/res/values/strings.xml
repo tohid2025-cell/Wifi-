@@ -12,4 +12,9 @@
     <string name="action_clear_logs">Clear logs</string>
     <string name="action_copy_logs">Copy logs</string>
     <string name="action_updates">Check app updates</string>
+    <string name="action_download_firmware">Download firmware</string>
+    <string name="action_pick_firmware">Pick file</string>
+    <string name="action_reset_firmware_url">Reset default URL</string>
+    <string name="action_upload_firmware">Upload firmware to MT7601U</string>
+    <string name="action_check_fw_running">Check running</string>
 </resources>

@@ -2,6 +2,8 @@ package com.example.ui
 
 import android.content.Intent
 import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
@@ -38,17 +40,22 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.AlertDialog
@@ -100,9 +107,11 @@ import com.example.R
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.update.GitHubRepoConfig
 import com.example.update.UpdateUiState
+import com.example.usb.FirmwareUiState
 import com.example.usb.LogEntry
 import com.example.usb.LogLevel
 import com.example.usb.Mt7601uProbeResult
+import com.example.usb.Mt7601uProtocol
 import com.example.usb.ScsiBotProtocol
 import com.example.usb.SwitchMessagePreset
 import com.example.usb.SwitchPhase
@@ -124,6 +133,12 @@ fun UsbSwitcherScreen(
     onSelectPreset: (SwitchMessagePreset) -> Unit,
     onUpdateCustomHex: (String) -> Unit,
     onUpdateSecondaryHex: (String?) -> Unit,
+    onUpdateFirmwareUrl: (String) -> Unit,
+    onResetFirmwareUrl: () -> Unit,
+    onDownloadFirmware: () -> Unit,
+    onImportFirmwareFromUri: (Uri) -> Unit,
+    onUploadFirmware: () -> Unit,
+    onCheckFirmwareRunning: () -> Unit,
     onClearLogs: () -> Unit,
     onBuildPlainLogs: () -> String,
     onOpenUpdateDialog: (Boolean) -> Unit,
@@ -135,6 +150,14 @@ fun UsbSwitcherScreen(
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
+
+    val firmwarePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? ->
+        if (uri != null) {
+            onImportFirmwareFromUri(uri)
+        }
+    }
 
     val openDownloadUrl: (String) -> Unit = { url ->
         runCatching {
@@ -279,6 +302,12 @@ fun UsbSwitcherScreen(
                             onSelectPreset = onSelectPreset,
                             onUpdateCustomHex = onUpdateCustomHex,
                             onUpdateSecondaryHex = onUpdateSecondaryHex,
+                            onUpdateFirmwareUrl = onUpdateFirmwareUrl,
+                            onResetFirmwareUrl = onResetFirmwareUrl,
+                            onDownloadFirmware = onDownloadFirmware,
+                            onPickFirmwareFile = { firmwarePickerLauncher.launch(arrayOf("*/*")) },
+                            onUploadFirmware = onUploadFirmware,
+                            onCheckFirmwareRunning = onCheckFirmwareRunning,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
                     }
@@ -322,6 +351,12 @@ fun UsbSwitcherScreen(
                             onSelectPreset = onSelectPreset,
                             onUpdateCustomHex = onUpdateCustomHex,
                             onUpdateSecondaryHex = onUpdateSecondaryHex,
+                            onUpdateFirmwareUrl = onUpdateFirmwareUrl,
+                            onResetFirmwareUrl = onResetFirmwareUrl,
+                            onDownloadFirmware = onDownloadFirmware,
+                            onPickFirmwareFile = { firmwarePickerLauncher.launch(arrayOf("*/*")) },
+                            onUploadFirmware = onUploadFirmware,
+                            onCheckFirmwareRunning = onCheckFirmwareRunning,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
                     }
@@ -356,6 +391,12 @@ private fun ControlPaneContent(
     onSelectPreset: (SwitchMessagePreset) -> Unit,
     onUpdateCustomHex: (String) -> Unit,
     onUpdateSecondaryHex: (String?) -> Unit,
+    onUpdateFirmwareUrl: (String) -> Unit,
+    onResetFirmwareUrl: () -> Unit,
+    onDownloadFirmware: () -> Unit,
+    onPickFirmwareFile: () -> Unit,
+    onUploadFirmware: () -> Unit,
+    onCheckFirmwareRunning: () -> Unit,
     onDownloadUpdate: () -> Unit,
 ) {
     if (state.updateState.updateAvailable) {
@@ -392,6 +433,21 @@ private fun ControlPaneContent(
         onInspectMt7601u = onInspectMt7601u,
         onToggleAlternateComposer = onToggleAlternateComposer,
         onSendBotReset = onSendBotReset,
+    )
+
+    Mt7601uFirmwareCard(
+        firmwareState = state.firmwareState,
+        isWifiDeviceConnected = state.targetWifiDevice != null,
+        isUsbBusy = state.phase is SwitchPhase.UploadingFirmware ||
+            state.phase is SwitchPhase.InspectingMt7601u ||
+            state.phase is SwitchPhase.RequestingPermission ||
+            state.phase is SwitchPhase.Switching,
+        onUpdateUrl = onUpdateFirmwareUrl,
+        onResetUrl = onResetFirmwareUrl,
+        onDownload = onDownloadFirmware,
+        onPickFile = onPickFirmwareFile,
+        onUpload = onUploadFirmware,
+        onCheckRunning = onCheckFirmwareRunning,
     )
 
     AnimatedVisibility(visible = state.showAlternateComposer && state.targetWifiDevice == null) {
@@ -467,7 +523,8 @@ private fun DeviceStatusCard(state: UsbSwitcherUiState) {
     val isBusy = state.phase is SwitchPhase.Switching ||
         state.phase is SwitchPhase.RequestingPermission ||
         state.phase is SwitchPhase.AwaitingReenumeration ||
-        state.phase is SwitchPhase.InspectingMt7601u
+        state.phase is SwitchPhase.InspectingMt7601u ||
+        state.phase is SwitchPhase.UploadingFirmware
 
     val accentColor by animateColorAsState(
         targetValue = when {
@@ -509,6 +566,11 @@ private fun DeviceStatusCard(state: UsbSwitcherUiState) {
                     )
                     Text(
                         text = when {
+                            state.phase is SwitchPhase.UploadingFirmware -> "Uploading Firmware to MT7601U..."
+                            state.phase is SwitchPhase.FirmwareLoaded && state.phase.running ->
+                                "MT7601U Firmware Running"
+                            state.phase is SwitchPhase.FirmwareLoaded ->
+                                "Firmware Uploaded (Not Running)"
                             state.phase is SwitchPhase.InspectingMt7601u -> "Reading MT7601U Registers..."
                             state.phase is SwitchPhase.Mt7601uInspected -> "MT7601U Verified (148F:7601)"
                             wifiDevice != null -> "MT7601U Ready (148F:7601)"
@@ -761,7 +823,8 @@ private fun PrimaryActionControls(
 ) {
     val isBusy = state.phase is SwitchPhase.Switching ||
         state.phase is SwitchPhase.RequestingPermission ||
-        state.phase is SwitchPhase.InspectingMt7601u
+        state.phase is SwitchPhase.InspectingMt7601u ||
+        state.phase is SwitchPhase.UploadingFirmware
     val wifiDevice = state.targetWifiDevice
     val massDevice = state.targetMassStorageDevice
 
@@ -1020,6 +1083,267 @@ private fun AlternateMessageComposer(
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(text = stringResource(R.string.action_send_custom))
+            }
+        }
+    }
+}
+
+@Composable
+private fun Mt7601uFirmwareCard(
+    firmwareState: FirmwareUiState,
+    isWifiDeviceConnected: Boolean,
+    isUsbBusy: Boolean,
+    onUpdateUrl: (String) -> Unit,
+    onResetUrl: () -> Unit,
+    onDownload: () -> Unit,
+    onPickFile: () -> Unit,
+    onUpload: () -> Unit,
+    onCheckRunning: () -> Unit,
+) {
+    val cached = firmwareState.cachedFirmware
+    val isBusyAny = firmwareState.isDownloading || firmwareState.isUploading || isUsbBusy
+
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("firmware_card"),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (firmwareState.firmwareRunning == true) {
+                MaterialTheme.colorScheme.tertiary.copy(alpha = 0.7f)
+            } else {
+                MaterialTheme.colorScheme.outline.copy(alpha = 0.7f)
+            },
+        ),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.CloudDownload,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = "Step 3: MT7601U Firmware (mt7601u.bin)",
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                }
+
+                firmwareState.firmwareRunning?.let { running ->
+                    val regHex = firmwareState.lastComReg0Value?.let {
+                        Mt7601uProtocol.formatU32Hex(it)
+                    } ?: "N/A"
+                    EventBadge(
+                        label = if (running) "FW RUNNING ($regHex)" else "NOT RUNNING ($regHex)",
+                        containerColor = if (running) {
+                            MaterialTheme.colorScheme.tertiaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.errorContainer
+                        },
+                        contentColor = if (running) {
+                            MaterialTheme.colorScheme.onTertiaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onErrorContainer
+                        },
+                    )
+                }
+            }
+
+            OutlinedTextField(
+                value = firmwareState.downloadUrl,
+                onValueChange = onUpdateUrl,
+                label = { Text("Firmware URL (editable)") },
+                textStyle = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = JetBrainsMonoFontFamily,
+                ),
+                trailingIcon = {
+                    IconButton(
+                        onClick = onResetUrl,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("reset_firmware_url_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Restore,
+                            contentDescription = stringResource(R.string.action_reset_firmware_url),
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                },
+                singleLine = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("firmware_url_input"),
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Button(
+                    onClick = onDownload,
+                    enabled = !firmwareState.isDownloading && !firmwareState.isUploading,
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .testTag("download_firmware_button"),
+                    shape = RoundedCornerShape(10.dp),
+                ) {
+                    if (firmwareState.isDownloading) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Download,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                    }
+                    Text(
+                        text = stringResource(R.string.action_download_firmware),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onPickFile,
+                    enabled = !firmwareState.isDownloading && !firmwareState.isUploading,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("pick_firmware_button"),
+                    shape = RoundedCornerShape(10.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.FolderOpen,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(text = stringResource(R.string.action_pick_firmware))
+                }
+            }
+
+            if (cached != null) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("cached_firmware_summary"),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = "Cached: ${cached.image.totalSize} bytes (ILM=${cached.image.ilmLen} B, DLM=${cached.image.dlmLen} B)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.tertiary,
+                        )
+                        Text(
+                            text = "fw_ver=0x%04X · build_ver=0x%04X · build_time='%s'".format(
+                                cached.image.fwVer,
+                                cached.image.buildVer,
+                                cached.image.buildTime,
+                            ),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = "First bytes: ${cached.image.firstBytesHex}",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = JetBrainsMonoFontFamily,
+                            ),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            } else if (!firmwareState.statusNote.isNullOrBlank()) {
+                Text(
+                    text = firmwareState.statusNote,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Button(
+                    onClick = onUpload,
+                    enabled = isWifiDeviceConnected && cached != null && !isBusyAny,
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .testTag("upload_firmware_button"),
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.tertiary,
+                        contentColor = MaterialTheme.colorScheme.onTertiary,
+                    ),
+                ) {
+                    if (firmwareState.isUploading) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onTertiary,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Upload,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                    }
+                    Text(
+                        text = stringResource(R.string.action_upload_firmware),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onCheckRunning,
+                    enabled = isWifiDeviceConnected && !isBusyAny,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("check_fw_running_button"),
+                    shape = RoundedCornerShape(10.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.CheckCircle,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(text = stringResource(R.string.action_check_fw_running))
+                }
             }
         }
     }

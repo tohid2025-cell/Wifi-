@@ -94,6 +94,16 @@ data class SwitchMessagePreset(
     val secondaryHexPayload: String? = null,
 )
 
+data class FirmwareUiState(
+    val downloadUrl: String = Mt7601uFirmwareStorage.DEFAULT_FIRMWARE_URL,
+    val isDownloading: Boolean = false,
+    val isUploading: Boolean = false,
+    val cachedFirmware: CachedFirmwareState? = null,
+    val firmwareRunning: Boolean? = null,
+    val lastComReg0Value: Int? = null,
+    val statusNote: String? = null,
+)
+
 sealed interface SwitchPhase {
     data object Idle : SwitchPhase
     data object RequestingPermission : SwitchPhase
@@ -104,6 +114,12 @@ sealed interface SwitchPhase {
     data class Mt7601uInspected(
         val device: UsbDeviceSummary,
         val result: Mt7601uProbeResult,
+    ) : SwitchPhase
+    data class UploadingFirmware(val device: UsbDeviceSummary) : SwitchPhase
+    data class FirmwareLoaded(
+        val device: UsbDeviceSummary,
+        val running: Boolean,
+        val comReg0Value: Int?,
     ) : SwitchPhase
     data class Failed(val message: String, val detail: String? = null) : SwitchPhase
 }
@@ -121,6 +137,7 @@ data class UsbSwitcherUiState(
     val selectedPresetId: String = "standard_eject",
     val customHexInput: String = "",
     val secondaryHexInput: String? = null,
+    val firmwareState: FirmwareUiState = FirmwareUiState(),
     val updateState: UpdateUiState = UpdateUiState(),
     val logs: List<LogEntry> = emptyList(),
 )

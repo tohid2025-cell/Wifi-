@@ -27,8 +27,74 @@ class Mt7601uProtocolTest {
     @Test
     fun `constants match Linux mt7601u driver values`() {
         assertEquals(0xC0, Mt7601uProtocol.BM_REQUEST_TYPE_VENDOR_IN)
+        assertEquals(0x40, Mt7601uProtocol.BM_REQUEST_TYPE_VENDOR_OUT)
+        assertEquals(0x01, Mt7601uProtocol.MT_VEND_DEV_MODE)
+        assertEquals(0x02, Mt7601uProtocol.MT_VEND_WRITE)
         assertEquals(0x07, Mt7601uProtocol.MT_VEND_MULTI_READ)
+        assertEquals(0x42, Mt7601uProtocol.MT_VEND_WRITE_FCE)
         assertEquals(0x0000, Mt7601uProtocol.MT_ASIC_VERSION)
+        assertEquals(0x0404, Mt7601uProtocol.MT_PBF_CFG)
+        assertEquals(0x0730, Mt7601uProtocol.MT_MCU_COM_REG0)
+        assertEquals(0x0734, Mt7601uProtocol.MT_MCU_COM_REG1)
+        assertEquals(0x0800, Mt7601uProtocol.MT_FCE_PSE_CTRL)
         assertEquals(0x1000, Mt7601uProtocol.MT_MAC_CSR0)
+        assertEquals(0x80000, Mt7601uProtocol.MT_MCU_DLM_OFFSET)
+    }
+
+    @Test
+    fun `parseFirmwareImage parses valid 32B header, 64B IVB, ILM, and DLM`() {
+        val ilmLen = 64 + 16
+        val dlmLen = 12
+        val total = Mt7601uProtocol.MT_FW_HEADER_SIZE + ilmLen + dlmLen
+        val blob = ByteArray(total)
+        Mt7601uProtocol.writeLe32(blob, 0, ilmLen)
+        Mt7601uProtocol.writeLe32(blob, 4, dlmLen)
+        // build_ver = 0x0102, fw_ver = 0x0304
+        blob[8] = 0x02
+        blob[9] = 0x01
+        blob[10] = 0x04
+        blob[11] = 0x03
+        "201308291727".toByteArray(Charsets.US_ASCII).copyInto(blob, destinationOffset = 16)
+        blob[Mt7601uProtocol.MT_FW_HEADER_SIZE] = 0x5A.toByte() // first IVB byte
+        blob[Mt7601uProtocol.MT_FW_HEADER_SIZE + 64] = 0xA5.toByte() // first ILM body byte
+        blob[Mt7601uProtocol.MT_FW_HEADER_SIZE + ilmLen] = 0x7E.toByte() // first DLM byte
+
+        val parsed = Mt7601uProtocol.parseFirmwareImage(blob)
+        assertTrue(parsed.isSuccess)
+        val img = parsed.getOrThrow()
+        assertEquals(total, img.totalSize)
+        assertEquals(ilmLen, img.ilmLen)
+        assertEquals(dlmLen, img.dlmLen)
+        assertEquals(0x0102, img.buildVer)
+        assertEquals(0x0304, img.fwVer)
+        assertEquals("201308291727", img.buildTime)
+        assertEquals(64, img.ivb.size)
+        assertEquals(0x5A.toByte(), img.ivb[0])
+        assertEquals(16, img.ilmBody.size)
+        assertEquals(0xA5.toByte(), img.ilmBody[0])
+        assertEquals(12, img.dlmBody.size)
+        assertEquals(0x7E.toByte(), img.dlmBody[0])
+    }
+
+    @Test
+    fun `parseFirmwareImage rejects empty file and HTML error pages`() {
+        assertTrue(Mt7601uProtocol.parseFirmwareImage(ByteArray(0)).isFailure)
+        val html = "<!DOCTYPE html><html><title>404 Not Found</title></html>".toByteArray()
+        assertTrue(Mt7601uProtocol.looksLikeHtmlError(html))
+        assertTrue(Mt7601uProtocol.parseFirmwareImage(html).isFailure)
+    }
+
+    @Test
+    fun `buildDmaFwChunkPacket prepends LE TXD and pads to 4-byte boundary plus 4 trailing bytes`() {
+        val payload = byteArrayOf(0x11, 0x22, 0x33, 0x44, 0x55) // 5 bytes -> rounded up to 8
+        val packet = Mt7601uProtocol.buildDmaFwChunkPacket(payload)
+        // Total: 4 (TXD) + 8 (roundUp4(5)) + 4 (trailing pad) = 16
+        assertEquals(16, packet.size)
+        val expectedTxd = Mt7601uProtocol.buildDmaTxDescriptor(len = 5)
+        assertEquals(expectedTxd, Mt7601uProtocol.decodeLe32(packet, 0))
+        assertEquals(0x11.toByte(), packet[4])
+        assertEquals(0x55.toByte(), packet[8])
+        assertEquals(0.toByte(), packet[9])
+        assertEquals(0.toByte(), packet[15])
     }
 }
