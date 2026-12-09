@@ -28,6 +28,7 @@ class MainActivity : ComponentActivity() {
                     state = state,
                     onRefreshDevices = { viewModel.refreshDevices(silent = false) },
                     onStartStandardSwitch = viewModel::startStandardSwitch,
+                    onInspectMt7601u = viewModel::inspectMt7601uAndReadRegisters,
                     onSendCustomMessage = viewModel::sendCustomMessage,
                     onSendBotReset = viewModel::sendBotReset,
                     onToggleAlternateComposer = viewModel::toggleAlternateComposer,
@@ -36,6 +37,10 @@ class MainActivity : ComponentActivity() {
                     onUpdateSecondaryHex = viewModel::updateSecondaryHexInput,
                     onClearLogs = viewModel::clearLogs,
                     onBuildPlainLogs = viewModel::buildPlainTextLogs,
+                    onOpenUpdateDialog = viewModel::setUpdateDialogVisible,
+                    onCheckUpdatesNow = { viewModel.checkForAppUpdates(manual = true) },
+                    onSetAutoUpdate = viewModel::setAutoUpdateEnabled,
+                    onMarkUpdateDownloadOpened = viewModel::markUpdateDownloadOpened,
                 )
             }
         }

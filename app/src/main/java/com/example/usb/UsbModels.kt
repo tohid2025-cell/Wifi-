@@ -1,5 +1,8 @@
 package com.example.usb
 
+import android.hardware.usb.UsbConstants
+import com.example.update.UpdateUiState
+
 object UsbTargetConstants {
     const val TARGET_VID = 0x148F
     const val TARGET_MASS_STORAGE_PID = 0x2878
@@ -42,6 +45,16 @@ data class UsbEndpointSummary(
     val maxPacketSize: Int,
 ) {
     fun addressHex(): String = "0x%02X".format(address)
+
+    fun directionLabel(): String =
+        if (direction == UsbConstants.USB_DIR_IN) "IN" else "OUT"
+
+    fun typeLabel(): String = when (type) {
+        UsbConstants.USB_ENDPOINT_XFER_BULK -> "BULK"
+        UsbConstants.USB_ENDPOINT_XFER_INT -> "INT"
+        UsbConstants.USB_ENDPOINT_XFER_ISOC -> "ISOC"
+        else -> "CTRL"
+    }
 }
 
 data class UsbInterfaceSummary(
@@ -87,6 +100,11 @@ sealed interface SwitchPhase {
     data object Switching : SwitchPhase
     data object AwaitingReenumeration : SwitchPhase
     data class SwitchedToWifi(val device: UsbDeviceSummary) : SwitchPhase
+    data class InspectingMt7601u(val device: UsbDeviceSummary) : SwitchPhase
+    data class Mt7601uInspected(
+        val device: UsbDeviceSummary,
+        val result: Mt7601uProbeResult,
+    ) : SwitchPhase
     data class Failed(val message: String, val detail: String? = null) : SwitchPhase
 }
 
@@ -95,6 +113,7 @@ data class UsbSwitcherUiState(
     val connectedDevices: List<UsbDeviceSummary> = emptyList(),
     val targetMassStorageDevice: UsbDeviceSummary? = null,
     val targetWifiDevice: UsbDeviceSummary? = null,
+    val mt7601uProbeResult: Mt7601uProbeResult? = null,
     val lastDetachedVidPid: String? = null,
     val lastAttachedVidPid: String? = null,
     val phase: SwitchPhase = SwitchPhase.Idle,
@@ -102,5 +121,6 @@ data class UsbSwitcherUiState(
     val selectedPresetId: String = "standard_eject",
     val customHexInput: String = "",
     val secondaryHexInput: String? = null,
+    val updateState: UpdateUiState = UpdateUiState(),
     val logs: List<LogEntry> = emptyList(),
 )

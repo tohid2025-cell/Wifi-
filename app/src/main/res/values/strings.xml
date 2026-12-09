@@ -3,10 +3,13 @@
     <string name="usb_host_unsupported">This device does not advertise Android USB Host (OTG) support.</string>
     <string name="action_switch_mode">Switch to WiFi Mode</string>
     <string name="action_grant_and_switch">Request Permission &amp; Switch</string>
+    <string name="action_inspect_mt7601u">Read MT7601U Endpoints &amp; Registers</string>
+    <string name="action_grant_and_inspect">Grant Permission &amp; Read MT7601U</string>
     <string name="action_try_different">Try Different Message</string>
     <string name="action_send_custom">Send Message</string>
     <string name="action_bot_reset">BOT Reset</string>
     <string name="action_refresh">Refresh USB devices</string>
     <string name="action_clear_logs">Clear logs</string>
     <string name="action_copy_logs">Copy logs</string>
+    <string name="action_updates">Check app updates</string>
 </resources>

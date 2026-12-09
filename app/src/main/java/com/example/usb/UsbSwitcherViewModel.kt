@@ -18,6 +18,10 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.BuildConfig
+import com.example.update.GitHubRepoConfig
+import com.example.update.GitHubUpdateOutcome
+import com.example.update.UpdateUiState
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -55,6 +59,9 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             ),
             customHexInput = ScsiBotProtocol.DEFAULT_PRESETS.first().hexPayload,
             secondaryHexInput = ScsiBotProtocol.DEFAULT_PRESETS.first().secondaryHexPayload,
+            updateState = UpdateUiState(
+                autoCheckEnabled = GitHubRepoConfig.isAutoCheckEnabled(appContext),
+            ),
         ),
     )
     val uiState: StateFlow<UsbSwitcherUiState> = _uiState.asStateFlow()
@@ -115,15 +122,20 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                             "USB ATTACHED: ${summary.vidPidHex()} (${summary.productName ?: "USB Device"})",
                             "path=${summary.deviceName}\n$ifaceInfo",
                         )
-                        _uiState.update { it.copy(lastAttachedVidPid = summary.vidPidHex()) }
+                        _uiState.update {
+                            it.copy(
+                                lastAttachedVidPid = summary.vidPidHex(),
+                                mt7601uProbeResult = if (summary.isWifiTarget) null else it.mt7601uProbeResult,
+                            )
+                        }
                         refreshDevices(silent = true)
 
                         if (summary.isWifiTarget) {
                             reenumerationTimeoutJob?.cancel()
                             appendLog(
                                 LogLevel.SUCCESS,
-                                "Device re-enumerated as 148F:7601 (WiFi mode)!",
-                                "No WiFi driver code executed (mode switch complete).",
+                                "MT7601U 148F:7601 attached! Ready for Step 2 (endpoint enumeration + ASIC/MAC register read).",
+                                "Tap 'Read MT7601U Endpoints & Registers' to inspect Interface 0.",
                             )
                             _uiState.update {
                                 it.copy(phase = SwitchPhase.SwitchedToWifi(summary))
@@ -145,7 +157,14 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                             "USB DETACHED: $vidPid (${device.productName ?: "USB Device"})",
                             "path=${device.deviceName}",
                         )
-                        _uiState.update { it.copy(lastDetachedVidPid = vidPid) }
+                        val isWifiDetached = device.vendorId == UsbTargetConstants.TARGET_VID &&
+                            device.productId == UsbTargetConstants.TARGET_WIFI_PID
+                        _uiState.update {
+                            it.copy(
+                                lastDetachedVidPid = vidPid,
+                                mt7601uProbeResult = if (isWifiDetached) null else it.mt7601uProbeResult,
+                            )
+                        }
                         refreshDevices(silent = true)
 
                         if (device.vendorId == UsbTargetConstants.TARGET_VID &&
@@ -159,7 +178,6 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                                 )
                                 startReenumerationWatcher()
                             } else if (currentPhase is SwitchPhase.Failed) {
-                                // Device detached right after a transfer error (common when firmware resets immediately)
                                 appendLog(
                                     LogLevel.STEP,
                                     "148F:2878 detached right after command — checking for 148F:7601 re-enumeration...",
@@ -180,8 +198,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         registerUsbReceiver()
         appendLog(
             LogLevel.INFO,
-            "USB Mode Switcher initialized (no root)",
-            "Target: 148F:2878 (BOT 0x08/0x06/0x50, EP OUT 0x08, EP IN 0x84) -> Expected: 148F:7601",
+            "USB Switcher v${BuildConfig.VERSION_NAME} initialized (no root)",
+            "Step 1: 148F:2878 -> 148F:7601 | Step 2: MT7601U 0xFF endpoints & ASIC/MAC register read",
         )
         if (!_uiState.value.isUsbHostSupported) {
             appendLog(
@@ -191,6 +209,10 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             )
         }
         refreshDevices(silent = false)
+
+        if (_uiState.value.updateState.autoCheckEnabled) {
+            checkForAppUpdates(manual = false)
+        }
     }
 
     private fun registerUsbReceiver() {
@@ -241,14 +263,18 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
         _uiState.update { current ->
             val updatedPhase = when {
+                wifiTarget != null && current.phase is SwitchPhase.Mt7601uInspected -> current.phase
+                wifiTarget != null && current.phase is SwitchPhase.InspectingMt7601u -> current.phase
                 wifiTarget != null -> SwitchPhase.SwitchedToWifi(wifiTarget)
-                current.phase is SwitchPhase.SwitchedToWifi && wifiTarget == null -> SwitchPhase.Idle
+                (current.phase is SwitchPhase.SwitchedToWifi ||
+                    current.phase is SwitchPhase.Mt7601uInspected) && wifiTarget == null -> SwitchPhase.Idle
                 else -> current.phase
             }
             current.copy(
                 connectedDevices = devices,
                 targetMassStorageDevice = massStorageTarget,
                 targetWifiDevice = wifiTarget,
+                mt7601uProbeResult = if (wifiTarget == null) null else current.mt7601uProbeResult,
                 phase = updatedPhase,
             )
         }
@@ -258,7 +284,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 appendLog(
                     LogLevel.INFO,
                     "USB scan: 0 devices connected",
-                    "Plug in the 148F:2878 adapter via USB OTG.",
+                    "Plug in 148F:2878 or 148F:7601 via USB OTG.",
                 )
             } else {
                 val summaryLines = devices.joinToString("\n") { d ->
@@ -272,6 +298,276 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             }
         }
     }
+
+    // ==================== STEP 2: MT7601U (148F:7601) INSPECTION & REGISTER READ ====================
+
+    fun inspectMt7601uAndReadRegisters() {
+        val manager = usbManager
+        if (manager == null) {
+            failSwitch("UsbManager unavailable", null)
+            return
+        }
+
+        appendLog(LogLevel.STEP, "Step 2.1: Detecting MT7601U device (148F:7601)...")
+        val device = findTargetWifiUsbDevice()
+        if (device == null) {
+            failSwitch(
+                message = "MT7601U (148F:7601) not found",
+                detail = "Connected USB devices: ${manager.deviceList.size}. Switch 148F:2878 first or plug in 148F:7601.",
+            )
+            return
+        }
+
+        appendLog(
+            LogLevel.INFO,
+            "Detected 148F:7601 at ${device.deviceName}",
+            "Product=${device.productName ?: "N/A"}, Manufacturer=${device.manufacturerName ?: "N/A"}, Interfaces=${device.interfaceCount}",
+        )
+
+        if (!manager.hasPermission(device)) {
+            appendLog(LogLevel.STEP, "Step 2.1b: Requesting USB Host permission for 148F:7601...")
+            requestDevicePermission(device) {
+                inspectMt7601uAndReadRegisters()
+            }
+            return
+        }
+
+        appendLog(LogLevel.INFO, "USB permission granted for 148F:7601")
+        executeMt7601uProbe(manager, device)
+    }
+
+    private fun executeMt7601uProbe(manager: UsbManager, device: UsbDevice) {
+        val summary = device.toSummary(true)
+        _uiState.update { it.copy(phase = SwitchPhase.InspectingMt7601u(summary)) }
+
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                var connection: UsbDeviceConnection? = null
+                var claimedInterface: UsbInterface? = null
+
+                try {
+                    if (device.interfaceCount == 0) {
+                        failSwitch("148F:7601 reports 0 USB interfaces", null)
+                        return@withContext
+                    }
+
+                    val intf0 = device.getInterface(0)
+                    val isVendorClass = intf0.interfaceClass == Mt7601uProtocol.VENDOR_INTERFACE_CLASS
+                    appendLog(
+                        if (isVendorClass) LogLevel.INFO else LogLevel.WARN,
+                        "Interface 0: class=0x%02X sub=0x%02X proto=0x%02X (%s)".format(
+                            intf0.interfaceClass,
+                            intf0.interfaceSubclass,
+                            intf0.interfaceProtocol,
+                            if (isVendorClass) "Vendor-Specific 0xFF" else "Unexpected class",
+                        ),
+                        "Endpoint count = ${intf0.endpointCount} (expected ${Mt7601uProtocol.EXPECTED_ENDPOINT_COUNT})",
+                    )
+
+                    appendLog(LogLevel.STEP, "Step 2.2: Opening 148F:7601 and calling claimInterface(0, force=true)...")
+                    connection = manager.openDevice(device)
+                    if (connection == null) {
+                        failSwitch(
+                            message = "openDevice() returned null for 148F:7601",
+                            detail = "Permission may have been revoked or device disconnected.",
+                        )
+                        return@withContext
+                    }
+                    appendLog(LogLevel.INFO, "openDevice() succeeded (fd=${connection.fileDescriptor})")
+
+                    val claimed = connection.claimInterface(intf0, true)
+                    if (!claimed) {
+                        failSwitch(
+                            message = "claimInterface(interface 0, force=true) returned false",
+                            detail = "Could not claim vendor-specific interface 0.",
+                        )
+                        return@withContext
+                    }
+                    claimedInterface = intf0
+                    appendLog(LogLevel.SUCCESS, "claimInterface(interface 0, force=true) -> true")
+
+                    // List all endpoints on Interface 0
+                    val endpoints = (0 until intf0.endpointCount).map { idx ->
+                        val ep = intf0.getEndpoint(idx)
+                        UsbEndpointSummary(
+                            address = ep.address,
+                            direction = ep.direction,
+                            type = ep.type,
+                            maxPacketSize = ep.maxPacketSize,
+                        )
+                    }
+
+                    val endpointLines = endpoints.mapIndexed { idx, ep ->
+                        "EP[$idx]: addr=${ep.addressHex()} · dir=${ep.directionLabel()} · type=${ep.typeLabel()} · maxPacket=${ep.maxPacketSize}B"
+                    }.joinToString("\n")
+
+                    appendLog(
+                        if (endpoints.size == Mt7601uProtocol.EXPECTED_ENDPOINT_COUNT) LogLevel.SUCCESS else LogLevel.WARN,
+                        "Interface 0 Endpoints (${endpoints.size} total):",
+                        endpointLines.ifBlank { "No endpoints reported" },
+                    )
+
+                    // Step 2.3: Read MT_ASIC_VERSION (0x0000) and MT_MAC_CSR0 (0x1000)
+                    // Reference: drivers/net/wireless/mediatek/mt7601u/usb.c (__mt7601u_rr & mt7601u_vendor_request)
+                    appendLog(
+                        LogLevel.STEP,
+                        "Step 2.3: Reading MT7601U registers via vendor control request (mt7601u_rr)",
+                        "bmRequestType=0xC0 (DIR_IN|VENDOR|DEVICE), bRequest=0x07 (MT_VEND_MULTI_READ), wValue=0x0000, len=4",
+                    )
+
+                    val asicRead = readMt7601uRegister(
+                        connection = connection,
+                        registerName = "MT_ASIC_VERSION",
+                        offset = Mt7601uProtocol.MT_ASIC_VERSION,
+                    )
+                    val macRead = readMt7601uRegister(
+                        connection = connection,
+                        registerName = "MT_MAC_CSR0",
+                        offset = Mt7601uProtocol.MT_MAC_CSR0,
+                    )
+
+                    val probeResult = Mt7601uProbeResult(
+                        interfaceClass = intf0.interfaceClass,
+                        interfaceSubclass = intf0.interfaceSubclass,
+                        interfaceProtocol = intf0.interfaceProtocol,
+                        endpoints = endpoints,
+                        asicRead = asicRead,
+                        macRead = macRead,
+                    )
+
+                    val updatedSummary = device.toSummary(true)
+                    if (asicRead.error == null && macRead.error == null) {
+                        val asicMatchNote = if (probeResult.isMt7601uAsicMatch) {
+                            "Chip ID matches MT7601U (upper 16 bits == 0x7601)"
+                        } else {
+                            "Note: upper 16 bits != 0x7601 (got ${asicRead.valueHex()})"
+                        }
+                        appendLog(
+                            LogLevel.SUCCESS,
+                            "MT7601U register read complete — ASIC=${asicRead.valueHex()}, MAC=${macRead.valueHex()}",
+                            "$asicMatchNote\nFirmware not loaded; no WiFi stack code executed.",
+                        )
+                        _uiState.update {
+                            it.copy(
+                                targetWifiDevice = updatedSummary,
+                                mt7601uProbeResult = probeResult,
+                                phase = SwitchPhase.Mt7601uInspected(updatedSummary, probeResult),
+                            )
+                        }
+                    } else {
+                        val errSummary = listOfNotNull(asicRead.error, macRead.error).joinToString(" | ")
+                        _uiState.update {
+                            it.copy(
+                                targetWifiDevice = updatedSummary,
+                                mt7601uProbeResult = probeResult,
+                            )
+                        }
+                        failSwitch(
+                            message = "Failed reading MT7601U registers",
+                            detail = errSummary,
+                        )
+                    }
+                } catch (e: Exception) {
+                    failSwitch(
+                        message = "MT7601U inspection exception: ${e.message ?: e::class.java.simpleName}",
+                        detail = e.stackTraceToString().take(400),
+                    )
+                } finally {
+                    if (connection != null && claimedInterface != null) {
+                        val released = runCatching { connection.releaseInterface(claimedInterface) }.getOrNull()
+                        appendLog(LogLevel.INFO, "releaseInterface(0) -> $released")
+                    }
+                    if (connection != null) {
+                        runCatching { connection.close() }
+                        appendLog(LogLevel.INFO, "UsbDeviceConnection closed")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun readMt7601uRegister(
+        connection: UsbDeviceConnection,
+        registerName: String,
+        offset: Int,
+    ): Mt7601uRegisterRead {
+        val buf = ByteArray(Mt7601uProtocol.MT_VEND_BUF_SIZE)
+        appendLog(
+            LogLevel.TX,
+            "controlTransfer IN: $registerName (wIndex=0x%04X)".format(offset),
+            "bmRequestType=0x%02X, bRequest=0x%02X (MT_VEND_MULTI_READ), wValue=0x0000, wIndex=0x%04X, len=%d".format(
+                Mt7601uProtocol.BM_REQUEST_TYPE_VENDOR_IN,
+                Mt7601uProtocol.MT_VEND_MULTI_READ,
+                offset,
+                Mt7601uProtocol.MT_VEND_BUF_SIZE,
+            ),
+        )
+
+        var ret = -1
+        for (attempt in 1..Mt7601uProtocol.MT_VEND_REQ_MAX_RETRY) {
+            ret = connection.controlTransfer(
+                Mt7601uProtocol.BM_REQUEST_TYPE_VENDOR_IN,
+                Mt7601uProtocol.MT_VEND_MULTI_READ,
+                0x0000,
+                offset,
+                buf,
+                Mt7601uProtocol.MT_VEND_BUF_SIZE,
+                Mt7601uProtocol.MT_VEND_REQ_TOUT_MS,
+            )
+            if (ret >= 0) break
+            if (attempt < Mt7601uProtocol.MT_VEND_REQ_MAX_RETRY) {
+                appendLog(
+                    LogLevel.WARN,
+                    "$registerName vendor request attempt $attempt failed (ret=$ret), retrying...",
+                )
+            }
+        }
+
+        if (ret < 0) {
+            val err = "$registerName controlTransfer returned $ret after ${Mt7601uProtocol.MT_VEND_REQ_MAX_RETRY} tries"
+            appendLog(LogLevel.ERROR, err)
+            return Mt7601uRegisterRead(
+                registerName = registerName,
+                offset = offset,
+                bytesReturned = ret,
+                rawBytes = null,
+                decodedValue = null,
+                error = err,
+            )
+        }
+
+        val rawSlice = buf.copyOfRange(0, ret.coerceAtMost(buf.size))
+        if (ret != Mt7601uProtocol.MT_VEND_BUF_SIZE) {
+            val err = "$registerName wrong read size: $ret bytes (expected 4), raw=${ScsiBotProtocol.formatHex(rawSlice)}"
+            appendLog(LogLevel.ERROR, err)
+            return Mt7601uRegisterRead(
+                registerName = registerName,
+                offset = offset,
+                bytesReturned = ret,
+                rawBytes = rawSlice,
+                decodedValue = null,
+                error = err,
+            )
+        }
+
+        val value = Mt7601uProtocol.decodeLe32(rawSlice)
+        val valueHex = Mt7601uProtocol.formatU32Hex(value)
+        val rawHex = ScsiBotProtocol.formatHex(rawSlice)
+        appendLog(
+            LogLevel.RX,
+            "$registerName (0x%04X) = $valueHex".format(offset),
+            "Raw LE bytes ($ret B): $rawHex",
+        )
+        return Mt7601uRegisterRead(
+            registerName = registerName,
+            offset = offset,
+            bytesReturned = ret,
+            rawBytes = rawSlice,
+            decodedValue = value,
+        )
+    }
+
+    // ==================== STEP 1: MODE SWITCH (148F:2878 -> 148F:7601) ====================
 
     fun startStandardSwitch() {
         val standardCbw = ScsiBotProtocol.buildScsiStartStopCbw(
@@ -423,6 +719,103 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         _uiState.update { it.copy(showAlternateComposer = !it.showAlternateComposer) }
     }
 
+    // ==================== GITHUB AUTO-UPDATE ====================
+
+    fun checkForAppUpdates(manual: Boolean = true) {
+        if (_uiState.value.updateState.isChecking) return
+        _uiState.update {
+            it.copy(
+                updateState = it.updateState.copy(
+                    isChecking = true,
+                    statusMessage = "Checking ${GitHubRepoConfig.OWNER}/${GitHubRepoConfig.REPO}...",
+                ),
+            )
+        }
+
+        viewModelScope.launch {
+            when (val outcome = GitHubRepoConfig.checkLatestUpdate(appContext)) {
+                is GitHubUpdateOutcome.Success -> {
+                    val label = outcome.releaseTag ?: outcome.commitShaShort ?: "latest"
+                    if (manual || outcome.updateAvailable) {
+                        appendLog(
+                            if (outcome.updateAvailable) LogLevel.SUCCESS else LogLevel.INFO,
+                            if (outcome.updateAvailable) {
+                                "App update found on GitHub ($label)"
+                            } else {
+                                "GitHub update check: up to date ($label)"
+                            },
+                            outcome.commitMessage,
+                        )
+                    }
+                    _uiState.update {
+                        it.copy(
+                            updateState = it.updateState.copy(
+                                isChecking = false,
+                                updateAvailable = outcome.updateAvailable,
+                                remoteIdentifier = outcome.remoteIdentifier,
+                                releaseTag = outcome.releaseTag,
+                                commitShaShort = outcome.commitShaShort,
+                                commitMessage = outcome.commitMessage,
+                                publishedAt = outcome.publishedAt,
+                                downloadUrl = outcome.downloadUrl,
+                                statusMessage = if (outcome.updateAvailable) {
+                                    "New build available: $label"
+                                } else {
+                                    "Latest on GitHub: $label"
+                                },
+                            ),
+                        )
+                    }
+                }
+
+                is GitHubUpdateOutcome.Error -> {
+                    if (manual) {
+                        appendLog(LogLevel.WARN, "GitHub update check failed", outcome.message)
+                    }
+                    _uiState.update {
+                        it.copy(
+                            updateState = it.updateState.copy(
+                                isChecking = false,
+                                statusMessage = outcome.message,
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun setAutoUpdateEnabled(enabled: Boolean) {
+        GitHubRepoConfig.setAutoCheckEnabled(appContext, enabled)
+        _uiState.update {
+            it.copy(updateState = it.updateState.copy(autoCheckEnabled = enabled))
+        }
+        if (enabled) {
+            checkForAppUpdates(manual = false)
+        }
+    }
+
+    fun setUpdateDialogVisible(visible: Boolean) {
+        _uiState.update {
+            it.copy(updateState = it.updateState.copy(showUpdateDialog = visible))
+        }
+    }
+
+    fun markUpdateDownloadOpened() {
+        val remoteId = _uiState.value.updateState.remoteIdentifier ?: return
+        GitHubRepoConfig.setSeenIdentifier(appContext, remoteId)
+        _uiState.update {
+            it.copy(updateState = it.updateState.copy(updateAvailable = false))
+        }
+        appendLog(
+            LogLevel.INFO,
+            "Opened GitHub APK download link",
+            _uiState.value.updateState.downloadUrl,
+        )
+    }
+
+    // ==================== LOGS & HELPERS ====================
+
     fun clearLogs() {
         _uiState.update { it.copy(logs = emptyList()) }
         appendLog(LogLevel.INFO, "Log cleared")
@@ -449,7 +842,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 appendLog(
                     LogLevel.SUCCESS,
                     "148F:7601 is already attached!",
-                    "Device appears to already be in WiFi mode (${wifi.deviceName}).",
+                    "Device is already in WiFi mode (${wifi.deviceName}). Use Step 2 to read MT7601U registers.",
                 )
                 _uiState.update {
                     it.copy(phase = SwitchPhase.SwitchedToWifi(wifi.toSummary(manager.hasPermission(wifi))))
@@ -513,7 +906,6 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 var claimedInterface: UsbInterface? = null
 
                 try {
-                    // Step 2: Inspect Interface 0 and claim with force = true
                     if (device.interfaceCount == 0) {
                         failSwitch("Device reports 0 interfaces", null)
                         return@withContext
@@ -566,7 +958,6 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     claimedInterface = intf0
                     appendLog(LogLevel.SUCCESS, "claimInterface(interface 0, force=true) -> true")
 
-                    // Step 3: Send CBW(s) over bulk OUT 0x08 and read CSW from bulk IN 0x84
                     appendLog(LogLevel.STEP, "Step 3: $label")
 
                     var allSucceeded = true
@@ -602,7 +993,6 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                             "${stepLabel}Bulk OUT sent $outResult / ${payload.size} bytes OK",
                         )
 
-                        // Read CSW from bulk IN 0x84
                         val rxSize = epIn.maxPacketSize.coerceAtLeast(512)
                         val rxBuffer = ByteArray(rxSize)
                         val inResult = connection.bulkTransfer(
@@ -613,9 +1003,6 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         )
 
                         if (inResult < 0) {
-                            // Note: Some devices drop off the USB bus immediately before returning CSW.
-                            // Still report the CSW read failure clearly and allow trying another message,
-                            // while detach/attach receiver will catch re-enumeration if it happened!
                             allSucceeded = false
                             failSwitch(
                                 message = "${stepLabel}bulkTransfer IN (CSW) failed on ep 0x%02X (ret=$inResult)".format(epIn.address),

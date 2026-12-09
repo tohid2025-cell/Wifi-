@@ -1,5 +1,7 @@
 package com.example.ui
 
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
@@ -11,6 +13,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -18,7 +22,6 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -35,17 +38,22 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
-import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -63,7 +71,9 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -78,16 +88,21 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.BuildConfig
 import com.example.R
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.update.GitHubRepoConfig
+import com.example.update.UpdateUiState
 import com.example.usb.LogEntry
 import com.example.usb.LogLevel
+import com.example.usb.Mt7601uProbeResult
 import com.example.usb.ScsiBotProtocol
 import com.example.usb.SwitchMessagePreset
 import com.example.usb.SwitchPhase
@@ -102,6 +117,7 @@ fun UsbSwitcherScreen(
     state: UsbSwitcherUiState,
     onRefreshDevices: () -> Unit,
     onStartStandardSwitch: () -> Unit,
+    onInspectMt7601u: () -> Unit,
     onSendCustomMessage: () -> Unit,
     onSendBotReset: () -> Unit,
     onToggleAlternateComposer: () -> Unit,
@@ -110,10 +126,37 @@ fun UsbSwitcherScreen(
     onUpdateSecondaryHex: (String?) -> Unit,
     onClearLogs: () -> Unit,
     onBuildPlainLogs: () -> String,
+    onOpenUpdateDialog: (Boolean) -> Unit,
+    onCheckUpdatesNow: () -> Unit,
+    onSetAutoUpdate: (Boolean) -> Unit,
+    onMarkUpdateDownloadOpened: () -> Unit,
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
+
+    val openDownloadUrl: (String) -> Unit = { url ->
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+            context.startActivity(intent)
+            onMarkUpdateDownloadOpened()
+        }.onFailure { err ->
+            scope.launch {
+                snackbarHostState.showSnackbar("Could not open link: ${err.message}")
+            }
+        }
+    }
+
+    if (state.updateState.showUpdateDialog) {
+        GitHubUpdateDialog(
+            updateState = state.updateState,
+            onDismiss = { onOpenUpdateDialog(false) },
+            onCheckNow = onCheckUpdatesNow,
+            onToggleAutoCheck = onSetAutoUpdate,
+            onDownload = { openDownloadUrl(state.updateState.downloadUrl) },
+        )
+    }
 
     Scaffold(
         modifier = Modifier.fillMaxSize(),
@@ -156,6 +199,25 @@ fun UsbSwitcherScreen(
                     }
                 },
                 actions = {
+                    IconButton(
+                        onClick = { onOpenUpdateDialog(true) },
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("update_dialog_button"),
+                    ) {
+                        BadgedBox(
+                            badge = {
+                                if (state.updateState.updateAvailable) {
+                                    Badge(containerColor = MaterialTheme.colorScheme.tertiary)
+                                }
+                            },
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.SystemUpdate,
+                                contentDescription = stringResource(R.string.action_updates),
+                            )
+                        }
+                    }
                     IconButton(
                         onClick = onRefreshDevices,
                         modifier = Modifier
@@ -210,12 +272,14 @@ fun UsbSwitcherScreen(
                         ControlPaneContent(
                             state = state,
                             onStartStandardSwitch = onStartStandardSwitch,
+                            onInspectMt7601u = onInspectMt7601u,
                             onSendCustomMessage = onSendCustomMessage,
                             onSendBotReset = onSendBotReset,
                             onToggleAlternateComposer = onToggleAlternateComposer,
                             onSelectPreset = onSelectPreset,
                             onUpdateCustomHex = onUpdateCustomHex,
                             onUpdateSecondaryHex = onUpdateSecondaryHex,
+                            onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
                     }
 
@@ -244,19 +308,21 @@ fun UsbSwitcherScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 420.dp)
+                            .heightIn(max = 430.dp)
                             .verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         ControlPaneContent(
                             state = state,
                             onStartStandardSwitch = onStartStandardSwitch,
+                            onInspectMt7601u = onInspectMt7601u,
                             onSendCustomMessage = onSendCustomMessage,
                             onSendBotReset = onSendBotReset,
                             onToggleAlternateComposer = onToggleAlternateComposer,
                             onSelectPreset = onSelectPreset,
                             onUpdateCustomHex = onUpdateCustomHex,
                             onUpdateSecondaryHex = onUpdateSecondaryHex,
+                            onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
                     }
 
@@ -283,13 +349,22 @@ fun UsbSwitcherScreen(
 private fun ControlPaneContent(
     state: UsbSwitcherUiState,
     onStartStandardSwitch: () -> Unit,
+    onInspectMt7601u: () -> Unit,
     onSendCustomMessage: () -> Unit,
     onSendBotReset: () -> Unit,
     onToggleAlternateComposer: () -> Unit,
     onSelectPreset: (SwitchMessagePreset) -> Unit,
     onUpdateCustomHex: (String) -> Unit,
     onUpdateSecondaryHex: (String?) -> Unit,
+    onDownloadUpdate: () -> Unit,
 ) {
+    if (state.updateState.updateAvailable) {
+        UpdateAvailableBanner(
+            updateState = state.updateState,
+            onDownload = onDownloadUpdate,
+        )
+    }
+
     if (!state.isUsbHostSupported) {
         Surface(
             color = MaterialTheme.colorScheme.secondaryContainer,
@@ -314,11 +389,12 @@ private fun ControlPaneContent(
     PrimaryActionControls(
         state = state,
         onStartStandardSwitch = onStartStandardSwitch,
+        onInspectMt7601u = onInspectMt7601u,
         onToggleAlternateComposer = onToggleAlternateComposer,
         onSendBotReset = onSendBotReset,
     )
 
-    AnimatedVisibility(visible = state.showAlternateComposer) {
+    AnimatedVisibility(visible = state.showAlternateComposer && state.targetWifiDevice == null) {
         AlternateMessageComposer(
             state = state,
             onSelectPreset = onSelectPreset,
@@ -330,17 +406,73 @@ private fun ControlPaneContent(
 }
 
 @Composable
+private fun UpdateAvailableBanner(
+    updateState: UpdateUiState,
+    onDownload: () -> Unit,
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("update_available_banner"),
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.tertiaryContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.6f)),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "New GitHub Build Ready",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                )
+                Text(
+                    text = updateState.releaseTag ?: updateState.commitShaShort ?: "Latest APK",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f),
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            Button(
+                onClick = onDownload,
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("banner_download_update_button"),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                shape = RoundedCornerShape(8.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.tertiary,
+                    contentColor = MaterialTheme.colorScheme.onTertiary,
+                ),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Download,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(text = "Download", style = MaterialTheme.typography.labelMedium)
+            }
+        }
+    }
+}
+
+@Composable
 private fun DeviceStatusCard(state: UsbSwitcherUiState) {
     val wifiDevice = state.targetWifiDevice
     val massDevice = state.targetMassStorageDevice
     val isBusy = state.phase is SwitchPhase.Switching ||
         state.phase is SwitchPhase.RequestingPermission ||
-        state.phase is SwitchPhase.AwaitingReenumeration
+        state.phase is SwitchPhase.AwaitingReenumeration ||
+        state.phase is SwitchPhase.InspectingMt7601u
 
     val accentColor by animateColorAsState(
         targetValue = when {
-            wifiDevice != null -> MaterialTheme.colorScheme.tertiary
             state.phase is SwitchPhase.Failed -> MaterialTheme.colorScheme.error
+            wifiDevice != null -> MaterialTheme.colorScheme.tertiary
             massDevice != null -> MaterialTheme.colorScheme.secondary
             else -> MaterialTheme.colorScheme.outline
         },
@@ -377,12 +509,14 @@ private fun DeviceStatusCard(state: UsbSwitcherUiState) {
                     )
                     Text(
                         text = when {
-                            wifiDevice != null -> "WiFi Mode Active (148F:7601)"
+                            state.phase is SwitchPhase.InspectingMt7601u -> "Reading MT7601U Registers..."
+                            state.phase is SwitchPhase.Mt7601uInspected -> "MT7601U Verified (148F:7601)"
+                            wifiDevice != null -> "MT7601U Ready (148F:7601)"
                             state.phase is SwitchPhase.AwaitingReenumeration -> "Re-enumerating..."
                             state.phase is SwitchPhase.Switching -> "Sending SCSI Eject..."
                             state.phase is SwitchPhase.RequestingPermission -> "Awaiting Permission..."
                             massDevice != null -> "Mass Storage Ready (148F:2878)"
-                            else -> "Waiting for 148F:2878"
+                            else -> "Waiting for 148F:2878 or 148F:7601"
                         },
                         style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.onSurface,
@@ -398,7 +532,7 @@ private fun DeviceStatusCard(state: UsbSwitcherUiState) {
                 } else if (wifiDevice != null) {
                     Icon(
                         imageVector = Icons.Rounded.Wifi,
-                        contentDescription = "WiFi device attached",
+                        contentDescription = "MT7601U attached",
                         tint = MaterialTheme.colorScheme.tertiary,
                     )
                 }
@@ -407,6 +541,9 @@ private fun DeviceStatusCard(state: UsbSwitcherUiState) {
             when {
                 wifiDevice != null -> {
                     DeviceDetailBlock(device = wifiDevice, isWifiMode = true)
+                    state.mt7601uProbeResult?.let { probe ->
+                        Mt7601uProbeSummaryBlock(probe = probe)
+                    }
                 }
 
                 massDevice != null -> {
@@ -415,7 +552,7 @@ private fun DeviceStatusCard(state: UsbSwitcherUiState) {
 
                 else -> {
                     Text(
-                        text = "Connect the 148F:2878 USB adapter via OTG. Connected USB devices: ${state.connectedDevices.size}.",
+                        text = "Connect 148F:2878 (Step 1) or 148F:7601 (Step 2) via USB OTG. Connected USB devices: ${state.connectedDevices.size}.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -477,7 +614,7 @@ private fun DeviceDetailBlock(device: UsbDeviceSummary, isWifiMode: Boolean) {
 
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(
-            text = "${device.vidPidHex()} · ${device.productName ?: device.manufacturerName ?: "Ralink/MediaTek"} · ${device.deviceName}",
+            text = "${device.vidPidHex()} · ${device.productName ?: device.manufacturerName ?: "MediaTek MT7601U"} · ${device.deviceName}",
             style = MaterialTheme.typography.labelMedium,
             color = if (isWifiMode) {
                 MaterialTheme.colorScheme.tertiary
@@ -490,7 +627,7 @@ private fun DeviceDetailBlock(device: UsbDeviceSummary, isWifiMode: Boolean) {
                 "if${intf.id}:${intf.tripleHex()} (${intf.endpoints.size} ep)"
             }
             Text(
-                text = "Re-enumerated interfaces: $ifaceSummary",
+                text = "$ifaceSummary · perm=${if (device.hasPermission) "GRANTED" else "NEEDED"}",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -505,6 +642,53 @@ private fun DeviceDetailBlock(device: UsbDeviceSummary, isWifiMode: Boolean) {
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun Mt7601uProbeSummaryBlock(probe: Mt7601uProbeResult) {
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("mt7601u_probe_summary"),
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = "MT_ASIC_VERSION (0x0000): ${probe.asicRead.valueHex()}  [raw: ${probe.asicRead.rawHex()}]",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.tertiary,
+            )
+            Text(
+                text = "MT_MAC_CSR0 (0x1000):     ${probe.macRead.valueHex()}  [raw: ${probe.macRead.rawHex()}]",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                probe.endpoints.forEach { ep ->
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = MaterialTheme.colorScheme.background.copy(alpha = 0.7f),
+                    ) {
+                        Text(
+                            text = "${ep.addressHex()} ${ep.directionLabel()} ${ep.typeLabel()} ${ep.maxPacketSize}B",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -571,18 +755,63 @@ private fun ErrorBanner(phase: SwitchPhase.Failed) {
 private fun PrimaryActionControls(
     state: UsbSwitcherUiState,
     onStartStandardSwitch: () -> Unit,
+    onInspectMt7601u: () -> Unit,
     onToggleAlternateComposer: () -> Unit,
     onSendBotReset: () -> Unit,
 ) {
     val isBusy = state.phase is SwitchPhase.Switching ||
-        state.phase is SwitchPhase.RequestingPermission
-    val hasMassStorage = state.targetMassStorageDevice != null
-    val hasPermission = state.targetMassStorageDevice?.hasPermission == true
+        state.phase is SwitchPhase.RequestingPermission ||
+        state.phase is SwitchPhase.InspectingMt7601u
+    val wifiDevice = state.targetWifiDevice
+    val massDevice = state.targetMassStorageDevice
 
+    if (wifiDevice != null) {
+        Button(
+            onClick = onInspectMt7601u,
+            enabled = !isBusy,
+            modifier = Modifier
+                .fillMaxWidth()
+                .minimumInteractiveComponentSize()
+                .testTag("inspect_mt7601u_button"),
+            shape = RoundedCornerShape(12.dp),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = MaterialTheme.colorScheme.tertiary,
+                contentColor = MaterialTheme.colorScheme.onTertiary,
+            ),
+        ) {
+            if (isBusy) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.onTertiary,
+                )
+                Spacer(Modifier.width(10.dp))
+            } else {
+                Icon(
+                    imageVector = Icons.Rounded.Memory,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+            }
+            Text(
+                text = if (wifiDevice.hasPermission) {
+                    stringResource(R.string.action_inspect_mt7601u)
+                } else {
+                    stringResource(R.string.action_grant_and_inspect)
+                },
+                style = MaterialTheme.typography.labelLarge,
+            )
+        }
+        return
+    }
+
+    val hasPermission = massDevice?.hasPermission == true
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Button(
             onClick = onStartStandardSwitch,
-            enabled = !isBusy && state.targetWifiDevice == null,
+            enabled = !isBusy,
             modifier = Modifier
                 .fillMaxWidth()
                 .minimumInteractiveComponentSize()
@@ -603,21 +832,17 @@ private fun PrimaryActionControls(
                 Spacer(Modifier.width(10.dp))
             } else {
                 Icon(
-                    imageVector = if (state.targetWifiDevice != null) {
-                        Icons.Rounded.CheckCircle
-                    } else {
-                        Icons.Rounded.Usb
-                    },
+                    imageVector = Icons.Rounded.Usb,
                     contentDescription = null,
                     modifier = Modifier.size(18.dp),
                 )
                 Spacer(Modifier.width(8.dp))
             }
             Text(
-                text = when {
-                    state.targetWifiDevice != null -> "Switched to 148F:7601"
-                    hasMassStorage && !hasPermission -> stringResource(R.string.action_grant_and_switch)
-                    else -> stringResource(R.string.action_switch_mode)
+                text = if (massDevice != null && !hasPermission) {
+                    stringResource(R.string.action_grant_and_switch)
+                } else {
+                    stringResource(R.string.action_switch_mode)
                 },
                 style = MaterialTheme.typography.labelLarge,
             )
@@ -660,7 +885,7 @@ private fun PrimaryActionControls(
 
             OutlinedButton(
                 onClick = onSendBotReset,
-                enabled = hasMassStorage && !isBusy,
+                enabled = massDevice != null && !isBusy,
                 modifier = Modifier
                     .minimumInteractiveComponentSize()
                     .testTag("bot_reset_button"),
@@ -798,6 +1023,134 @@ private fun AlternateMessageComposer(
             }
         }
     }
+}
+
+@Composable
+private fun GitHubUpdateDialog(
+    updateState: UpdateUiState,
+    onDismiss: () -> Unit,
+    onCheckNow: () -> Unit,
+    onToggleAutoCheck: (Boolean) -> Unit,
+    onDownload: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.SystemUpdate,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+                Text(
+                    text = "GitHub Auto-Update",
+                    style = MaterialTheme.typography.titleMedium,
+                )
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Repo: ${GitHubRepoConfig.OWNER}/${GitHubRepoConfig.REPO}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                Text(
+                    text = "Installed: v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Auto-check on launch",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Switch(
+                        checked = updateState.autoCheckEnabled,
+                        onCheckedChange = onToggleAutoCheck,
+                        modifier = Modifier.testTag("auto_update_switch"),
+                    )
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = updateState.statusMessage ?: "Tap Check Now to query GitHub",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (updateState.updateAvailable) {
+                                MaterialTheme.colorScheme.tertiary
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
+                        )
+                        if (!updateState.commitMessage.isNullOrBlank()) {
+                            Text(
+                                text = updateState.commitMessage,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (!updateState.publishedAt.isNullOrBlank()) {
+                            Text(
+                                text = updateState.publishedAt,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onDownload,
+                modifier = Modifier.testTag("dialog_download_apk_button"),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Download,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text("Download APK")
+            }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                TextButton(
+                    onClick = onCheckNow,
+                    enabled = !updateState.isChecking,
+                    modifier = Modifier.testTag("dialog_check_update_button"),
+                ) {
+                    if (updateState.isChecking) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 2.dp,
+                        )
+                        Spacer(Modifier.width(6.dp))
+                    }
+                    Text("Check Now")
+                }
+                TextButton(onClick = onDismiss) {
+                    Text("Close")
+                }
+            }
+        },
+    )
 }
 
 @Composable
