@@ -1,0 +1,984 @@
+package com.example.ui
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Usb
+import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.example.R
+import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.usb.LogEntry
+import com.example.usb.LogLevel
+import com.example.usb.ScsiBotProtocol
+import com.example.usb.SwitchMessagePreset
+import com.example.usb.SwitchPhase
+import com.example.usb.UsbDeviceSummary
+import com.example.usb.UsbSwitcherUiState
+import com.example.usb.UsbTargetConstants
+import kotlinx.coroutines.launch
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun UsbSwitcherScreen(
+    state: UsbSwitcherUiState,
+    onRefreshDevices: () -> Unit,
+    onStartStandardSwitch: () -> Unit,
+    onSendCustomMessage: () -> Unit,
+    onSendBotReset: () -> Unit,
+    onToggleAlternateComposer: () -> Unit,
+    onSelectPreset: (SwitchMessagePreset) -> Unit,
+    onUpdateCustomHex: (String) -> Unit,
+    onUpdateSecondaryHex: (String?) -> Unit,
+    onClearLogs: () -> Unit,
+    onBuildPlainLogs: () -> String,
+) {
+    val snackbarHostState = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+    val clipboard = LocalClipboardManager.current
+
+    Scaffold(
+        modifier = Modifier.fillMaxSize(),
+        contentWindowInsets = WindowInsets.safeDrawing,
+        containerColor = MaterialTheme.colorScheme.background,
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+        topBar = {
+            TopAppBar(
+                title = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Usb,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier
+                                    .padding(7.dp)
+                                    .size(20.dp),
+                            )
+                        }
+                        Column {
+                            Text(
+                                text = stringResource(R.string.app_name),
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = "148F:2878 -> 148F:7601",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                },
+                actions = {
+                    IconButton(
+                        onClick = onRefreshDevices,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("refresh_devices_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = stringResource(R.string.action_refresh),
+                        )
+                    }
+                    IconButton(
+                        onClick = onClearLogs,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("clear_logs_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteSweep,
+                            contentDescription = stringResource(R.string.action_clear_logs),
+                        )
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background,
+                    titleContentColor = MaterialTheme.colorScheme.onBackground,
+                ),
+            )
+        },
+    ) { innerPadding ->
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding),
+        ) {
+            val isWide = maxWidth >= 760.dp
+
+            if (isWide) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(0.46f)
+                            .fillMaxHeight()
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        ControlPaneContent(
+                            state = state,
+                            onStartStandardSwitch = onStartStandardSwitch,
+                            onSendCustomMessage = onSendCustomMessage,
+                            onSendBotReset = onSendBotReset,
+                            onToggleAlternateComposer = onToggleAlternateComposer,
+                            onSelectPreset = onSelectPreset,
+                            onUpdateCustomHex = onUpdateCustomHex,
+                            onUpdateSecondaryHex = onUpdateSecondaryHex,
+                        )
+                    }
+
+                    LiveLogPanel(
+                        logs = state.logs,
+                        onCopyLogs = {
+                            clipboard.setText(AnnotatedString(onBuildPlainLogs()))
+                            scope.launch {
+                                snackbarHostState.showSnackbar("Copied ${state.logs.size} log entries")
+                            }
+                        },
+                        modifier = Modifier
+                            .weight(0.54f)
+                            .fillMaxHeight(),
+                    )
+                }
+            } else {
+                Column(
+                    modifier = Modifier
+                        .widthIn(max = 640.dp)
+                        .align(Alignment.TopCenter)
+                        .fillMaxSize()
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 420.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        ControlPaneContent(
+                            state = state,
+                            onStartStandardSwitch = onStartStandardSwitch,
+                            onSendCustomMessage = onSendCustomMessage,
+                            onSendBotReset = onSendBotReset,
+                            onToggleAlternateComposer = onToggleAlternateComposer,
+                            onSelectPreset = onSelectPreset,
+                            onUpdateCustomHex = onUpdateCustomHex,
+                            onUpdateSecondaryHex = onUpdateSecondaryHex,
+                        )
+                    }
+
+                    LiveLogPanel(
+                        logs = state.logs,
+                        onCopyLogs = {
+                            clipboard.setText(AnnotatedString(onBuildPlainLogs()))
+                            scope.launch {
+                                snackbarHostState.showSnackbar("Copied ${state.logs.size} log entries")
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .heightIn(min = 200.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ControlPaneContent(
+    state: UsbSwitcherUiState,
+    onStartStandardSwitch: () -> Unit,
+    onSendCustomMessage: () -> Unit,
+    onSendBotReset: () -> Unit,
+    onToggleAlternateComposer: () -> Unit,
+    onSelectPreset: (SwitchMessagePreset) -> Unit,
+    onUpdateCustomHex: (String) -> Unit,
+    onUpdateSecondaryHex: (String?) -> Unit,
+) {
+    if (!state.isUsbHostSupported) {
+        Surface(
+            color = MaterialTheme.colorScheme.secondaryContainer,
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(
+                text = stringResource(R.string.usb_host_unsupported),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.padding(12.dp),
+            )
+        }
+    }
+
+    DeviceStatusCard(state = state)
+
+    if (state.phase is SwitchPhase.Failed) {
+        ErrorBanner(phase = state.phase)
+    }
+
+    PrimaryActionControls(
+        state = state,
+        onStartStandardSwitch = onStartStandardSwitch,
+        onToggleAlternateComposer = onToggleAlternateComposer,
+        onSendBotReset = onSendBotReset,
+    )
+
+    AnimatedVisibility(visible = state.showAlternateComposer) {
+        AlternateMessageComposer(
+            state = state,
+            onSelectPreset = onSelectPreset,
+            onUpdateCustomHex = onUpdateCustomHex,
+            onUpdateSecondaryHex = onUpdateSecondaryHex,
+            onSendCustomMessage = onSendCustomMessage,
+        )
+    }
+}
+
+@Composable
+private fun DeviceStatusCard(state: UsbSwitcherUiState) {
+    val wifiDevice = state.targetWifiDevice
+    val massDevice = state.targetMassStorageDevice
+    val isBusy = state.phase is SwitchPhase.Switching ||
+        state.phase is SwitchPhase.RequestingPermission ||
+        state.phase is SwitchPhase.AwaitingReenumeration
+
+    val accentColor by animateColorAsState(
+        targetValue = when {
+            wifiDevice != null -> MaterialTheme.colorScheme.tertiary
+            state.phase is SwitchPhase.Failed -> MaterialTheme.colorScheme.error
+            massDevice != null -> MaterialTheme.colorScheme.secondary
+            else -> MaterialTheme.colorScheme.outline
+        },
+        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        label = "status_accent",
+    )
+
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("device_status_card"),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.55f)),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(12.dp)
+                            .clip(CircleShape)
+                            .background(accentColor),
+                    )
+                    Text(
+                        text = when {
+                            wifiDevice != null -> "WiFi Mode Active (148F:7601)"
+                            state.phase is SwitchPhase.AwaitingReenumeration -> "Re-enumerating..."
+                            state.phase is SwitchPhase.Switching -> "Sending SCSI Eject..."
+                            state.phase is SwitchPhase.RequestingPermission -> "Awaiting Permission..."
+                            massDevice != null -> "Mass Storage Ready (148F:2878)"
+                            else -> "Waiting for 148F:2878"
+                        },
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+
+                if (isBusy) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                } else if (wifiDevice != null) {
+                    Icon(
+                        imageVector = Icons.Rounded.Wifi,
+                        contentDescription = "WiFi device attached",
+                        tint = MaterialTheme.colorScheme.tertiary,
+                    )
+                }
+            }
+
+            when {
+                wifiDevice != null -> {
+                    DeviceDetailBlock(device = wifiDevice, isWifiMode = true)
+                }
+
+                massDevice != null -> {
+                    DeviceDetailBlock(device = massDevice, isWifiMode = false)
+                }
+
+                else -> {
+                    Text(
+                        text = "Connect the 148F:2878 USB adapter via OTG. Connected USB devices: ${state.connectedDevices.size}.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            if (state.lastDetachedVidPid != null || state.lastAttachedVidPid != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    state.lastDetachedVidPid?.let { vidPid ->
+                        EventBadge(
+                            label = "DETACH $vidPid",
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                        )
+                    }
+                    state.lastAttachedVidPid?.let { vidPid ->
+                        EventBadge(
+                            label = "ATTACH $vidPid",
+                            containerColor = if (vidPid == "148F:7601") {
+                                MaterialTheme.colorScheme.tertiaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.primaryContainer
+                            },
+                            contentColor = if (vidPid == "148F:7601") {
+                                MaterialTheme.colorScheme.onTertiaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            },
+                        )
+                    }
+                }
+            }
+
+            val otherDevices = state.connectedDevices.filterNot {
+                it.isMassStorageTarget || it.isWifiTarget
+            }
+            if (otherDevices.isNotEmpty()) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
+                Text(
+                    text = "Other USB devices (${otherDevices.size}): " +
+                        otherDevices.joinToString(", ") { "${it.vidPidHex()} (${it.productName ?: "USB"})" },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeviceDetailBlock(device: UsbDeviceSummary, isWifiMode: Boolean) {
+    val if0 = device.interfaces.firstOrNull()
+    val epOut = if0?.endpoints?.firstOrNull { it.address == UsbTargetConstants.EXPECTED_EP_OUT_ADDR }
+        ?: if0?.endpoints?.firstOrNull()
+    val epIn = if0?.endpoints?.firstOrNull { it.address == UsbTargetConstants.EXPECTED_EP_IN_ADDR }
+
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+            text = "${device.vidPidHex()} · ${device.productName ?: device.manufacturerName ?: "Ralink/MediaTek"} · ${device.deviceName}",
+            style = MaterialTheme.typography.labelMedium,
+            color = if (isWifiMode) {
+                MaterialTheme.colorScheme.tertiary
+            } else {
+                MaterialTheme.colorScheme.primary
+            },
+        )
+        if (isWifiMode) {
+            val ifaceSummary = device.interfaces.joinToString(" | ") { intf ->
+                "if${intf.id}:${intf.tripleHex()} (${intf.endpoints.size} ep)"
+            }
+            Text(
+                text = "Re-enumerated interfaces: $ifaceSummary",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        } else if (if0 != null) {
+            val epInfo = buildString {
+                append("if0 ${if0.tripleHex()}")
+                if (epOut != null) append(" · OUT ${epOut.addressHex()} (${epOut.maxPacketSize}B)")
+                if (epIn != null) append(" · IN ${epIn.addressHex()} (${epIn.maxPacketSize}B)")
+            }
+            Text(
+                text = "$epInfo · perm=${if (device.hasPermission) "GRANTED" else "NEEDED"}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun EventBadge(
+    label: String,
+    containerColor: Color,
+    contentColor: Color,
+) {
+    Surface(
+        shape = RoundedCornerShape(6.dp),
+        color = containerColor,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = contentColor,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+        )
+    }
+}
+
+@Composable
+private fun ErrorBanner(phase: SwitchPhase.Failed) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("error_banner"),
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.errorContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.6f)),
+    ) {
+        Row(
+            modifier = Modifier.padding(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.Top,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.ErrorOutline,
+                contentDescription = "Error",
+                tint = MaterialTheme.colorScheme.error,
+                modifier = Modifier.size(20.dp),
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = phase.message,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                )
+                if (!phase.detail.isNullOrBlank()) {
+                    Text(
+                        text = phase.detail,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.9f),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PrimaryActionControls(
+    state: UsbSwitcherUiState,
+    onStartStandardSwitch: () -> Unit,
+    onToggleAlternateComposer: () -> Unit,
+    onSendBotReset: () -> Unit,
+) {
+    val isBusy = state.phase is SwitchPhase.Switching ||
+        state.phase is SwitchPhase.RequestingPermission
+    val hasMassStorage = state.targetMassStorageDevice != null
+    val hasPermission = state.targetMassStorageDevice?.hasPermission == true
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Button(
+            onClick = onStartStandardSwitch,
+            enabled = !isBusy && state.targetWifiDevice == null,
+            modifier = Modifier
+                .fillMaxWidth()
+                .minimumInteractiveComponentSize()
+                .testTag("switch_mode_button"),
+            shape = RoundedCornerShape(12.dp),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = MaterialTheme.colorScheme.primary,
+                contentColor = MaterialTheme.colorScheme.onPrimary,
+            ),
+        ) {
+            if (isBusy) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.onPrimary,
+                )
+                Spacer(Modifier.width(10.dp))
+            } else {
+                Icon(
+                    imageVector = if (state.targetWifiDevice != null) {
+                        Icons.Rounded.CheckCircle
+                    } else {
+                        Icons.Rounded.Usb
+                    },
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+            }
+            Text(
+                text = when {
+                    state.targetWifiDevice != null -> "Switched to 148F:7601"
+                    hasMassStorage && !hasPermission -> stringResource(R.string.action_grant_and_switch)
+                    else -> stringResource(R.string.action_switch_mode)
+                },
+                style = MaterialTheme.typography.labelLarge,
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedButton(
+                onClick = onToggleAlternateComposer,
+                modifier = Modifier
+                    .weight(1f)
+                    .minimumInteractiveComponentSize()
+                    .testTag("toggle_alternate_button"),
+                shape = RoundedCornerShape(10.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Tune,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = stringResource(R.string.action_try_different),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.width(4.dp))
+                Icon(
+                    imageVector = if (state.showAlternateComposer) {
+                        Icons.Rounded.ExpandLess
+                    } else {
+                        Icons.Rounded.ExpandMore
+                    },
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+
+            OutlinedButton(
+                onClick = onSendBotReset,
+                enabled = hasMassStorage && !isBusy,
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("bot_reset_button"),
+                shape = RoundedCornerShape(10.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.RestartAlt,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(text = stringResource(R.string.action_bot_reset))
+            }
+        }
+    }
+}
+
+@Composable
+private fun AlternateMessageComposer(
+    state: UsbSwitcherUiState,
+    onSelectPreset: (SwitchMessagePreset) -> Unit,
+    onUpdateCustomHex: (String) -> Unit,
+    onUpdateSecondaryHex: (String?) -> Unit,
+    onSendCustomMessage: () -> Unit,
+) {
+    val parsedPrimary by remember(state.customHexInput) {
+        derivedStateOf { ScsiBotProtocol.parseHexString(state.customHexInput) }
+    }
+    val cbwPreview by remember(parsedPrimary) {
+        derivedStateOf {
+            parsedPrimary.getOrNull()?.let { bytes ->
+                ScsiBotProtocol.describeCbwIfValid(bytes) ?: "Raw payload (${bytes.size} bytes)"
+            }
+        }
+    }
+    val isBusy = state.phase is SwitchPhase.Switching ||
+        state.phase is SwitchPhase.RequestingPermission
+
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("alternate_composer_card"),
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = "Alternate / Custom Bulk OUT (0x08) Message",
+                style = MaterialTheme.typography.titleSmall,
+            )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                ScsiBotProtocol.DEFAULT_PRESETS.forEach { preset ->
+                    FilterChip(
+                        selected = state.selectedPresetId == preset.id,
+                        onClick = { onSelectPreset(preset) },
+                        label = {
+                            Text(
+                                text = preset.name,
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                        },
+                        modifier = Modifier.testTag("preset_${preset.id}"),
+                    )
+                }
+            }
+
+            OutlinedTextField(
+                value = state.customHexInput,
+                onValueChange = onUpdateCustomHex,
+                label = { Text("Primary Hex Payload (OUT 0x08)") },
+                textStyle = MaterialTheme.typography.labelMedium.copy(
+                    fontFamily = JetBrainsMonoFontFamily,
+                ),
+                isError = parsedPrimary.isFailure,
+                supportingText = {
+                    val text = if (parsedPrimary.isSuccess) {
+                        cbwPreview ?: ""
+                    } else {
+                        parsedPrimary.exceptionOrNull()?.message ?: "Invalid hex"
+                    }
+                    Text(
+                        text = text,
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                },
+                minLines = 2,
+                maxLines = 4,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("custom_hex_input"),
+            )
+
+            if (state.secondaryHexInput != null) {
+                OutlinedTextField(
+                    value = state.secondaryHexInput,
+                    onValueChange = { onUpdateSecondaryHex(it) },
+                    label = { Text("Step 2 Hex Payload (optional)") },
+                    textStyle = MaterialTheme.typography.labelMedium.copy(
+                        fontFamily = JetBrainsMonoFontFamily,
+                    ),
+                    minLines = 2,
+                    maxLines = 3,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("secondary_hex_input"),
+                )
+            }
+
+            Button(
+                onClick = onSendCustomMessage,
+                enabled = !isBusy && parsedPrimary.isSuccess,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .minimumInteractiveComponentSize()
+                    .testTag("send_custom_button"),
+                shape = RoundedCornerShape(10.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.Send,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(text = stringResource(R.string.action_send_custom))
+            }
+        }
+    }
+}
+
+@Composable
+private fun LiveLogPanel(
+    logs: List<LogEntry>,
+    onCopyLogs: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(logs.size) {
+        if (logs.isNotEmpty()) {
+            listState.animateScrollToItem(logs.lastIndex)
+        }
+    }
+
+    Card(
+        modifier = modifier.testTag("live_log_panel"),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+    ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "Live Execution Log",
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                    ) {
+                        Text(
+                            text = "${logs.size}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+
+                IconButton(
+                    onClick = onCopyLogs,
+                    enabled = logs.isNotEmpty(),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("copy_logs_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ContentCopy,
+                        contentDescription = stringResource(R.string.action_copy_logs),
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+
+            if (logs.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(24.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "No USB events recorded yet.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            } else {
+                SelectionContainer(modifier = Modifier.fillMaxSize()) {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(logs, key = { it.id }) { entry ->
+                            LogEntryRow(entry = entry)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LogEntryRow(entry: LogEntry) {
+    val (badgeBg, badgeFg, titleColor) = when (entry.level) {
+        LogLevel.STEP -> Triple(
+            MaterialTheme.colorScheme.primaryContainer,
+            MaterialTheme.colorScheme.onPrimaryContainer,
+            MaterialTheme.colorScheme.primary,
+        )
+        LogLevel.TX -> Triple(
+            MaterialTheme.colorScheme.secondaryContainer,
+            MaterialTheme.colorScheme.onSecondaryContainer,
+            MaterialTheme.colorScheme.secondary,
+        )
+        LogLevel.RX -> Triple(
+            MaterialTheme.colorScheme.primaryContainer,
+            MaterialTheme.colorScheme.primary,
+            MaterialTheme.colorScheme.onSurface,
+        )
+        LogLevel.SUCCESS -> Triple(
+            MaterialTheme.colorScheme.tertiaryContainer,
+            MaterialTheme.colorScheme.onTertiaryContainer,
+            MaterialTheme.colorScheme.tertiary,
+        )
+        LogLevel.WARN -> Triple(
+            MaterialTheme.colorScheme.secondaryContainer,
+            MaterialTheme.colorScheme.secondary,
+            MaterialTheme.colorScheme.onSurface,
+        )
+        LogLevel.ERROR -> Triple(
+            MaterialTheme.colorScheme.errorContainer,
+            MaterialTheme.colorScheme.onErrorContainer,
+            MaterialTheme.colorScheme.error,
+        )
+        LogLevel.INFO -> Triple(
+            MaterialTheme.colorScheme.surfaceVariant,
+            MaterialTheme.colorScheme.onSurfaceVariant,
+            MaterialTheme.colorScheme.onSurface,
+        )
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(MaterialTheme.colorScheme.background.copy(alpha = 0.55f))
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = entry.timestamp,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Surface(
+                shape = RoundedCornerShape(4.dp),
+                color = badgeBg,
+            ) {
+                Text(
+                    text = entry.level.name,
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                    color = badgeFg,
+                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                )
+            }
+        }
+
+        Text(
+            text = entry.title,
+            style = MaterialTheme.typography.labelMedium,
+            color = titleColor,
+        )
+
+        if (!entry.detail.isNullOrBlank()) {
+            Text(
+                text = entry.detail,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}

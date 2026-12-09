@@ -1,0 +1,49 @@
+package com.example
+
+import android.content.Intent
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
+import androidx.compose.runtime.getValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.ui.UsbSwitcherScreen
+import com.example.ui.theme.UsbSwitcherTheme
+import com.example.usb.UsbSwitcherViewModel
+
+class MainActivity : ComponentActivity() {
+
+    private val viewModel: UsbSwitcherViewModel by viewModels()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        viewModel.onUsbIntentReceived(intent)
+
+        setContent {
+            UsbSwitcherTheme {
+                val state by viewModel.uiState.collectAsStateWithLifecycle()
+                UsbSwitcherScreen(
+                    state = state,
+                    onRefreshDevices = { viewModel.refreshDevices(silent = false) },
+                    onStartStandardSwitch = viewModel::startStandardSwitch,
+                    onSendCustomMessage = viewModel::sendCustomMessage,
+                    onSendBotReset = viewModel::sendBotReset,
+                    onToggleAlternateComposer = viewModel::toggleAlternateComposer,
+                    onSelectPreset = viewModel::selectPreset,
+                    onUpdateCustomHex = viewModel::updateCustomHexInput,
+                    onUpdateSecondaryHex = viewModel::updateSecondaryHexInput,
+                    onClearLogs = viewModel::clearLogs,
+                    onBuildPlainLogs = viewModel::buildPlainTextLogs,
+                )
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        viewModel.onUsbIntentReceived(intent)
+    }
+}

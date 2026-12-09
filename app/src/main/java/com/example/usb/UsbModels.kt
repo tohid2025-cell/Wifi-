@@ -1,0 +1,106 @@
+package com.example.usb
+
+object UsbTargetConstants {
+    const val TARGET_VID = 0x148F
+    const val TARGET_MASS_STORAGE_PID = 0x2878
+    const val TARGET_WIFI_PID = 0x7601
+
+    const val MASS_STORAGE_CLASS = 0x08
+    const val MASS_STORAGE_SUBCLASS_SCSI = 0x06
+    const val MASS_STORAGE_PROTOCOL_BOT = 0x50
+
+    const val EXPECTED_EP_IN_ADDR = 0x84
+    const val EXPECTED_EP_OUT_ADDR = 0x08
+    const val EXPECTED_MAX_PACKET = 512
+
+    const val USB_BULK_TIMEOUT_MS = 2500
+    const val REENUMERATION_WAIT_MS = 12000L
+}
+
+enum class LogLevel {
+    INFO,
+    STEP,
+    TX,
+    RX,
+    SUCCESS,
+    WARN,
+    ERROR,
+}
+
+data class LogEntry(
+    val id: Long,
+    val timestamp: String,
+    val level: LogLevel,
+    val title: String,
+    val detail: String? = null,
+)
+
+data class UsbEndpointSummary(
+    val address: Int,
+    val direction: Int,
+    val type: Int,
+    val maxPacketSize: Int,
+) {
+    fun addressHex(): String = "0x%02X".format(address)
+}
+
+data class UsbInterfaceSummary(
+    val id: Int,
+    val interfaceClass: Int,
+    val interfaceSubclass: Int,
+    val interfaceProtocol: Int,
+    val endpoints: List<UsbEndpointSummary>,
+) {
+    fun tripleHex(): String =
+        "0x%02X / 0x%02X / 0x%02X".format(interfaceClass, interfaceSubclass, interfaceProtocol)
+}
+
+data class UsbDeviceSummary(
+    val deviceName: String,
+    val vendorId: Int,
+    val productId: Int,
+    val productName: String?,
+    val manufacturerName: String?,
+    val hasPermission: Boolean,
+    val interfaces: List<UsbInterfaceSummary>,
+) {
+    fun vidPidHex(): String = "%04X:%04X".format(vendorId, productId)
+    val isMassStorageTarget: Boolean
+        get() = vendorId == UsbTargetConstants.TARGET_VID &&
+            productId == UsbTargetConstants.TARGET_MASS_STORAGE_PID
+    val isWifiTarget: Boolean
+        get() = vendorId == UsbTargetConstants.TARGET_VID &&
+            productId == UsbTargetConstants.TARGET_WIFI_PID
+}
+
+data class SwitchMessagePreset(
+    val id: String,
+    val name: String,
+    val description: String,
+    val hexPayload: String,
+    val secondaryHexPayload: String? = null,
+)
+
+sealed interface SwitchPhase {
+    data object Idle : SwitchPhase
+    data object RequestingPermission : SwitchPhase
+    data object Switching : SwitchPhase
+    data object AwaitingReenumeration : SwitchPhase
+    data class SwitchedToWifi(val device: UsbDeviceSummary) : SwitchPhase
+    data class Failed(val message: String, val detail: String? = null) : SwitchPhase
+}
+
+data class UsbSwitcherUiState(
+    val isUsbHostSupported: Boolean = true,
+    val connectedDevices: List<UsbDeviceSummary> = emptyList(),
+    val targetMassStorageDevice: UsbDeviceSummary? = null,
+    val targetWifiDevice: UsbDeviceSummary? = null,
+    val lastDetachedVidPid: String? = null,
+    val lastAttachedVidPid: String? = null,
+    val phase: SwitchPhase = SwitchPhase.Idle,
+    val showAlternateComposer: Boolean = false,
+    val selectedPresetId: String = "standard_eject",
+    val customHexInput: String = "",
+    val secondaryHexInput: String? = null,
+    val logs: List<LogEntry> = emptyList(),
+)
