@@ -3,6 +3,8 @@ name: Build Android APK
 on:
   push:
     branches: ["**"]
+    paths-ignore:
+      - "apk/**"
   workflow_dispatch:
 
 permissions:
@@ -10,6 +12,7 @@ permissions:
 
 jobs:
   build:
+    if: github.actor != 'github-actions[bot]'
     runs-on: ubuntu-latest
 
     steps:
@@ -73,6 +76,19 @@ jobs:
           name: USB-Switcher-debug-apk
           path: USB-Switcher-debug.apk
           retention-days: 30
+
+      - name: Commit APK into apk/ folder in repository (if permitted)
+        continue-on-error: true
+        run: |
+          mkdir -p apk
+          cp USB-Switcher-debug.apk apk/USB-Switcher.apk
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add apk/USB-Switcher.apk
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update USB-Switcher.apk [skip ci]"
+            git push
+          fi
 
       - name: Publish to Latest GitHub Release (if permitted)
         continue-on-error: true
