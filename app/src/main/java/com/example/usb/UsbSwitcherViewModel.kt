@@ -1819,11 +1819,152 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         appendLog(LogLevel.INFO, "Log cleared")
     }
 
-    fun buildPlainTextLogs(): String =
-        _uiState.value.logs.joinToString("\n") { entry ->
-            val head = "[${entry.timestamp}] [${entry.level.name}] ${entry.title}"
-            if (entry.detail.isNullOrBlank()) head else "$head\n  ${entry.detail.replace("\n", "\n  ")}"
+    fun buildPlainTextLogs(lastN: Int? = null): String {
+        val logs = _uiState.value.logs
+        if (logs.isEmpty()) return ""
+        val selected = if (lastN == null || logs.size <= lastN) {
+            logs
+        } else {
+            val tail = logs.takeLast(lastN)
+            val first = logs.first()
+            if (tail.first().id == first.id) tail else listOf(first) + tail
         }
+        return selected.joinToString("\n") { formatLogEntry(it, includeDetail = true) }
+    }
+
+    fun buildEssentialLogs(): String {
+        val logs = _uiState.value.logs
+        if (logs.isEmpty()) return ""
+
+        val out = mutableListOf<String>()
+        val header = logs.first()
+        out += formatLogEntry(header, includeDetail = false)
+
+        // Include latest cached/downloaded firmware summary if present
+        logs.lastOrNull {
+            it.title.contains("mt7601u.bin", ignoreCase = true) && !it.detail.isNullOrBlank()
+        }?.let { fwEntry ->
+            if (fwEntry.id != header.id) {
+                out += formatLogEntry(fwEntry, includeDetail = true)
+            }
+        }
+
+        // Start from the latest main Step 3 / Step 2 / Step 1 run to avoid re-copying old runs
+        val runStartIdx = logs.indexOfLast {
+            it.level == LogLevel.STEP && (
+                it.title.startsWith("Step 3: Uploading firmware") ||
+                    it.title.startsWith("Step 2.1:") ||
+                    it.title.startsWith("Step 1:")
+                )
+        }.takeIf { it >= 0 } ?: 1.coerceAtMost(logs.lastIndex)
+
+        // Include the latest attach event for 148F:7601 / 148F:2878 right before runStartIdx if relevant
+        logs.subList(0, runStartIdx).lastOrNull {
+            it.title.startsWith("USB ATTACHED:") || it.title.startsWith("MT7601U 148F:7601 attached")
+        }?.let { attachEntry ->
+            if (attachEntry.id != header.id) {
+                out += formatLogEntry(attachEntry, includeDetail = false)
+            }
+        }
+
+        val relevant = logs.subList(runStartIdx, logs.size)
+        var i = 0
+        while (i < relevant.size) {
+            val entry = relevant[i]
+            val isChunkStart = entry.level == LogLevel.STEP &&
+                (entry.title.startsWith("ILM chunk #") || entry.title.startsWith("DLM chunk #"))
+
+            if (!isChunkStart) {
+                val omitRedundantTxDetail = entry.level == LogLevel.TX &&
+                    entry.detail?.startsWith("bmRequestType=0x40") == true
+                out += formatLogEntry(entry, includeDetail = !omitRedundantTxDetail)
+                i++
+                continue
+            }
+
+            // Group all entries belonging to this firmware chunk until the next chunk / post-chunk step
+            val chunkEntries = mutableListOf<LogEntry>()
+            chunkEntries += entry
+            var j = i + 1
+            while (j < relevant.size) {
+                val next = relevant[j]
+                val nextStartsNewPhase = (next.level == LogLevel.STEP &&
+                    (next.title.startsWith("ILM chunk #") ||
+                        next.title.startsWith("DLM chunk #") ||
+                        next.title.startsWith("Step 3."))) ||
+                    (next.level == LogLevel.SUCCESS && next.title.contains("segment uploaded")) ||
+                    next.title.startsWith("releaseInterface") ||
+                    next.title.startsWith("UsbDeviceConnection")
+                if (nextStartsNewPhase) break
+                chunkEntries += next
+                j++
+            }
+
+            val hasWarnOrError = chunkEntries.any {
+                it.level == LogLevel.WARN || it.level == LogLevel.ERROR
+            }
+            val isLastChunkInLog = j >= relevant.size || relevant.subList(j, relevant.size).none {
+                it.level == LogLevel.STEP &&
+                    (it.title.startsWith("ILM chunk #") || it.title.startsWith("DLM chunk #"))
+            } && chunkEntries.none { it.title.contains("BIT(31) ACK") }
+
+            if (hasWarnOrError || isLastChunkInLog) {
+                chunkEntries.forEach { ce ->
+                    val omitTx = ce.level == LogLevel.TX &&
+                        ce.detail?.startsWith("bmRequestType=0x40") == true
+                    out += formatLogEntry(ce, includeDetail = !omitTx)
+                }
+            } else {
+                val bulkLine = chunkEntries.firstOrNull { it.title.contains("bulkTransfer OUT") }
+                    ?.title?.substringAfter("-> ")?.trim() ?: "?"
+                val ackLine = chunkEntries.firstOrNull { it.title.contains("BIT(31) ACK") }
+                    ?.title?.substringAfter("= ")?.trim() ?: "ACK"
+                val descIdx = chunkEntries.firstOrNull { it.title.contains("MT_TX_CPU_FROM_FCE_CPU_DESC_IDX") && it.level == LogLevel.TX }
+                    ?.title?.substringAfter("val=")?.substringBefore(",") ?: "?"
+                out += "[${entry.timestamp}] [CHUNK] ${entry.title} | bulk=$bulkLine | idx=$descIdx | $ackLine"
+
+                chunkEntries.filter { it.title.contains("POST_CHUNK1") }.forEach { post1 ->
+                    out += formatLogEntry(post1, includeDetail = false)
+                }
+            }
+
+            i = j
+        }
+
+        return out.joinToString("\n")
+    }
+
+    fun saveLogsToUri(uri: Uri, onComplete: (Boolean, String) -> Unit) {
+        val content = buildPlainTextLogs()
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    appContext.contentResolver.openOutputStream(uri)?.use { stream ->
+                        stream.write(content.toByteArray(Charsets.UTF_8))
+                        stream.flush()
+                    } ?: error("Unable to open output stream")
+                }
+            }
+            result.fold(
+                onSuccess = {
+                    val kb = content.length / 1024.0
+                    onComplete(true, "Saved full log (${"%.1f".format(Locale.US, kb)} KB)")
+                },
+                onFailure = { err ->
+                    onComplete(false, "Save failed: ${err.message ?: err::class.java.simpleName}")
+                },
+            )
+        }
+    }
+
+    private fun formatLogEntry(entry: LogEntry, includeDetail: Boolean): String {
+        val head = "[${entry.timestamp}] [${entry.level.name}] ${entry.title}"
+        return if (!includeDetail || entry.detail.isNullOrBlank()) {
+            head
+        } else {
+            "$head\n  ${entry.detail.replace("\n", "\n  ")}"
+        }
+    }
 
     private fun runSwitchWithPayloads(label: String, payloads: List<ByteArray>) {
         val manager = usbManager

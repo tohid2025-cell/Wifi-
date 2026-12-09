@@ -10,6 +10,7 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -36,7 +37,6 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
@@ -54,6 +54,7 @@ import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Restore
+import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Upload
@@ -119,6 +120,7 @@ import com.example.usb.SwitchPhase
 import com.example.usb.UsbDeviceSummary
 import com.example.usb.UsbSwitcherUiState
 import com.example.usb.UsbTargetConstants
+import java.util.Locale
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -143,7 +145,10 @@ fun UsbSwitcherScreen(
     onUploadFirmware: () -> Unit,
     onCheckFirmwareRunning: () -> Unit,
     onClearLogs: () -> Unit,
+    onBuildEssentialLogs: () -> String,
+    onBuildLastLogs: () -> String,
     onBuildPlainLogs: () -> String,
+    onSaveLogsToUri: (Uri, (Boolean, String) -> Unit) -> Unit,
     onOpenUpdateDialog: (Boolean) -> Unit,
     onCheckUpdatesNow: () -> Unit,
     onSetAutoUpdate: (Boolean) -> Unit,
@@ -159,6 +164,32 @@ fun UsbSwitcherScreen(
     ) { uri: Uri? ->
         if (uri != null) {
             onImportFirmwareFromUri(uri)
+        }
+    }
+
+    val saveLogsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/plain"),
+    ) { uri: Uri? ->
+        if (uri != null) {
+            onSaveLogsToUri(uri) { _, message ->
+                scope.launch {
+                    snackbarHostState.showSnackbar(message)
+                }
+            }
+        }
+    }
+
+    val copyToClipboardWithNotice: (String, String) -> Unit = { label, text ->
+        if (text.isBlank()) {
+            scope.launch { snackbarHostState.showSnackbar("No logs to copy") }
+        } else {
+            clipboard.setText(AnnotatedString(text))
+            val kb = text.length / 1024.0
+            scope.launch {
+                snackbarHostState.showSnackbar(
+                    "Copied $label (${"%.1f".format(Locale.US, kb)} KB)",
+                )
+            }
         }
     }
 
@@ -319,11 +350,19 @@ fun UsbSwitcherScreen(
 
                     LiveLogPanel(
                         logs = state.logs,
-                        onCopyLogs = {
-                            clipboard.setText(AnnotatedString(onBuildPlainLogs()))
-                            scope.launch {
-                                snackbarHostState.showSnackbar("Copied ${state.logs.size} log entries")
+                        onCopyKeyLogs = { copyToClipboardWithNotice("key summary", onBuildEssentialLogs()) },
+                        onCopyLastLogs = { copyToClipboardWithNotice("last 40 logs", onBuildLastLogs()) },
+                        onCopyAllLogs = { copyToClipboardWithNotice("all ${state.logs.size} logs", onBuildPlainLogs()) },
+                        onSaveLogs = {
+                            saveLogsLauncher.launch("mt7601u_log_v${BuildConfig.VERSION_NAME}.txt")
+                        },
+                        onCopySingleEntry = { entry ->
+                            val line = if (entry.detail.isNullOrBlank()) {
+                                "[${entry.timestamp}] [${entry.level.name}] ${entry.title}"
+                            } else {
+                                "[${entry.timestamp}] [${entry.level.name}] ${entry.title}\n${entry.detail}"
                             }
+                            copyToClipboardWithNotice("1 log entry", line)
                         },
                         modifier = Modifier
                             .weight(0.54f)
@@ -370,11 +409,19 @@ fun UsbSwitcherScreen(
 
                     LiveLogPanel(
                         logs = state.logs,
-                        onCopyLogs = {
-                            clipboard.setText(AnnotatedString(onBuildPlainLogs()))
-                            scope.launch {
-                                snackbarHostState.showSnackbar("Copied ${state.logs.size} log entries")
+                        onCopyKeyLogs = { copyToClipboardWithNotice("key summary", onBuildEssentialLogs()) },
+                        onCopyLastLogs = { copyToClipboardWithNotice("last 40 logs", onBuildLastLogs()) },
+                        onCopyAllLogs = { copyToClipboardWithNotice("all ${state.logs.size} logs", onBuildPlainLogs()) },
+                        onSaveLogs = {
+                            saveLogsLauncher.launch("mt7601u_log_v${BuildConfig.VERSION_NAME}.txt")
+                        },
+                        onCopySingleEntry = { entry ->
+                            val line = if (entry.detail.isNullOrBlank()) {
+                                "[${entry.timestamp}] [${entry.level.name}] ${entry.title}"
+                            } else {
+                                "[${entry.timestamp}] [${entry.level.name}] ${entry.title}\n${entry.detail}"
                             }
+                            copyToClipboardWithNotice("1 log entry", line)
                         },
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1548,14 +1595,18 @@ private fun GitHubUpdateDialog(
 @Composable
 private fun LiveLogPanel(
     logs: List<LogEntry>,
-    onCopyLogs: () -> Unit,
+    onCopyKeyLogs: () -> Unit,
+    onCopyLastLogs: () -> Unit,
+    onCopyAllLogs: () -> Unit,
+    onSaveLogs: () -> Unit,
+    onCopySingleEntry: (LogEntry) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val listState = rememberLazyListState()
 
     LaunchedEffect(logs.size) {
         if (logs.isNotEmpty()) {
-            listState.animateScrollToItem(logs.lastIndex)
+            listState.scrollToItem(logs.lastIndex)
         }
     }
 
@@ -1569,7 +1620,7 @@ private fun LiveLogPanel(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                    .padding(start = 14.dp, end = 12.dp, top = 10.dp, bottom = 4.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -1594,17 +1645,90 @@ private fun LiveLogPanel(
                     }
                 }
 
-                IconButton(
-                    onClick = onCopyLogs,
+                Text(
+                    text = "Tap any row to copy 1",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Button(
+                    onClick = onCopyKeyLogs,
+                    enabled = logs.isNotEmpty(),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("copy_key_logs_button"),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ContentCopy,
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = stringResource(R.string.action_copy_key_logs),
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onCopyLastLogs,
+                    enabled = logs.isNotEmpty(),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("copy_last_logs_button"),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.action_copy_last_logs),
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onCopyAllLogs,
                     enabled = logs.isNotEmpty(),
                     modifier = Modifier
                         .minimumInteractiveComponentSize()
                         .testTag("copy_logs_button"),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.action_copy_all_logs),
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onSaveLogs,
+                    enabled = logs.isNotEmpty(),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("save_logs_button"),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.ContentCopy,
-                        contentDescription = stringResource(R.string.action_copy_logs),
-                        modifier = Modifier.size(18.dp),
+                        imageVector = Icons.Rounded.SaveAlt,
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        text = stringResource(R.string.action_save_logs_file),
+                        style = MaterialTheme.typography.labelMedium,
                     )
                 }
             }
@@ -1625,16 +1749,17 @@ private fun LiveLogPanel(
                     )
                 }
             } else {
-                SelectionContainer(modifier = Modifier.fillMaxSize()) {
-                    LazyColumn(
-                        state = listState,
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        items(logs, key = { it.id }) { entry ->
-                            LogEntryRow(entry = entry)
-                        }
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(logs, key = { it.id }) { entry ->
+                        LogEntryRow(
+                            entry = entry,
+                            onClick = { onCopySingleEntry(entry) },
+                        )
                     }
                 }
             }
@@ -1643,7 +1768,10 @@ private fun LiveLogPanel(
 }
 
 @Composable
-private fun LogEntryRow(entry: LogEntry) {
+private fun LogEntryRow(
+    entry: LogEntry,
+    onClick: () -> Unit,
+) {
     val (badgeBg, badgeFg, titleColor) = when (entry.level) {
         LogLevel.STEP -> Triple(
             MaterialTheme.colorScheme.primaryContainer,
@@ -1687,6 +1815,7 @@ private fun LogEntryRow(entry: LogEntry) {
             .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
             .background(MaterialTheme.colorScheme.background.copy(alpha = 0.55f))
+            .clickable(onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {

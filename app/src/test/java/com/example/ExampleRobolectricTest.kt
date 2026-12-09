@@ -23,12 +23,17 @@ class ExampleRobolectricTest {
   }
 
   @Test
-  fun `app version is v1_4 and shown in first log line`() {
-    assertEquals("1.4", BuildConfig.VERSION_NAME)
-    assertEquals(5, BuildConfig.VERSION_CODE)
+  fun `app version is v1_5 and shown in first log line`() {
+    assertEquals("1.5", BuildConfig.VERSION_NAME)
+    assertEquals(6, BuildConfig.VERSION_CODE)
     val app = ApplicationProvider.getApplicationContext<Application>()
     val viewModel = UsbSwitcherViewModel(app)
     val firstLog = viewModel.uiState.value.logs.firstOrNull()
-    assertTrue("First log entry must exist and include v1.4", firstLog != null && firstLog.title.contains("v1.4"))
+    assertTrue("First log entry must exist and include v1.5", firstLog != null && firstLog.title.contains("v1.5"))
+
+    val keyLogs = viewModel.buildEssentialLogs()
+    val lastLogs = viewModel.buildPlainTextLogs(lastN = 40)
+    assertTrue(keyLogs.contains("v1.5"))
+    assertTrue(lastLogs.contains("v1.5"))
   }
 }

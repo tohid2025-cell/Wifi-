@@ -11,6 +11,10 @@
     <string name="action_refresh">Refresh USB devices</string>
     <string name="action_clear_logs">Clear logs</string>
     <string name="action_copy_logs">Copy logs</string>
+    <string name="action_copy_key_logs">Copy Key</string>
+    <string name="action_copy_last_logs">Last 40</string>
+    <string name="action_copy_all_logs">All</string>
+    <string name="action_save_logs_file">Save .txt</string>
     <string name="action_updates">Check app updates</string>
     <string name="action_download_firmware">Download firmware</string>
     <string name="action_pick_firmware">Pick file</string>
