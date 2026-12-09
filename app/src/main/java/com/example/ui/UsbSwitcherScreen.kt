@@ -142,7 +142,10 @@ fun UsbSwitcherScreen(
     onDeleteCachedFirmware: () -> Unit,
     onImportFirmwareFromUri: (Uri) -> Unit,
     onUpdateFirmwareChunkSize: (Int) -> Unit,
+    onSetUseUsbRequestUrb: (Boolean) -> Unit,
+    onSetSkipVendorReset: (Boolean) -> Unit,
     onUploadFirmware: () -> Unit,
+    onTest0x8000Boundary: () -> Unit,
     onCheckFirmwareRunning: () -> Unit,
     onClearLogs: () -> Unit,
     onBuildEssentialLogs: () -> String,
@@ -342,7 +345,10 @@ fun UsbSwitcherScreen(
                             onDeleteCachedFirmware = onDeleteCachedFirmware,
                             onPickFirmwareFile = { firmwarePickerLauncher.launch(arrayOf("*/*")) },
                             onUpdateFirmwareChunkSize = onUpdateFirmwareChunkSize,
+                            onSetUseUsbRequestUrb = onSetUseUsbRequestUrb,
+                            onSetSkipVendorReset = onSetSkipVendorReset,
                             onUploadFirmware = onUploadFirmware,
+                            onTest0x8000Boundary = onTest0x8000Boundary,
                             onCheckFirmwareRunning = onCheckFirmwareRunning,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
@@ -401,7 +407,10 @@ fun UsbSwitcherScreen(
                             onDeleteCachedFirmware = onDeleteCachedFirmware,
                             onPickFirmwareFile = { firmwarePickerLauncher.launch(arrayOf("*/*")) },
                             onUpdateFirmwareChunkSize = onUpdateFirmwareChunkSize,
+                            onSetUseUsbRequestUrb = onSetUseUsbRequestUrb,
+                            onSetSkipVendorReset = onSetSkipVendorReset,
                             onUploadFirmware = onUploadFirmware,
+                            onTest0x8000Boundary = onTest0x8000Boundary,
                             onCheckFirmwareRunning = onCheckFirmwareRunning,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
@@ -451,7 +460,10 @@ private fun ControlPaneContent(
     onDeleteCachedFirmware: () -> Unit,
     onPickFirmwareFile: () -> Unit,
     onUpdateFirmwareChunkSize: (Int) -> Unit,
+    onSetUseUsbRequestUrb: (Boolean) -> Unit,
+    onSetSkipVendorReset: (Boolean) -> Unit,
     onUploadFirmware: () -> Unit,
+    onTest0x8000Boundary: () -> Unit,
     onCheckFirmwareRunning: () -> Unit,
     onDownloadUpdate: () -> Unit,
 ) {
@@ -504,7 +516,10 @@ private fun ControlPaneContent(
         onDeleteCached = onDeleteCachedFirmware,
         onPickFile = onPickFirmwareFile,
         onUpdateChunkSize = onUpdateFirmwareChunkSize,
+        onSetUseUsbRequestUrb = onSetUseUsbRequestUrb,
+        onSetSkipVendorReset = onSetSkipVendorReset,
         onUpload = onUploadFirmware,
+        onTest0x8000Boundary = onTest0x8000Boundary,
         onCheckRunning = onCheckFirmwareRunning,
     )
 
@@ -1157,7 +1172,10 @@ private fun Mt7601uFirmwareCard(
     onDeleteCached: () -> Unit,
     onPickFile: () -> Unit,
     onUpdateChunkSize: (Int) -> Unit,
+    onSetUseUsbRequestUrb: (Boolean) -> Unit,
+    onSetSkipVendorReset: (Boolean) -> Unit,
     onUpload: () -> Unit,
+    onTest0x8000Boundary: () -> Unit,
     onCheckRunning: () -> Unit,
 ) {
     val cached = firmwareState.cachedFirmware
@@ -1402,6 +1420,37 @@ private fun Mt7601uFirmwareCard(
                         )
                     }
                 }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    FilterChip(
+                        selected = firmwareState.useUsbRequestUrb,
+                        onClick = { onSetUseUsbRequestUrb(!firmwareState.useUsbRequestUrb) },
+                        enabled = !isBusyAny,
+                        label = {
+                            Text(
+                                text = stringResource(R.string.toggle_usb_request_urb),
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                        },
+                        modifier = Modifier.testTag("toggle_usb_request_urb_chip"),
+                    )
+                    FilterChip(
+                        selected = firmwareState.skipVendorReset,
+                        onClick = { onSetSkipVendorReset(!firmwareState.skipVendorReset) },
+                        enabled = !isBusyAny,
+                        label = {
+                            Text(
+                                text = stringResource(R.string.toggle_skip_vendor_reset),
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                        },
+                        modifier = Modifier.testTag("toggle_skip_vendor_reset_chip"),
+                    )
+                }
             }
 
             Row(
@@ -1459,6 +1508,28 @@ private fun Mt7601uFirmwareCard(
                     Spacer(Modifier.width(6.dp))
                     Text(text = stringResource(R.string.action_check_fw_running))
                 }
+            }
+
+            OutlinedButton(
+                onClick = onTest0x8000Boundary,
+                enabled = isWifiDeviceConnected && cached != null && !isBusyAny,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .minimumInteractiveComponentSize()
+                    .testTag("test_0x8000_boundary_button"),
+                shape = RoundedCornerShape(10.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Tune,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = stringResource(R.string.action_test_0x8000_boundary),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }

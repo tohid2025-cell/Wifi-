@@ -13,6 +13,7 @@ import android.hardware.usb.UsbDeviceConnection
 import android.hardware.usb.UsbEndpoint
 import android.hardware.usb.UsbInterface
 import android.hardware.usb.UsbManager
+import android.hardware.usb.UsbRequest
 import android.net.Uri
 import android.os.Build
 import androidx.core.content.ContextCompat
@@ -23,9 +24,11 @@ import com.example.BuildConfig
 import com.example.update.GitHubRepoConfig
 import com.example.update.GitHubUpdateOutcome
 import com.example.update.UpdateUiState
+import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -462,6 +465,26 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         appendLog(LogLevel.INFO, "Selected FW chunk payload: $clamped B (0x%04X) [$tag]".format(clamped))
     }
 
+    fun setUseUsbRequestUrb(enabled: Boolean) {
+        _uiState.update {
+            it.copy(firmwareState = it.firmwareState.copy(useUsbRequestUrb = enabled))
+        }
+        appendLog(
+            LogLevel.INFO,
+            "Bulk OUT transport [UNSURE]: ${if (enabled) "UsbRequest (URB)" else "bulkTransfer (sync)"}",
+        )
+    }
+
+    fun setSkipVendorReset(enabled: Boolean) {
+        _uiState.update {
+            it.copy(firmwareState = it.firmwareState.copy(skipVendorReset = enabled))
+        }
+        appendLog(
+            LogLevel.INFO,
+            "MT_VEND_DEV_MODE_RESET [UNSURE]: ${if (enabled) "SKIP enabled" else "Execute per mcu.c"}",
+        )
+    }
+
     fun importFirmwareFromUri(uri: Uri) {
         appendLog(LogLevel.STEP, "Importing mt7601u.bin from file picker...", uri.toString())
         viewModelScope.launch {
@@ -495,6 +518,14 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun uploadFirmwareToMt7601u() {
+        startFirmwareAction(diagnostic0x8000Only = false)
+    }
+
+    fun test0x8000BoundaryDiagnostic() {
+        startFirmwareAction(diagnostic0x8000Only = true)
+    }
+
+    private fun startFirmwareAction(diagnostic0x8000Only: Boolean) {
         val cached = _uiState.value.firmwareState.cachedFirmware
         if (cached == null) {
             failSwitch(
@@ -522,12 +553,12 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         if (!manager.hasPermission(device)) {
             appendLog(LogLevel.STEP, "Requesting USB permission for 148F:7601 before firmware upload...")
             requestDevicePermission(device) {
-                uploadFirmwareToMt7601u()
+                startFirmwareAction(diagnostic0x8000Only)
             }
             return
         }
 
-        executeFirmwareUpload(manager, device, cached.image)
+        executeFirmwareUpload(manager, device, cached.image, diagnostic0x8000Only = diagnostic0x8000Only)
     }
 
     fun checkFirmwareRunningStatus() {
@@ -600,10 +631,15 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         manager: UsbManager,
         device: UsbDevice,
         fw: Mt7601uFirmwareImage,
+        diagnostic0x8000Only: Boolean = false,
     ) {
         val summary = device.toSummary(true)
-        val maxChunkPayload = _uiState.value.firmwareState.chunkPayloadBytes
+        val fwState = _uiState.value.firmwareState
+        val maxChunkPayload = fwState.chunkPayloadBytes
             .coerceIn(4, Mt7601uProtocol.MCU_FW_URB_MAX_PAYLOAD) and 3.inv()
+        val useUsbRequestUrb = fwState.useUsbRequestUrb
+        val skipVendorReset = fwState.skipVendorReset
+
         _uiState.update {
             it.copy(
                 phase = SwitchPhase.UploadingFirmware(summary),
@@ -611,10 +647,24 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     isUploading = true,
                     firmwareRunning = null,
                     lastComReg0Value = null,
-                    statusNote = "Uploading firmware to MT7601U...",
+                    statusNote = if (diagnostic0x8000Only) {
+                        "Running 0x8000 @ 4KB USB diagnostic..."
+                    } else {
+                        "Uploading firmware to MT7601U..."
+                    },
                 ),
             )
         }
+
+        appendLog(
+            LogLevel.STEP,
+            if (diagnostic0x8000Only) {
+                "Step 3 (DIAGNOSTIC UNSURE): Testing 0x8000 boundary at 4KB USB..."
+            } else {
+                "Step 3: Uploading firmware to MT7601U..."
+            },
+            "transport=${if (useUsbRequestUrb) "UsbRequest URB (UNSURE)" else "bulkTransfer (sync)"} | vendor_reset=${if (skipVendorReset) "SKIP (UNSURE)" else "ON (mcu.c)"}",
+        )
 
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
@@ -769,19 +819,27 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     }
 
                     // Line 361-362: mt7601u_vendor_reset(dev); msleep(5);
-                    val resetRet = controlTransferOutWithRetry(
-                        connection = connection,
-                        label = "MT_VEND_DEV_MODE_RESET",
-                        req = Mt7601uProtocol.MT_VEND_DEV_MODE,
-                        wValue = Mt7601uProtocol.MT_VEND_DEV_MODE_RESET,
-                        wIndex = 0x0000,
-                        data = null,
-                    )
-                    if (resetRet < 0) {
-                        failFirmwareUpload("mt7601u_vendor_reset failed (ret=$resetRet)", null)
-                        return@withContext
+                    if (skipVendorReset) {
+                        appendLog(
+                            LogLevel.WARN,
+                            "Step 3.3 [UNSURE]: Skipping MT_VEND_DEV_MODE_RESET (0x0001) per toggle",
+                            "Testing known Linux mt7601u quirk where vendor_reset may wedge newer silicon.",
+                        )
+                    } else {
+                        val resetRet = controlTransferOutWithRetry(
+                            connection = connection,
+                            label = "MT_VEND_DEV_MODE_RESET",
+                            req = Mt7601uProtocol.MT_VEND_DEV_MODE,
+                            wValue = Mt7601uProtocol.MT_VEND_DEV_MODE_RESET,
+                            wIndex = 0x0000,
+                            data = null,
+                        )
+                        if (resetRet < 0) {
+                            failFirmwareUpload("mt7601u_vendor_reset failed (ret=$resetRet)", null)
+                            return@withContext
+                        }
+                        delay(5)
                     }
-                    delay(5)
 
                     // Line 364-367:
                     // mt7601u_wr(dev, 0xa44, 0);
@@ -867,10 +925,79 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     }
 
                     // Pre-upload diagnostic read-only snapshot (verified regs from regs.h/mcu.h)
+                    readMt7601uRegister(connection, "PRE_DMA MT_USB_DMA_CFG", Mt7601uProtocol.MT_USB_DMA_CFG)
+                    readMt7601uRegister(connection, "PRE_DMA MT_PBF_SYS_CTRL", Mt7601uProtocol.MT_PBF_SYS_CTRL)
+                    readMt7601uRegister(connection, "PRE_DMA MT_PBF_CFG", Mt7601uProtocol.MT_PBF_CFG)
+                    readMt7601uRegister(connection, "PRE_DMA MT_FCE_PSE_CTRL", Mt7601uProtocol.MT_FCE_PSE_CTRL)
+                    readMt7601uRegister(connection, "PRE_DMA MT_TX_CPU_FROM_FCE_BASE_PTR", Mt7601uProtocol.MT_TX_CPU_FROM_FCE_BASE_PTR)
+                    readMt7601uRegister(connection, "PRE_DMA MT_TX_CPU_FROM_FCE_MAX_COUNT", Mt7601uProtocol.MT_TX_CPU_FROM_FCE_MAX_COUNT)
+                    readMt7601uRegister(connection, "PRE_DMA MT_TX_CPU_FROM_FCE_CPU_DESC_IDX", Mt7601uProtocol.MT_TX_CPU_FROM_FCE_CPU_DESC_IDX)
+                    readMt7601uRegister(connection, "PRE_DMA MT_FCE_PDMA_GLOBAL_CONF", Mt7601uProtocol.MT_FCE_PDMA_GLOBAL_CONF)
+                    readMt7601uRegister(connection, "PRE_DMA MT_FCE_SKIP_FS", Mt7601uProtocol.MT_FCE_SKIP_FS)
+                    readMt7601uRegister(connection, "PRE_DMA MT_MCU_COM_REG0", Mt7601uProtocol.MT_MCU_COM_REG0)
                     readMt7601uRegister(connection, "PRE_DMA MT_MCU_COM_REG1", Mt7601uProtocol.MT_MCU_COM_REG1)
                     readMt7601uRegister(connection, "PRE_DMA MT_FCE_DMA_ADDR", Mt7601uProtocol.MT_FCE_DMA_ADDR)
                     readMt7601uRegister(connection, "PRE_DMA MT_FCE_DMA_LEN", Mt7601uProtocol.MT_FCE_DMA_LEN)
-                    readMt7601uRegister(connection, "PRE_DMA MT_TX_CPU_FROM_FCE_CPU_DESC_IDX", Mt7601uProtocol.MT_TX_CPU_FROM_FCE_CPU_DESC_IDX)
+
+                    if (diagnostic0x8000Only) {
+                        appendLog(
+                            LogLevel.STEP,
+                            "Step 3.4 [DIAGNOSTIC UNSURE]: 2-chunk 0x8000 boundary test (~4KB USB, no IVB)",
+                            "Chunk #1: 2048 B -> dst=0x00000040 | Chunk #2: 2048 B -> dst=0x00007840 (crosses 0x8000 at ~4KB USB total)",
+                        )
+                        val diagLen1 = minOf(0x0800, fw.ilmBody.size)
+                        val chunk1 = fw.ilmBody.copyOfRange(0, diagLen1)
+                        val ok1 = sendSingleFirmwareChunk(
+                            connection = connection,
+                            epOut = epOutInband,
+                            chunkLabel = "DIAG chunk #1",
+                            chunk = chunk1,
+                            dstAddr = Mt7601uProtocol.MT_MCU_IVB_SIZE,
+                            useUsbRequestUrb = useUsbRequestUrb,
+                            readPostSnapshot = true,
+                        )
+                        if (!ok1) return@withContext
+
+                        val offset2 = 0x7800
+                        if (fw.ilmBody.size <= offset2) {
+                            failFirmwareUpload("ILM body too short (${fw.ilmBody.size} B) for 0x7800 offset test", null)
+                            return@withContext
+                        }
+                        val diagLen2 = minOf(0x0800, fw.ilmBody.size - offset2)
+                        val chunk2 = fw.ilmBody.copyOfRange(offset2, offset2 + diagLen2)
+                        val ok2 = sendSingleFirmwareChunk(
+                            connection = connection,
+                            epOut = epOutInband,
+                            chunkLabel = "DIAG chunk #2",
+                            chunk = chunk2,
+                            dstAddr = Mt7601uProtocol.MT_MCU_IVB_SIZE + offset2,
+                            useUsbRequestUrb = useUsbRequestUrb,
+                            readPostSnapshot = false,
+                        )
+                        if (ok2) {
+                            appendLog(
+                                LogLevel.SUCCESS,
+                                "DIAGNOSIS PASS: dst=0x00007840..0x0000803F ACKed at ~4KB USB!",
+                                "0x8000 ILM address works! Failure at ~32KB in full upload is due to cumulative USB/PSE buffer or bulk transport, NOT 0x8000 RAM boundary.",
+                            )
+                            _uiState.update {
+                                it.copy(
+                                    firmwareState = it.firmwareState.copy(
+                                        isUploading = false,
+                                        statusNote = "DIAG PASS: 0x7840..0x803F ACKed at 4KB USB",
+                                    ),
+                                    phase = SwitchPhase.SwitchedToWifi(summary),
+                                )
+                            }
+                        } else {
+                            appendLog(
+                                LogLevel.ERROR,
+                                "DIAGNOSIS FAIL: dst=0x00007840..0x0000803F failed even at ~4KB USB!",
+                                "Confirms hardware/BootROM/vendor_reset rejects dst >= 0x8000 regardless of USB byte count.",
+                            )
+                        }
+                        return@withContext
+                    }
 
                     val chunkSizeNote = if (maxChunkPayload == Mt7601uProtocol.MCU_FW_URB_MAX_PAYLOAD) {
                         "chunkMax=$maxChunkPayload B (0x%04X, verbatim mcu.c MCU_FW_URB_MAX_PAYLOAD)".format(maxChunkPayload)
@@ -892,6 +1019,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         data = fw.ilmBody,
                         baseDstAddr = Mt7601uProtocol.MT_MCU_IVB_SIZE,
                         maxChunkPayload = maxChunkPayload,
+                        useUsbRequestUrb = useUsbRequestUrb,
                     )
                     if (!ilmOk) return@withContext
 
@@ -902,6 +1030,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         data = fw.dlmBody,
                         baseDstAddr = Mt7601uProtocol.MT_MCU_DLM_OFFSET,
                         maxChunkPayload = maxChunkPayload,
+                        useUsbRequestUrb = useUsbRequestUrb,
                     )
                     if (!dlmOk) return@withContext
 
@@ -1008,6 +1137,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         data: ByteArray,
         baseDstAddr: Int,
         maxChunkPayload: Int,
+        useUsbRequestUrb: Boolean,
     ): Boolean {
         var offset = 0
         var chunkIndex = 0
@@ -1016,48 +1146,179 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             val chunkLen = minOf(maxChunkPayload, data.size - offset)
             val chunk = data.copyOfRange(offset, offset + chunkLen)
             val dstAddr = baseDstAddr + offset
-            val lenAligned = Mt7601uProtocol.roundUp4(chunkLen)
-            val packet = Mt7601uProtocol.buildDmaFwChunkPacket(chunk)
-            val txdWord = Mt7601uProtocol.decodeLe32(packet, 0)
 
-            appendLog(
-                LogLevel.STEP,
-                "$segmentName chunk #$chunkIndex: len=$chunkLen B (aligned=$lenAligned B, pkt=${packet.size} B) -> dst=0x%08X, TXD=0x%08X".format(
-                    dstAddr,
-                    txdWord,
-                ),
+            val ok = sendSingleFirmwareChunk(
+                connection = connection,
+                epOut = epOut,
+                chunkLabel = "$segmentName chunk #$chunkIndex",
+                chunk = chunk,
+                dstAddr = dstAddr,
+                useUsbRequestUrb = useUsbRequestUrb,
+                readPostSnapshot = (chunkIndex == 1 && segmentName == "ILM"),
             )
+            if (!ok) return false
 
-            // 1) MT_FCE_DMA_ADDR = dstAddr via MT_VEND_WRITE_FCE (0x42)
-            if (!writeMt7601uVendorSingle(
-                    connection = connection,
-                    req = Mt7601uProtocol.MT_VEND_WRITE_FCE,
-                    reqLabel = "MT_VEND_WRITE_FCE",
-                    regName = "MT_FCE_DMA_ADDR",
-                    offset = Mt7601uProtocol.MT_FCE_DMA_ADDR,
-                    value32 = dstAddr,
+            offset += chunkLen
+        }
+        appendLog(LogLevel.SUCCESS, "$segmentName segment uploaded (${data.size} B in $chunkIndex chunk(s))")
+        return true
+    }
+
+    private suspend fun sendSingleFirmwareChunk(
+        connection: UsbDeviceConnection,
+        epOut: UsbEndpoint,
+        chunkLabel: String,
+        chunk: ByteArray,
+        dstAddr: Int,
+        useUsbRequestUrb: Boolean,
+        readPostSnapshot: Boolean,
+    ): Boolean {
+        val lenAligned = Mt7601uProtocol.roundUp4(chunk.size)
+        val packet = Mt7601uProtocol.buildDmaFwChunkPacket(chunk)
+        val txdWord = Mt7601uProtocol.decodeLe32(packet, 0)
+
+        appendLog(
+            LogLevel.STEP,
+            "$chunkLabel: len=${chunk.size} B (aligned=$lenAligned B, pkt=${packet.size} B) -> dst=0x%08X, TXD=0x%08X".format(
+                dstAddr,
+                txdWord,
+            ),
+        )
+
+        // 1) MT_FCE_DMA_ADDR = dstAddr via MT_VEND_WRITE_FCE (0x42)
+        if (!writeMt7601uVendorSingle(
+                connection = connection,
+                req = Mt7601uProtocol.MT_VEND_WRITE_FCE,
+                reqLabel = "MT_VEND_WRITE_FCE",
+                regName = "MT_FCE_DMA_ADDR",
+                offset = Mt7601uProtocol.MT_FCE_DMA_ADDR,
+                value32 = dstAddr,
+            )
+        ) {
+            failFirmwareUpload("$chunkLabel: failed writing MT_FCE_DMA_ADDR", null)
+            return false
+        }
+
+        // 2) MT_FCE_DMA_LEN = (lenAligned << 16) via MT_VEND_WRITE_FCE (0x42)
+        val dmaLenVal = lenAligned shl 16
+        if (!writeMt7601uVendorSingle(
+                connection = connection,
+                req = Mt7601uProtocol.MT_VEND_WRITE_FCE,
+                reqLabel = "MT_VEND_WRITE_FCE",
+                regName = "MT_FCE_DMA_LEN",
+                offset = Mt7601uProtocol.MT_FCE_DMA_LEN,
+                value32 = dmaLenVal,
+            )
+        ) {
+            failFirmwareUpload("$chunkLabel: failed writing MT_FCE_DMA_LEN", null)
+            return false
+        }
+
+        // 3) Bulk OUT on MT_EP_OUT_INBAND_CMD (1000ms timeout per mcu.c)
+        val bulkRet = sendBulkOutPacket(
+            connection = connection,
+            epOut = epOut,
+            packet = packet,
+            chunkLabel = chunkLabel,
+            useUsbRequestUrb = useUsbRequestUrb,
+        )
+        if (bulkRet != packet.size) {
+            failFirmwareUpload(
+                "$chunkLabel bulk OUT failed (ret=$bulkRet, expected=${packet.size})",
+                null,
+            )
+            return false
+        }
+
+        // 4) Increment MT_TX_CPU_FROM_FCE_CPU_DESC_IDX (0x09A8)
+        val descRead = readMt7601uRegister(
+            connection = connection,
+            registerName = "MT_TX_CPU_FROM_FCE_CPU_DESC_IDX",
+            offset = Mt7601uProtocol.MT_TX_CPU_FROM_FCE_CPU_DESC_IDX,
+        )
+        if (descRead.decodedValue == null) {
+            failFirmwareUpload(
+                "$chunkLabel: failed reading MT_TX_CPU_FROM_FCE_CPU_DESC_IDX",
+                descRead.error,
+            )
+            return false
+        }
+        val nextIdx = descRead.decodedValue + 1
+        if (!writeMt7601uReg32(
+                connection = connection,
+                regName = "MT_TX_CPU_FROM_FCE_CPU_DESC_IDX",
+                offset = Mt7601uProtocol.MT_TX_CPU_FROM_FCE_CPU_DESC_IDX,
+                value32 = nextIdx,
+            )
+        ) {
+            failFirmwareUpload(
+                "$chunkLabel: failed writing MT_TX_CPU_FROM_FCE_CPU_DESC_IDX",
+                null,
+            )
+            return false
+        }
+
+        // 5) Poll MT_MCU_COM_REG1 (0x0734) for BIT(31) up to 500ms
+        val deadlineMs = System.currentTimeMillis() + Mt7601uProtocol.MCU_POLL_TIMEOUT_MS
+        var ready = false
+        var reg1PollCount = 0
+        while (true) {
+            reg1PollCount++
+            val reg1 = readMt7601uRegister(
+                connection = connection,
+                registerName = "MT_MCU_COM_REG1 (poll #$reg1PollCount)",
+                offset = Mt7601uProtocol.MT_MCU_COM_REG1,
+                logSuccess = reg1PollCount == 1,
+            )
+            val v = reg1.decodedValue
+            if (v != null && (v and Mt7601uProtocol.MT_MCU_COM_REG1_FW_READY_BIT) != 0) {
+                appendLog(
+                    LogLevel.RX,
+                    "MT_MCU_COM_REG1 (0x0734) = ${reg1.valueHex()} -> BIT(31) ACK (poll #$reg1PollCount)",
                 )
-            ) {
-                failFirmwareUpload("$segmentName chunk #$chunkIndex: failed writing MT_FCE_DMA_ADDR", null)
-                return false
+                ready = true
+                break
             }
+            if (System.currentTimeMillis() >= deadlineMs) break
+            delay(10)
+        }
+        if (!ready) {
+            failFirmwareUpload(
+                "$chunkLabel: timed out waiting for MT_MCU_COM_REG1 BIT(31)",
+                "MCU did not acknowledge chunk within ${Mt7601uProtocol.MCU_POLL_TIMEOUT_MS}ms.",
+            )
+            return false
+        }
 
-            // 2) MT_FCE_DMA_LEN = (lenAligned << 16) via MT_VEND_WRITE_FCE (0x42)
-            val dmaLenVal = lenAligned shl 16
-            if (!writeMt7601uVendorSingle(
-                    connection = connection,
-                    req = Mt7601uProtocol.MT_VEND_WRITE_FCE,
-                    reqLabel = "MT_VEND_WRITE_FCE",
-                    regName = "MT_FCE_DMA_LEN",
-                    offset = Mt7601uProtocol.MT_FCE_DMA_LEN,
-                    value32 = dmaLenVal,
-                )
-            ) {
-                failFirmwareUpload("$segmentName chunk #$chunkIndex: failed writing MT_FCE_DMA_LEN", null)
-                return false
-            }
+        if (readPostSnapshot) {
+            readMt7601uRegister(
+                connection = connection,
+                registerName = "POST_CHUNK1 MT_FCE_DMA_LEN",
+                offset = Mt7601uProtocol.MT_FCE_DMA_LEN,
+            )
+            readMt7601uRegister(
+                connection = connection,
+                registerName = "POST_CHUNK1 MT_USB_DMA_CFG",
+                offset = Mt7601uProtocol.MT_USB_DMA_CFG,
+            )
+            readMt7601uRegister(
+                connection = connection,
+                registerName = "POST_CHUNK1 MT_FCE_PSE_CTRL",
+                offset = Mt7601uProtocol.MT_FCE_PSE_CTRL,
+            )
+        }
 
-            // 3) Bulk OUT on MT_EP_OUT_INBAND_CMD (1000ms timeout per mcu.c)
+        return true
+    }
+
+    private fun sendBulkOutPacket(
+        connection: UsbDeviceConnection,
+        epOut: UsbEndpoint,
+        packet: ByteArray,
+        chunkLabel: String,
+        useUsbRequestUrb: Boolean,
+    ): Int {
+        if (!useUsbRequestUrb) {
             val bulkRet = connection.bulkTransfer(
                 epOut,
                 packet,
@@ -1066,90 +1327,62 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             )
             appendLog(
                 if (bulkRet == packet.size) LogLevel.TX else LogLevel.ERROR,
-                "$segmentName chunk #$chunkIndex bulkTransfer OUT ep 0x%02X -> $bulkRet / ${packet.size} B".format(
-                    epOut.address,
-                ),
+                "$chunkLabel bulkTransfer OUT ep 0x%02X -> $bulkRet / ${packet.size} B".format(epOut.address),
             )
-            if (bulkRet != packet.size) {
-                failFirmwareUpload(
-                    "$segmentName chunk #$chunkIndex bulkTransfer failed (ret=$bulkRet, expected=${packet.size})",
-                    null,
-                )
-                return false
-            }
-
-            // 4) Increment MT_TX_CPU_FROM_FCE_CPU_DESC_IDX (0x09A8)
-            val descRead = readMt7601uRegister(
-                connection = connection,
-                registerName = "MT_TX_CPU_FROM_FCE_CPU_DESC_IDX",
-                offset = Mt7601uProtocol.MT_TX_CPU_FROM_FCE_CPU_DESC_IDX,
-            )
-            if (descRead.decodedValue == null) {
-                failFirmwareUpload(
-                    "$segmentName chunk #$chunkIndex: failed reading MT_TX_CPU_FROM_FCE_CPU_DESC_IDX",
-                    descRead.error,
-                )
-                return false
-            }
-            val nextIdx = descRead.decodedValue + 1
-            if (!writeMt7601uReg32(
-                    connection = connection,
-                    regName = "MT_TX_CPU_FROM_FCE_CPU_DESC_IDX",
-                    offset = Mt7601uProtocol.MT_TX_CPU_FROM_FCE_CPU_DESC_IDX,
-                    value32 = nextIdx,
-                )
-            ) {
-                failFirmwareUpload(
-                    "$segmentName chunk #$chunkIndex: failed writing MT_TX_CPU_FROM_FCE_CPU_DESC_IDX",
-                    null,
-                )
-                return false
-            }
-
-            // 5) Poll MT_MCU_COM_REG1 (0x0734) for BIT(31) up to 500ms
-            val deadlineMs = System.currentTimeMillis() + Mt7601uProtocol.MCU_POLL_TIMEOUT_MS
-            var ready = false
-            var reg1PollCount = 0
-            while (true) {
-                reg1PollCount++
-                val reg1 = readMt7601uRegister(
-                    connection = connection,
-                    registerName = "MT_MCU_COM_REG1 (poll #$reg1PollCount)",
-                    offset = Mt7601uProtocol.MT_MCU_COM_REG1,
-                    logSuccess = reg1PollCount == 1,
-                )
-                val v = reg1.decodedValue
-                if (v != null && (v and Mt7601uProtocol.MT_MCU_COM_REG1_FW_READY_BIT) != 0) {
-                    appendLog(
-                        LogLevel.RX,
-                        "MT_MCU_COM_REG1 (0x0734) = ${reg1.valueHex()} -> BIT(31) ACK (poll #$reg1PollCount)",
-                    )
-                    ready = true
-                    break
-                }
-                if (System.currentTimeMillis() >= deadlineMs) break
-                delay(10)
-            }
-            if (!ready) {
-                failFirmwareUpload(
-                    "$segmentName chunk #$chunkIndex: timed out waiting for MT_MCU_COM_REG1 BIT(31)",
-                    "MCU did not acknowledge chunk within ${Mt7601uProtocol.MCU_POLL_TIMEOUT_MS}ms.",
-                )
-                return false
-            }
-
-            if (chunkIndex == 1 && segmentName == "ILM") {
-                readMt7601uRegister(
-                    connection = connection,
-                    registerName = "POST_CHUNK1 MT_FCE_DMA_LEN",
-                    offset = Mt7601uProtocol.MT_FCE_DMA_LEN,
-                )
-            }
-
-            offset += chunkLen
+            return bulkRet
         }
-        appendLog(LogLevel.SUCCESS, "$segmentName segment uploaded (${data.size} B in $chunkIndex chunk(s))")
-        return true
+
+        val request = UsbRequest()
+        try {
+            if (!request.initialize(connection, epOut)) {
+                appendLog(LogLevel.ERROR, "$chunkLabel UsbRequest.initialize() returned false")
+                return -1
+            }
+            val directBuffer = ByteBuffer.allocateDirect(packet.size).apply {
+                put(packet)
+                flip()
+            }
+            val queued = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                request.queue(directBuffer)
+            } else {
+                @Suppress("DEPRECATION")
+                request.queue(directBuffer, packet.size)
+            }
+            if (!queued) {
+                appendLog(LogLevel.ERROR, "$chunkLabel UsbRequest.queue() returned false")
+                return -1
+            }
+            val completed = try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    connection.requestWait(Mt7601uProtocol.MCU_FW_URB_TIMEOUT_MS.toLong())
+                } else {
+                    connection.requestWait()
+                }
+            } catch (te: TimeoutException) {
+                runCatching { request.cancel() }
+                appendLog(
+                    LogLevel.ERROR,
+                    "$chunkLabel UsbRequest.requestWait timed out (${Mt7601uProtocol.MCU_FW_URB_TIMEOUT_MS}ms)",
+                    te.message,
+                )
+                return -1
+            }
+            if (completed != request) {
+                appendLog(
+                    LogLevel.ERROR,
+                    "$chunkLabel UsbRequest.requestWait returned ${if (completed == null) "null" else "mismatched request"}",
+                )
+                return -1
+            }
+            val sent = directBuffer.position()
+            appendLog(
+                if (sent == packet.size) LogLevel.TX else LogLevel.ERROR,
+                "$chunkLabel UsbRequest OUT ep 0x%02X -> $sent / ${packet.size} B (URB)".format(epOut.address),
+            )
+            return sent
+        } finally {
+            runCatching { request.close() }
+        }
     }
 
     private suspend fun writeMt7601uReg32(
@@ -1853,6 +2086,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         val runStartIdx = logs.indexOfLast {
             it.level == LogLevel.STEP && (
                 it.title.startsWith("Step 3: Uploading firmware") ||
+                    it.title.startsWith("Step 3 (DIAGNOSTIC") ||
                     it.title.startsWith("Step 2.1:") ||
                     it.title.startsWith("Step 1:")
                 )
@@ -1871,8 +2105,11 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         var i = 0
         while (i < relevant.size) {
             val entry = relevant[i]
-            val isChunkStart = entry.level == LogLevel.STEP &&
-                (entry.title.startsWith("ILM chunk #") || entry.title.startsWith("DLM chunk #"))
+            val isChunkStart = entry.level == LogLevel.STEP && (
+                entry.title.startsWith("ILM chunk #") ||
+                    entry.title.startsWith("DLM chunk #") ||
+                    entry.title.startsWith("DIAG chunk #")
+                )
 
             if (!isChunkStart) {
                 val omitRedundantTxDetail = entry.level == LogLevel.TX &&
@@ -1891,8 +2128,13 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 val nextStartsNewPhase = (next.level == LogLevel.STEP &&
                     (next.title.startsWith("ILM chunk #") ||
                         next.title.startsWith("DLM chunk #") ||
+                        next.title.startsWith("DIAG chunk #") ||
                         next.title.startsWith("Step 3."))) ||
-                    (next.level == LogLevel.SUCCESS && next.title.contains("segment uploaded")) ||
+                    (next.level == LogLevel.SUCCESS && (
+                        next.title.contains("segment uploaded") ||
+                            next.title.startsWith("DIAGNOSIS ")
+                        )) ||
+                    (next.level == LogLevel.ERROR && next.title.startsWith("DIAGNOSIS ")) ||
                     next.title.startsWith("releaseInterface") ||
                     next.title.startsWith("UsbDeviceConnection")
                 if (nextStartsNewPhase) break
@@ -1905,7 +2147,9 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             }
             val isLastChunkInLog = j >= relevant.size || relevant.subList(j, relevant.size).none {
                 it.level == LogLevel.STEP &&
-                    (it.title.startsWith("ILM chunk #") || it.title.startsWith("DLM chunk #"))
+                    (it.title.startsWith("ILM chunk #") ||
+                        it.title.startsWith("DLM chunk #") ||
+                        it.title.startsWith("DIAG chunk #"))
             } && chunkEntries.none { it.title.contains("BIT(31) ACK") }
 
             if (hasWarnOrError || isLastChunkInLog) {
@@ -1915,12 +2159,14 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     out += formatLogEntry(ce, includeDetail = !omitTx)
                 }
             } else {
-                val bulkLine = chunkEntries.firstOrNull { it.title.contains("bulkTransfer OUT") }
-                    ?.title?.substringAfter("-> ")?.trim() ?: "?"
+                val bulkLine = chunkEntries.firstOrNull {
+                    it.title.contains("bulkTransfer OUT") || it.title.contains("UsbRequest OUT")
+                }?.title?.substringAfter("-> ")?.trim() ?: "?"
                 val ackLine = chunkEntries.firstOrNull { it.title.contains("BIT(31) ACK") }
                     ?.title?.substringAfter("= ")?.trim() ?: "ACK"
-                val descIdx = chunkEntries.firstOrNull { it.title.contains("MT_TX_CPU_FROM_FCE_CPU_DESC_IDX") && it.level == LogLevel.TX }
-                    ?.title?.substringAfter("val=")?.substringBefore(",") ?: "?"
+                val descIdx = chunkEntries.firstOrNull {
+                    it.title.contains("MT_TX_CPU_FROM_FCE_CPU_DESC_IDX") && it.level == LogLevel.TX
+                }?.title?.substringAfter("val=")?.substringBefore(",") ?: "?"
                 out += "[${entry.timestamp}] [CHUNK] ${entry.title} | bulk=$bulkLine | idx=$descIdx | $ackLine"
 
                 chunkEntries.filter { it.title.contains("POST_CHUNK1") }.forEach { post1 ->
