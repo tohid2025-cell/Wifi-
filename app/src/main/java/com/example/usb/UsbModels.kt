@@ -139,6 +139,20 @@ data class Mt7601uEepromResult(
     }
 }
 
+data class Mt7601uMcuTestResult(
+    val responded: Boolean,
+    val seq: Int,
+    val txHex: String,
+    val rxHex: String?,
+    val rxBytesCount: Int,
+    val rxReturnCode: Int,
+    val elapsedMs: Long,
+    val parsedRxSeq: Int?,
+    val parsedEvtType: Int?,
+    val seqAndCmdDoneMatch: Boolean,
+    val summaryHeadline: String,
+)
+
 sealed interface SwitchPhase {
     data object Idle : SwitchPhase
     data object RequestingPermission : SwitchPhase
@@ -161,6 +175,11 @@ sealed interface SwitchPhase {
         val device: UsbDeviceSummary,
         val result: Mt7601uEepromResult,
     ) : SwitchPhase
+    data class TestingMcu(val device: UsbDeviceSummary) : SwitchPhase
+    data class McuTested(
+        val device: UsbDeviceSummary,
+        val result: Mt7601uMcuTestResult,
+    ) : SwitchPhase
     data class Failed(val message: String, val detail: String? = null) : SwitchPhase
 }
 
@@ -173,6 +192,9 @@ data class UsbSwitcherUiState(
     val mt7601uEepromResult: Mt7601uEepromResult? = null,
     val isReadingEeprom: Boolean = false,
     val eepromStatusNote: String? = null,
+    val mt7601uMcuTestResult: Mt7601uMcuTestResult? = null,
+    val isTestingMcu: Boolean = false,
+    val mcuStatusNote: String? = null,
     val lastDetachedVidPid: String? = null,
     val lastAttachedVidPid: String? = null,
     val phase: SwitchPhase = SwitchPhase.Idle,

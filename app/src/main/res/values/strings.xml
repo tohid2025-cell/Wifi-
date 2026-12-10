@@ -27,4 +27,5 @@
     <string name="toggle_skip_vendor_reset">Skip vendor_reset (UNSURE)</string>
     <string name="action_delete_cached_firmware">Delete cached firmware</string>
     <string name="action_read_eeprom_mac">Read EEPROM / MAC</string>
+    <string name="action_mcu_command_test">MCU command test</string>
 </resources>

@@ -149,6 +149,7 @@ fun UsbSwitcherScreen(
     onTestSplitAt0x8000: () -> Unit,
     onCheckFirmwareRunning: () -> Unit,
     onReadEepromMac: () -> Unit,
+    onRunMcuCommandTest: () -> Unit,
     onClearLogs: () -> Unit,
     onBuildEssentialLogs: () -> String,
     onBuildLastLogs: () -> String,
@@ -354,6 +355,7 @@ fun UsbSwitcherScreen(
                             onTestSplitAt0x8000 = onTestSplitAt0x8000,
                             onCheckFirmwareRunning = onCheckFirmwareRunning,
                             onReadEepromMac = onReadEepromMac,
+                            onRunMcuCommandTest = onRunMcuCommandTest,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
                     }
@@ -418,6 +420,7 @@ fun UsbSwitcherScreen(
                             onTestSplitAt0x8000 = onTestSplitAt0x8000,
                             onCheckFirmwareRunning = onCheckFirmwareRunning,
                             onReadEepromMac = onReadEepromMac,
+                            onRunMcuCommandTest = onRunMcuCommandTest,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
                     }
@@ -473,6 +476,7 @@ private fun ControlPaneContent(
     onTestSplitAt0x8000: () -> Unit,
     onCheckFirmwareRunning: () -> Unit,
     onReadEepromMac: () -> Unit,
+    onRunMcuCommandTest: () -> Unit,
     onDownloadUpdate: () -> Unit,
 ) {
     if (state.updateState.updateAvailable) {
@@ -516,7 +520,9 @@ private fun ControlPaneContent(
         state.phase is SwitchPhase.RequestingPermission ||
         state.phase is SwitchPhase.Switching ||
         state.phase is SwitchPhase.ReadingEeprom ||
-        state.isReadingEeprom
+        state.phase is SwitchPhase.TestingMcu ||
+        state.isReadingEeprom ||
+        state.isTestingMcu
 
     Mt7601uFirmwareCard(
         firmwareState = state.firmwareState,
@@ -540,6 +546,12 @@ private fun ControlPaneContent(
         state = state,
         isBusy = isUsbBusy || state.firmwareState.isUploading,
         onReadEepromMac = onReadEepromMac,
+    )
+
+    Mt7601uMcuTestCard(
+        state = state,
+        isBusy = isUsbBusy || state.firmwareState.isUploading,
+        onRunMcuCommandTest = onRunMcuCommandTest,
     )
 
     AnimatedVisibility(visible = state.showAlternateComposer && state.targetWifiDevice == null) {
@@ -617,7 +629,8 @@ private fun DeviceStatusCard(state: UsbSwitcherUiState) {
         state.phase is SwitchPhase.AwaitingReenumeration ||
         state.phase is SwitchPhase.InspectingMt7601u ||
         state.phase is SwitchPhase.UploadingFirmware ||
-        state.phase is SwitchPhase.ReadingEeprom
+        state.phase is SwitchPhase.ReadingEeprom ||
+        state.phase is SwitchPhase.TestingMcu
 
     val accentColor by animateColorAsState(
         targetValue = when {
@@ -659,6 +672,8 @@ private fun DeviceStatusCard(state: UsbSwitcherUiState) {
                     )
                     Text(
                         text = when {
+                            state.phase is SwitchPhase.TestingMcu -> "Testing MCU Command (EP 0x08 / 0x85)..."
+                            state.phase is SwitchPhase.McuTested -> state.phase.result.summaryHeadline
                             state.phase is SwitchPhase.ReadingEeprom -> "Reading EEPROM / MAC..."
                             state.phase is SwitchPhase.EepromRead ->
                                 "EEPROM Ready (${state.phase.result.macAddress})"
@@ -921,7 +936,8 @@ private fun PrimaryActionControls(
         state.phase is SwitchPhase.RequestingPermission ||
         state.phase is SwitchPhase.InspectingMt7601u ||
         state.phase is SwitchPhase.UploadingFirmware ||
-        state.phase is SwitchPhase.ReadingEeprom
+        state.phase is SwitchPhase.ReadingEeprom ||
+        state.phase is SwitchPhase.TestingMcu
     val wifiDevice = state.targetWifiDevice
     val massDevice = state.targetMassStorageDevice
 
