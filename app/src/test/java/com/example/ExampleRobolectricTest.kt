@@ -26,10 +26,16 @@ class ExampleRobolectricTest {
   fun `app version is v1_6 and shown in first log line`() {
     assertEquals("1.6", BuildConfig.VERSION_NAME)
     assertEquals(7, BuildConfig.VERSION_CODE)
+    assertEquals(true, com.example.usb.FirmwareLoaderKnownGood.DEFAULT_SKIP_VENDOR_RESET)
+    assertEquals(4096, com.example.usb.FirmwareLoaderKnownGood.DEFAULT_CHUNK_PAYLOAD_BYTES)
+
     val app = ApplicationProvider.getApplicationContext<Application>()
     val viewModel = UsbSwitcherViewModel(app)
     val firstLog = viewModel.uiState.value.logs.firstOrNull()
     assertTrue("First log entry must exist and include v1.6", firstLog != null && firstLog.title.contains("v1.6"))
+
+    assertEquals(true, viewModel.uiState.value.firmwareState.skipVendorReset)
+    assertEquals(4096, viewModel.uiState.value.firmwareState.chunkPayloadBytes)
 
     viewModel.setUseUsbRequestUrb(true)
     viewModel.setSkipVendorReset(true)

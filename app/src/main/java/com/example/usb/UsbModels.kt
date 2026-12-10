@@ -101,9 +101,9 @@ data class FirmwareUiState(
     val cachedFirmware: CachedFirmwareState? = null,
     val firmwareRunning: Boolean? = null,
     val lastComReg0Value: Int? = null,
-    val chunkPayloadBytes: Int = Mt7601uProtocol.DEFAULT_FW_CHUNK_SIZE,
-    val useUsbRequestUrb: Boolean = false,
-    val skipVendorReset: Boolean = false,
+    val chunkPayloadBytes: Int = FirmwareLoaderKnownGood.DEFAULT_CHUNK_PAYLOAD_BYTES,
+    val useUsbRequestUrb: Boolean = FirmwareLoaderKnownGood.DEFAULT_USE_USB_REQUEST_URB,
+    val skipVendorReset: Boolean = FirmwareLoaderKnownGood.DEFAULT_SKIP_VENDOR_RESET,
     val statusNote: String? = null,
 )
 

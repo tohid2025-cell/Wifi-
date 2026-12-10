@@ -584,54 +584,31 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         }
 
         viewModelScope.launch {
-            withContext(Dispatchers.IO) {
-                var connection: UsbDeviceConnection? = null
-                var intf: UsbInterface? = null
-                try {
-                    intf = device.getInterface(0)
-                    connection = manager.openDevice(device)
-                    if (connection == null) {
-                        failSwitch("openDevice() returned null", null)
-                        return@withContext
-                    }
-                    val claimed = connection.claimInterface(intf, true)
-                    appendLog(LogLevel.STEP, "claimInterface(0, force=true) -> $claimed")
-                    if (!claimed) {
-                        failSwitch("claimInterface(0, force=true) failed", null)
-                        return@withContext
-                    }
-
-                    val reg0 = readMt7601uRegister(
-                        connection = connection,
-                        registerName = "MT_MCU_COM_REG0",
-                        offset = Mt7601uProtocol.MT_MCU_COM_REG0,
-                    )
-                    val running = reg0.decodedValue == 1
-                    val summary = device.toSummary(true)
-                    appendLog(
-                        if (running) LogLevel.SUCCESS else LogLevel.WARN,
-                        "firmware_running() check: MT_MCU_COM_REG0=${reg0.valueHex()} -> running=$running",
-                    )
+            val summary = device.toSummary(true)
+            when (
+                val outcome = FirmwareLoaderKnownGood.checkFirmwareRunning(
+                    manager = manager,
+                    device = device,
+                    log = ::appendLog,
+                )
+            ) {
+                is FirmwareLoaderKnownGood.FirmwareRunningCheckOutcome.Checked -> {
                     _uiState.update {
                         it.copy(
                             firmwareState = it.firmwareState.copy(
-                                firmwareRunning = running,
-                                lastComReg0Value = reg0.decodedValue,
+                                firmwareRunning = outcome.running,
+                                lastComReg0Value = outcome.comReg0Value,
                             ),
                             phase = SwitchPhase.FirmwareLoaded(
                                 device = summary,
-                                running = running,
-                                comReg0Value = reg0.decodedValue,
+                                running = outcome.running,
+                                comReg0Value = outcome.comReg0Value,
                             ),
                         )
                     }
-                } catch (e: Exception) {
-                    failSwitch("firmware_running() check exception: ${e.message}", null)
-                } finally {
-                    if (connection != null && intf != null) {
-                        runCatching { connection.releaseInterface(intf) }
-                    }
-                    runCatching { connection?.close() }
+                }
+                is FirmwareLoaderKnownGood.FirmwareRunningCheckOutcome.Failed -> {
+                    failSwitch(outcome.message, outcome.detail)
                 }
             }
         }
@@ -664,6 +641,50 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     },
                 ),
             )
+        }
+
+        if (runMode == FirmwareRunMode.FULL_UPLOAD) {
+            viewModelScope.launch {
+                when (
+                    val outcome = FirmwareLoaderKnownGood.loadFirmware(
+                        manager = manager,
+                        device = device,
+                        fw = fw,
+                        chunkPayloadBytes = maxChunkPayload,
+                        skipVendorReset = skipVendorReset,
+                        useUsbRequestUrb = useUsbRequestUrb,
+                        log = ::appendLog,
+                    )
+                ) {
+                    is FirmwareLoaderKnownGood.FirmwareLoadOutcome.Completed -> {
+                        val running = outcome.running
+                        val lastReg0 = outcome.comReg0Value
+                        _uiState.update {
+                            it.copy(
+                                firmwareState = it.firmwareState.copy(
+                                    isUploading = false,
+                                    firmwareRunning = running,
+                                    lastComReg0Value = lastReg0,
+                                    statusNote = if (running) {
+                                        "Firmware running (COM_REG0=0x00000001)"
+                                    } else {
+                                        "COM_REG0=${lastReg0?.let { v -> Mt7601uProtocol.formatU32Hex(v) } ?: "N/A"} (not running)"
+                                    },
+                                ),
+                                phase = SwitchPhase.FirmwareLoaded(
+                                    device = summary,
+                                    running = running,
+                                    comReg0Value = lastReg0,
+                                ),
+                            )
+                        }
+                    }
+                    is FirmwareLoaderKnownGood.FirmwareLoadOutcome.Failed -> {
+                        failFirmwareUpload(outcome.message, outcome.detail)
+                    }
+                }
+            }
+            return
         }
 
         appendLog(
@@ -1020,121 +1041,10 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         return@withContext
                     }
 
-                    val chunkSizeNote = if (maxChunkPayload == Mt7601uProtocol.MCU_FW_URB_MAX_PAYLOAD) {
-                        "chunkMax=$maxChunkPayload B (0x%04X, verbatim mcu.c MCU_FW_URB_MAX_PAYLOAD)".format(maxChunkPayload)
-                    } else {
-                        "UNSURE chunkMax=$maxChunkPayload B (0x%04X, mcu.c max=0x3800)".format(maxChunkPayload)
-                    }
-
-                    // Line 391: mt7601u_upload_firmware(dev, fw) -> ILM to 0x40 & DLM to 0x80000
-                    appendLog(
-                        LogLevel.STEP,
-                        "Step 3.4: Uploading ILM (${fw.ilmBody.size} B -> 0x40) & DLM (${fw.dlmBody.size} B -> 0x80000)",
-                        "TXD from dma.h: MT_TXD_INFO_TYPE=DMA_PACKET(0), MT_TXD_INFO_D_PORT=CPU_TX_PORT(2) | $chunkSizeNote",
-                    )
-
-                    val ilmOk = uploadFirmwareSegment(
-                        connection = connection,
-                        epOut = epOutInband,
-                        segmentName = "ILM",
-                        data = fw.ilmBody,
-                        baseDstAddr = Mt7601uProtocol.MT_MCU_IVB_SIZE,
-                        maxChunkPayload = maxChunkPayload,
-                        useUsbRequestUrb = useUsbRequestUrb,
-                    )
-                    if (!ilmOk) return@withContext
-
-                    val dlmOk = uploadFirmwareSegment(
-                        connection = connection,
-                        epOut = epOutInband,
-                        segmentName = "DLM",
-                        data = fw.dlmBody,
-                        baseDstAddr = Mt7601uProtocol.MT_MCU_DLM_OFFSET,
-                        maxChunkPayload = maxChunkPayload,
-                        useUsbRequestUrb = useUsbRequestUrb,
-                    )
-                    if (!dlmOk) return@withContext
-
-                    // Send IVB (64 bytes) via MT_VEND_DEV_MODE wValue=0x12
-                    appendLog(
-                        LogLevel.STEP,
-                        "Step 3.5: Sending IVB (${fw.ivb.size} bytes) via MT_VEND_DEV_MODE (wValue=0x0012)",
-                    )
-                    val ivbRet = controlTransferOutWithRetry(
-                        connection = connection,
-                        label = "IVB (MT_VEND_DEV_MODE wValue=0x0012)",
-                        req = Mt7601uProtocol.MT_VEND_DEV_MODE,
-                        wValue = Mt7601uProtocol.MT_VEND_DEV_MODE_IVB,
-                        wIndex = 0x0000,
-                        data = fw.ivb,
-                    )
-                    if (ivbRet < 0) {
-                        failFirmwareUpload("IVB upload controlTransfer failed (ret=$ivbRet)", null)
-                        return@withContext
-                    }
-
-                    // Poll firmware_running() -> MT_MCU_COM_REG0 (0x0730) == 1 up to 100 x 10ms
-                    appendLog(
-                        LogLevel.STEP,
-                        "Step 3.6: Polling MT_MCU_COM_REG0 (0x0730) for firmware_running() == 1...",
-                    )
-                    var running = false
-                    var lastReg0: Int? = null
-                    for (attempt in 1..Mt7601uProtocol.FIRMWARE_RUNNING_POLL_ATTEMPTS) {
-                        val reg0 = readMt7601uRegister(
-                            connection = connection,
-                            registerName = "MT_MCU_COM_REG0 (poll #$attempt)",
-                            offset = Mt7601uProtocol.MT_MCU_COM_REG0,
-                            logSuccess = attempt == 1 || attempt == Mt7601uProtocol.FIRMWARE_RUNNING_POLL_ATTEMPTS,
-                        )
-                        lastReg0 = reg0.decodedValue
-                        if (reg0.decodedValue == 1) {
-                            appendLog(
-                                LogLevel.RX,
-                                "READ MT_MCU_COM_REG0 (0x0730) = 0x00000001 at poll #$attempt",
-                            )
-                            running = true
-                            break
-                        }
-                        delay(Mt7601uProtocol.FIRMWARE_RUNNING_POLL_INTERVAL_MS)
-                    }
-
-                    if (running) {
-                        appendLog(
-                            LogLevel.SUCCESS,
-                            "Firmware running! (MT_MCU_COM_REG0 == 0x00000001)",
-                            "Firmware load complete. No WiFi scan/connect/network code executed.",
-                        )
-                    } else {
-                        appendLog(
-                            LogLevel.WARN,
-                            "Timed out waiting for firmware_running == 1 (last MT_MCU_COM_REG0=${lastReg0?.let { Mt7601uProtocol.formatU32Hex(it) } ?: "N/A"})",
-                            "Verify chip response logs above.",
-                        )
-                    }
-
-                    _uiState.update {
-                        it.copy(
-                            firmwareState = it.firmwareState.copy(
-                                isUploading = false,
-                                firmwareRunning = running,
-                                lastComReg0Value = lastReg0,
-                                statusNote = if (running) {
-                                    "Firmware running (COM_REG0=0x00000001)"
-                                } else {
-                                    "COM_REG0=${lastReg0?.let { v -> Mt7601uProtocol.formatU32Hex(v) } ?: "N/A"} (not running)"
-                                },
-                            ),
-                            phase = SwitchPhase.FirmwareLoaded(
-                                device = summary,
-                                running = running,
-                                comReg0Value = lastReg0,
-                            ),
-                        )
-                    }
+                    // Remaining path in this coroutine is diagnostic-only (FULL_UPLOAD already delegated to FirmwareLoaderKnownGood)
                 } catch (e: Exception) {
                     failFirmwareUpload(
-                        "Firmware upload exception: ${e.message ?: e::class.java.simpleName}",
+                        "Firmware diagnostic exception: ${e.message ?: e::class.java.simpleName}",
                         e.stackTraceToString().take(400),
                     )
                 } finally {
@@ -1149,40 +1059,6 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 }
             }
         }
-    }
-
-    private suspend fun uploadFirmwareSegment(
-        connection: UsbDeviceConnection,
-        epOut: UsbEndpoint,
-        segmentName: String,
-        data: ByteArray,
-        baseDstAddr: Int,
-        maxChunkPayload: Int,
-        useUsbRequestUrb: Boolean,
-    ): Boolean {
-        var offset = 0
-        var chunkIndex = 0
-        while (offset < data.size) {
-            chunkIndex++
-            val chunkLen = minOf(maxChunkPayload, data.size - offset)
-            val chunk = data.copyOfRange(offset, offset + chunkLen)
-            val dstAddr = baseDstAddr + offset
-
-            val ok = sendSingleFirmwareChunk(
-                connection = connection,
-                epOut = epOut,
-                chunkLabel = "$segmentName chunk #$chunkIndex",
-                chunk = chunk,
-                dstAddr = dstAddr,
-                useUsbRequestUrb = useUsbRequestUrb,
-                readPostSnapshot = (chunkIndex == 1 && segmentName == "ILM"),
-            )
-            if (!ok) return false
-
-            offset += chunkLen
-        }
-        appendLog(LogLevel.SUCCESS, "$segmentName segment uploaded (${data.size} B in $chunkIndex chunk(s))")
-        return true
     }
 
     private suspend fun sendSingleFirmwareChunk(
