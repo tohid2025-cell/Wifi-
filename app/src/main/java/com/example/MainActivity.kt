@@ -45,6 +45,7 @@ class MainActivity : ComponentActivity() {
                     onSetSkipVendorReset = viewModel::setSkipVendorReset,
                     onUploadFirmware = viewModel::uploadFirmwareToMt7601u,
                     onTest0x8000Boundary = viewModel::test0x8000BoundaryDiagnostic,
+                    onTestSplitAt0x8000 = viewModel::testSplitAt0x8000,
                     onCheckFirmwareRunning = viewModel::checkFirmwareRunningStatus,
                     onClearLogs = viewModel::clearLogs,
                     onBuildEssentialLogs = viewModel::buildEssentialLogs,

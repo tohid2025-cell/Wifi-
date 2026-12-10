@@ -22,6 +22,7 @@
     <string name="action_upload_firmware">Upload firmware to MT7601U</string>
     <string name="action_check_fw_running">Check running</string>
     <string name="action_test_0x8000_boundary">Test 0x8000 @ 4KB (UNSURE)</string>
+    <string name="action_split_test_0x8000">Split test at 0x8000</string>
     <string name="toggle_usb_request_urb">UsbRequest URB (UNSURE)</string>
     <string name="toggle_skip_vendor_reset">Skip vendor_reset (UNSURE)</string>
     <string name="action_delete_cached_firmware">Delete cached firmware</string>

@@ -146,6 +146,7 @@ fun UsbSwitcherScreen(
     onSetSkipVendorReset: (Boolean) -> Unit,
     onUploadFirmware: () -> Unit,
     onTest0x8000Boundary: () -> Unit,
+    onTestSplitAt0x8000: () -> Unit,
     onCheckFirmwareRunning: () -> Unit,
     onClearLogs: () -> Unit,
     onBuildEssentialLogs: () -> String,
@@ -349,6 +350,7 @@ fun UsbSwitcherScreen(
                             onSetSkipVendorReset = onSetSkipVendorReset,
                             onUploadFirmware = onUploadFirmware,
                             onTest0x8000Boundary = onTest0x8000Boundary,
+                            onTestSplitAt0x8000 = onTestSplitAt0x8000,
                             onCheckFirmwareRunning = onCheckFirmwareRunning,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
@@ -411,6 +413,7 @@ fun UsbSwitcherScreen(
                             onSetSkipVendorReset = onSetSkipVendorReset,
                             onUploadFirmware = onUploadFirmware,
                             onTest0x8000Boundary = onTest0x8000Boundary,
+                            onTestSplitAt0x8000 = onTestSplitAt0x8000,
                             onCheckFirmwareRunning = onCheckFirmwareRunning,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
@@ -464,6 +467,7 @@ private fun ControlPaneContent(
     onSetSkipVendorReset: (Boolean) -> Unit,
     onUploadFirmware: () -> Unit,
     onTest0x8000Boundary: () -> Unit,
+    onTestSplitAt0x8000: () -> Unit,
     onCheckFirmwareRunning: () -> Unit,
     onDownloadUpdate: () -> Unit,
 ) {
@@ -520,6 +524,7 @@ private fun ControlPaneContent(
         onSetSkipVendorReset = onSetSkipVendorReset,
         onUpload = onUploadFirmware,
         onTest0x8000Boundary = onTest0x8000Boundary,
+        onTestSplitAt0x8000 = onTestSplitAt0x8000,
         onCheckRunning = onCheckFirmwareRunning,
     )
 
@@ -1176,6 +1181,7 @@ private fun Mt7601uFirmwareCard(
     onSetSkipVendorReset: (Boolean) -> Unit,
     onUpload: () -> Unit,
     onTest0x8000Boundary: () -> Unit,
+    onTestSplitAt0x8000: () -> Unit,
     onCheckRunning: () -> Unit,
 ) {
     val cached = firmwareState.cachedFirmware
@@ -1510,26 +1516,57 @@ private fun Mt7601uFirmwareCard(
                 }
             }
 
-            OutlinedButton(
-                onClick = onTest0x8000Boundary,
-                enabled = isWifiDeviceConnected && cached != null && !isBusyAny,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .minimumInteractiveComponentSize()
-                    .testTag("test_0x8000_boundary_button"),
-                shape = RoundedCornerShape(10.dp),
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Tune,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp),
-                )
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    text = stringResource(R.string.action_test_0x8000_boundary),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                OutlinedButton(
+                    onClick = onTest0x8000Boundary,
+                    enabled = isWifiDeviceConnected && cached != null && !isBusyAny,
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .testTag("test_0x8000_boundary_button"),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Tune,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = stringResource(R.string.action_test_0x8000_boundary),
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onTestSplitAt0x8000,
+                    enabled = isWifiDeviceConnected && cached != null && !isBusyAny,
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .testTag("split_test_0x8000_button"),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Tune,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = stringResource(R.string.action_split_test_0x8000),
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
     }

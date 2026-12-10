@@ -47,6 +47,12 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         private const val MAX_LOG_ENTRIES = 2500
     }
 
+    private enum class FirmwareRunMode {
+        FULL_UPLOAD,
+        DIAG_0X8000,
+        SPLIT_0X8000,
+    }
+
     private val appContext: Context = application.applicationContext
     private val usbManager: UsbManager? =
         appContext.getSystemService(Context.USB_SERVICE) as? UsbManager
@@ -518,14 +524,18 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun uploadFirmwareToMt7601u() {
-        startFirmwareAction(diagnostic0x8000Only = false)
+        startFirmwareAction(FirmwareRunMode.FULL_UPLOAD)
     }
 
     fun test0x8000BoundaryDiagnostic() {
-        startFirmwareAction(diagnostic0x8000Only = true)
+        startFirmwareAction(FirmwareRunMode.DIAG_0X8000)
     }
 
-    private fun startFirmwareAction(diagnostic0x8000Only: Boolean) {
+    fun testSplitAt0x8000() {
+        startFirmwareAction(FirmwareRunMode.SPLIT_0X8000)
+    }
+
+    private fun startFirmwareAction(runMode: FirmwareRunMode) {
         val cached = _uiState.value.firmwareState.cachedFirmware
         if (cached == null) {
             failSwitch(
@@ -553,12 +563,12 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         if (!manager.hasPermission(device)) {
             appendLog(LogLevel.STEP, "Requesting USB permission for 148F:7601 before firmware upload...")
             requestDevicePermission(device) {
-                startFirmwareAction(diagnostic0x8000Only)
+                startFirmwareAction(runMode)
             }
             return
         }
 
-        executeFirmwareUpload(manager, device, cached.image, diagnostic0x8000Only = diagnostic0x8000Only)
+        executeFirmwareUpload(manager, device, cached.image, runMode = runMode)
     }
 
     fun checkFirmwareRunningStatus() {
@@ -631,7 +641,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         manager: UsbManager,
         device: UsbDevice,
         fw: Mt7601uFirmwareImage,
-        diagnostic0x8000Only: Boolean = false,
+        runMode: FirmwareRunMode = FirmwareRunMode.FULL_UPLOAD,
     ) {
         val summary = device.toSummary(true)
         val fwState = _uiState.value.firmwareState
@@ -647,10 +657,10 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     isUploading = true,
                     firmwareRunning = null,
                     lastComReg0Value = null,
-                    statusNote = if (diagnostic0x8000Only) {
-                        "Running 0x8000 @ 4KB USB diagnostic..."
-                    } else {
-                        "Uploading firmware to MT7601U..."
+                    statusNote = when (runMode) {
+                        FirmwareRunMode.SPLIT_0X8000 -> "Running Split test at 0x8000..."
+                        FirmwareRunMode.DIAG_0X8000 -> "Running 0x8000 @ 4KB USB diagnostic..."
+                        FirmwareRunMode.FULL_UPLOAD -> "Uploading firmware to MT7601U..."
                     },
                 ),
             )
@@ -658,10 +668,10 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
         appendLog(
             LogLevel.STEP,
-            if (diagnostic0x8000Only) {
-                "Step 3 (DIAGNOSTIC UNSURE): Testing 0x8000 boundary at 4KB USB..."
-            } else {
-                "Step 3: Uploading firmware to MT7601U..."
+            when (runMode) {
+                FirmwareRunMode.SPLIT_0X8000 -> "Step 3 (SPLIT TEST 0x8000): Running Split test at 0x8000 (no IVB)..."
+                FirmwareRunMode.DIAG_0X8000 -> "Step 3 (DIAGNOSTIC UNSURE): Testing 0x8000 boundary at 4KB USB..."
+                FirmwareRunMode.FULL_UPLOAD -> "Step 3: Uploading firmware to MT7601U..."
             },
             "transport=${if (useUsbRequestUrb) "UsbRequest URB (UNSURE)" else "bulkTransfer (sync)"} | vendor_reset=${if (skipVendorReset) "SKIP (UNSURE)" else "ON (mcu.c)"}",
         )
@@ -939,7 +949,18 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     readMt7601uRegister(connection, "PRE_DMA MT_FCE_DMA_ADDR", Mt7601uProtocol.MT_FCE_DMA_ADDR)
                     readMt7601uRegister(connection, "PRE_DMA MT_FCE_DMA_LEN", Mt7601uProtocol.MT_FCE_DMA_LEN)
 
-                    if (diagnostic0x8000Only) {
+                    if (runMode == FirmwareRunMode.SPLIT_0X8000) {
+                        executeSplit0x8000Test(
+                            connection = connection,
+                            epOut = epOutInband,
+                            fw = fw,
+                            useUsbRequestUrb = useUsbRequestUrb,
+                            summary = summary,
+                        )
+                        return@withContext
+                    }
+
+                    if (runMode == FirmwareRunMode.DIAG_0X8000) {
                         appendLog(
                             LogLevel.STEP,
                             "Step 3.4 [DIAGNOSTIC UNSURE]: 2-chunk 0x8000 boundary test (~4KB USB, no IVB)",
@@ -1308,6 +1329,242 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             )
         }
 
+        return true
+    }
+
+    private suspend fun executeSplit0x8000Test(
+        connection: UsbDeviceConnection,
+        epOut: UsbEndpoint,
+        fw: Mt7601uFirmwareImage,
+        useUsbRequestUrb: Boolean,
+        summary: UsbDeviceSummary,
+    ) {
+        val requiredSize = 0x7FC0 + 2048
+        if (fw.ilmBody.size < requiredSize) {
+            failFirmwareUpload("ILM body too short (${fw.ilmBody.size} B < $requiredSize B) for Split test at 0x8000", null)
+            appendLog(LogLevel.ERROR, "Split test result: A skipped / B skipped / C skipped")
+            return
+        }
+
+        appendLog(
+            LogLevel.STEP,
+            "Step 3.4 [SPLIT TEST 0x8000]: A(2048B @ 0x0040) -> B(1984B @ 0x7840..0x8000) -> C(2048B @ 0x8000), no IVB",
+            "30ms delay after each bulk OUT and after each ACK | stop on first failed read (max 2 tries, 50ms gap)",
+        )
+
+        var statusA = "A skipped"
+        var statusB = "B skipped"
+        var statusC = "C skipped"
+        var allOk = false
+
+        try {
+            val chunkA = fw.ilmBody.copyOfRange(0, 2048)
+            val okA = sendSplitTestChunk(
+                connection = connection,
+                epOut = epOut,
+                shortKey = "A",
+                chunkLabel = "Split Chunk A",
+                chunk = chunkA,
+                dstAddr = 0x00000040,
+                useUsbRequestUrb = useUsbRequestUrb,
+            )
+            statusA = if (okA) "A ok" else "A FAIL"
+            if (!okA) return
+
+            val chunkB = fw.ilmBody.copyOfRange(0x7800, 0x7800 + 1984)
+            val okB = sendSplitTestChunk(
+                connection = connection,
+                epOut = epOut,
+                shortKey = "B",
+                chunkLabel = "Split Chunk B",
+                chunk = chunkB,
+                dstAddr = 0x00007840,
+                useUsbRequestUrb = useUsbRequestUrb,
+            )
+            statusB = if (okB) "B ok" else "B FAIL"
+            if (!okB) return
+
+            val chunkC = fw.ilmBody.copyOfRange(0x7FC0, 0x7FC0 + 2048)
+            val okC = sendSplitTestChunk(
+                connection = connection,
+                epOut = epOut,
+                shortKey = "C",
+                chunkLabel = "Split Chunk C",
+                chunk = chunkC,
+                dstAddr = 0x00008000,
+                useUsbRequestUrb = useUsbRequestUrb,
+            )
+            statusC = if (okC) "C ok" else "C FAIL"
+            if (!okC) return
+
+            allOk = true
+            _uiState.update {
+                it.copy(
+                    firmwareState = it.firmwareState.copy(
+                        isUploading = false,
+                        statusNote = "Split test: $statusA / $statusB / $statusC",
+                    ),
+                    phase = SwitchPhase.SwitchedToWifi(summary),
+                )
+            }
+        } finally {
+            val resultLine = "$statusA / $statusB / $statusC"
+            appendLog(
+                if (allOk) LogLevel.SUCCESS else LogLevel.ERROR,
+                "Split test result: $resultLine",
+                "A=0x00000040..0x0000083F (2048B) | B=0x00007840..0x00007FFF (1984B) | C=0x00008000..0x000087FF (2048B)",
+            )
+            if (!allOk) {
+                _uiState.update {
+                    it.copy(
+                        firmwareState = it.firmwareState.copy(
+                            isUploading = false,
+                            statusNote = "Split test: $resultLine",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun sendSplitTestChunk(
+        connection: UsbDeviceConnection,
+        epOut: UsbEndpoint,
+        shortKey: String,
+        chunkLabel: String,
+        chunk: ByteArray,
+        dstAddr: Int,
+        useUsbRequestUrb: Boolean,
+    ): Boolean {
+        val lenAligned = Mt7601uProtocol.roundUp4(chunk.size)
+        val packet = Mt7601uProtocol.buildDmaFwChunkPacket(chunk)
+        val txdWord = Mt7601uProtocol.decodeLe32(packet, 0)
+        val dstEndInclusive = dstAddr + chunk.size - 1
+        val dstEndExclusive = dstAddr + chunk.size
+        val dstRange = "0x%08X..0x%08X (end=0x%08X)".format(dstAddr, dstEndInclusive, dstEndExclusive)
+
+        appendLog(
+            LogLevel.STEP,
+            "$chunkLabel ($shortKey): len=${chunk.size} B (aligned=$lenAligned B, pkt=${packet.size} B) -> dst=$dstRange, TXD=0x%08X".format(
+                txdWord,
+            ),
+        )
+
+        if (!writeMt7601uVendorSingle(
+                connection = connection,
+                req = Mt7601uProtocol.MT_VEND_WRITE_FCE,
+                reqLabel = "MT_VEND_WRITE_FCE",
+                regName = "MT_FCE_DMA_ADDR",
+                offset = Mt7601uProtocol.MT_FCE_DMA_ADDR,
+                value32 = dstAddr,
+            )
+        ) {
+            failFirmwareUpload("$chunkLabel ($shortKey) failed writing MT_FCE_DMA_ADDR [dst=$dstRange]", null)
+            return false
+        }
+
+        val dmaLenVal = lenAligned shl 16
+        if (!writeMt7601uVendorSingle(
+                connection = connection,
+                req = Mt7601uProtocol.MT_VEND_WRITE_FCE,
+                reqLabel = "MT_VEND_WRITE_FCE",
+                regName = "MT_FCE_DMA_LEN",
+                offset = Mt7601uProtocol.MT_FCE_DMA_LEN,
+                value32 = dmaLenVal,
+            )
+        ) {
+            failFirmwareUpload("$chunkLabel ($shortKey) failed writing MT_FCE_DMA_LEN [dst=$dstRange]", null)
+            return false
+        }
+
+        val bulkRet = sendBulkOutPacket(
+            connection = connection,
+            epOut = epOut,
+            packet = packet,
+            chunkLabel = chunkLabel,
+            useUsbRequestUrb = useUsbRequestUrb,
+        )
+        if (bulkRet != packet.size) {
+            failFirmwareUpload(
+                "$chunkLabel ($shortKey) bulk OUT failed [dst=$dstRange] (ret=$bulkRet, expected=${packet.size})",
+                null,
+            )
+            return false
+        }
+
+        delay(30)
+
+        val descRead = readMt7601uRegister(
+            connection = connection,
+            registerName = "MT_TX_CPU_FROM_FCE_CPU_DESC_IDX",
+            offset = Mt7601uProtocol.MT_TX_CPU_FROM_FCE_CPU_DESC_IDX,
+            maxAttempts = 2,
+            retryDelayMs = 50L,
+        )
+        if (descRead.decodedValue == null) {
+            failFirmwareUpload(
+                "$chunkLabel ($shortKey) FAILED on read MT_TX_CPU_FROM_FCE_CPU_DESC_IDX [dst=$dstRange]",
+                descRead.error,
+            )
+            return false
+        }
+
+        val nextIdx = descRead.decodedValue + 1
+        if (!writeMt7601uReg32(
+                connection = connection,
+                regName = "MT_TX_CPU_FROM_FCE_CPU_DESC_IDX",
+                offset = Mt7601uProtocol.MT_TX_CPU_FROM_FCE_CPU_DESC_IDX,
+                value32 = nextIdx,
+            )
+        ) {
+            failFirmwareUpload(
+                "$chunkLabel ($shortKey) failed writing MT_TX_CPU_FROM_FCE_CPU_DESC_IDX [dst=$dstRange]",
+                null,
+            )
+            return false
+        }
+
+        val deadlineMs = System.currentTimeMillis() + Mt7601uProtocol.MCU_POLL_TIMEOUT_MS
+        var ready = false
+        var reg1PollCount = 0
+        while (true) {
+            reg1PollCount++
+            val reg1 = readMt7601uRegister(
+                connection = connection,
+                registerName = "MT_MCU_COM_REG1 (poll #$reg1PollCount)",
+                offset = Mt7601uProtocol.MT_MCU_COM_REG1,
+                logSuccess = reg1PollCount == 1,
+                maxAttempts = 2,
+                retryDelayMs = 50L,
+            )
+            val v = reg1.decodedValue
+            if (v == null) {
+                failFirmwareUpload(
+                    "$chunkLabel ($shortKey) FAILED on read MT_MCU_COM_REG1 [dst=$dstRange]",
+                    reg1.error,
+                )
+                return false
+            }
+            if ((v and Mt7601uProtocol.MT_MCU_COM_REG1_FW_READY_BIT) != 0) {
+                appendLog(
+                    LogLevel.RX,
+                    "MT_MCU_COM_REG1 (0x0734) = ${reg1.valueHex()} -> BIT(31) ACK (poll #$reg1PollCount)",
+                )
+                ready = true
+                break
+            }
+            if (System.currentTimeMillis() >= deadlineMs) break
+            delay(10)
+        }
+        if (!ready) {
+            failFirmwareUpload(
+                "$chunkLabel ($shortKey) FAILED: timed out waiting for MT_MCU_COM_REG1 BIT(31) [dst=$dstRange]",
+                "MCU did not acknowledge chunk within ${Mt7601uProtocol.MCU_POLL_TIMEOUT_MS}ms.",
+            )
+            return false
+        }
+
+        delay(30)
         return true
     }
 
@@ -1724,10 +1981,12 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         registerName: String,
         offset: Int,
         logSuccess: Boolean = true,
+        maxAttempts: Int = Mt7601uProtocol.MT_VEND_REQ_MAX_RETRY,
+        retryDelayMs: Long = Mt7601uProtocol.MT_VEND_RETRY_DELAY_MS,
     ): Mt7601uRegisterRead {
         val buf = ByteArray(Mt7601uProtocol.MT_VEND_BUF_SIZE)
         var ret = -1
-        for (attempt in 1..Mt7601uProtocol.MT_VEND_REQ_MAX_RETRY) {
+        for (attempt in 1..maxAttempts) {
             ret = connection.controlTransfer(
                 Mt7601uProtocol.BM_REQUEST_TYPE_VENDOR_IN,
                 Mt7601uProtocol.MT_VEND_MULTI_READ,
@@ -1740,16 +1999,16 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             if (ret >= 0) break
             appendLog(
                 LogLevel.WARN,
-                "controlTransfer IN: $registerName attempt $attempt/${Mt7601uProtocol.MT_VEND_REQ_MAX_RETRY} -> ret=$ret",
+                "controlTransfer IN: $registerName attempt $attempt/$maxAttempts -> ret=$ret",
                 "bmRequestType=0xC0, bRequest=0x07, wValue=0x0000, wIndex=0x%04X, len=4".format(offset),
             )
-            if (attempt < Mt7601uProtocol.MT_VEND_REQ_MAX_RETRY) {
-                delay(Mt7601uProtocol.MT_VEND_RETRY_DELAY_MS)
+            if (attempt < maxAttempts) {
+                delay(retryDelayMs)
             }
         }
 
         if (ret < 0) {
-            val err = "$registerName controlTransfer IN returned $ret after ${Mt7601uProtocol.MT_VEND_REQ_MAX_RETRY} tries"
+            val err = "$registerName controlTransfer IN returned $ret after $maxAttempts tries"
             appendLog(
                 LogLevel.ERROR,
                 err,
@@ -2087,6 +2346,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             it.level == LogLevel.STEP && (
                 it.title.startsWith("Step 3: Uploading firmware") ||
                     it.title.startsWith("Step 3 (DIAGNOSTIC") ||
+                    it.title.startsWith("Step 3 (SPLIT TEST") ||
                     it.title.startsWith("Step 2.1:") ||
                     it.title.startsWith("Step 1:")
                 )
@@ -2108,7 +2368,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             val isChunkStart = entry.level == LogLevel.STEP && (
                 entry.title.startsWith("ILM chunk #") ||
                     entry.title.startsWith("DLM chunk #") ||
-                    entry.title.startsWith("DIAG chunk #")
+                    entry.title.startsWith("DIAG chunk #") ||
+                    entry.title.startsWith("Split Chunk ")
                 )
 
             if (!isChunkStart) {
@@ -2129,12 +2390,17 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     (next.title.startsWith("ILM chunk #") ||
                         next.title.startsWith("DLM chunk #") ||
                         next.title.startsWith("DIAG chunk #") ||
+                        next.title.startsWith("Split Chunk ") ||
                         next.title.startsWith("Step 3."))) ||
                     (next.level == LogLevel.SUCCESS && (
                         next.title.contains("segment uploaded") ||
-                            next.title.startsWith("DIAGNOSIS ")
+                            next.title.startsWith("DIAGNOSIS ") ||
+                            next.title.startsWith("Split test result:")
                         )) ||
-                    (next.level == LogLevel.ERROR && next.title.startsWith("DIAGNOSIS ")) ||
+                    (next.level == LogLevel.ERROR && (
+                        next.title.startsWith("DIAGNOSIS ") ||
+                            next.title.startsWith("Split test result:")
+                        )) ||
                     next.title.startsWith("releaseInterface") ||
                     next.title.startsWith("UsbDeviceConnection")
                 if (nextStartsNewPhase) break
@@ -2149,7 +2415,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 it.level == LogLevel.STEP &&
                     (it.title.startsWith("ILM chunk #") ||
                         it.title.startsWith("DLM chunk #") ||
-                        it.title.startsWith("DIAG chunk #"))
+                        it.title.startsWith("DIAG chunk #") ||
+                        it.title.startsWith("Split Chunk "))
             } && chunkEntries.none { it.title.contains("BIT(31) ACK") }
 
             if (hasWarnOrError || isLastChunkInLog) {
