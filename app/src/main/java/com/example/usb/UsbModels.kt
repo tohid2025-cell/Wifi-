@@ -107,6 +107,38 @@ data class FirmwareUiState(
     val statusNote: String? = null,
 )
 
+data class Mt7601uEepromResult(
+    val chipId: Int,
+    val eepromVersion: Int,
+    val faeVersion: Int,
+    val macAddress: String,
+    val rawBytes: ByteArray,
+    val efuseSelPresent: Boolean,
+) {
+    fun first64HexDump(): String = Mt7601uEepromReader.formatRawDumpLines(rawBytes, 64)
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is Mt7601uEepromResult) return false
+        return chipId == other.chipId &&
+            eepromVersion == other.eepromVersion &&
+            faeVersion == other.faeVersion &&
+            macAddress == other.macAddress &&
+            rawBytes.contentEquals(other.rawBytes) &&
+            efuseSelPresent == other.efuseSelPresent
+    }
+
+    override fun hashCode(): Int {
+        var result = chipId
+        result = 31 * result + eepromVersion
+        result = 31 * result + faeVersion
+        result = 31 * result + macAddress.hashCode()
+        result = 31 * result + rawBytes.contentHashCode()
+        result = 31 * result + efuseSelPresent.hashCode()
+        return result
+    }
+}
+
 sealed interface SwitchPhase {
     data object Idle : SwitchPhase
     data object RequestingPermission : SwitchPhase
@@ -124,6 +156,11 @@ sealed interface SwitchPhase {
         val running: Boolean,
         val comReg0Value: Int?,
     ) : SwitchPhase
+    data class ReadingEeprom(val device: UsbDeviceSummary) : SwitchPhase
+    data class EepromRead(
+        val device: UsbDeviceSummary,
+        val result: Mt7601uEepromResult,
+    ) : SwitchPhase
     data class Failed(val message: String, val detail: String? = null) : SwitchPhase
 }
 
@@ -133,6 +170,9 @@ data class UsbSwitcherUiState(
     val targetMassStorageDevice: UsbDeviceSummary? = null,
     val targetWifiDevice: UsbDeviceSummary? = null,
     val mt7601uProbeResult: Mt7601uProbeResult? = null,
+    val mt7601uEepromResult: Mt7601uEepromResult? = null,
+    val isReadingEeprom: Boolean = false,
+    val eepromStatusNote: String? = null,
     val lastDetachedVidPid: String? = null,
     val lastAttachedVidPid: String? = null,
     val phase: SwitchPhase = SwitchPhase.Idle,

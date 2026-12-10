@@ -140,6 +140,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                             it.copy(
                                 lastAttachedVidPid = summary.vidPidHex(),
                                 mt7601uProbeResult = if (summary.isWifiTarget) null else it.mt7601uProbeResult,
+                                mt7601uEepromResult = if (summary.isWifiTarget) null else it.mt7601uEepromResult,
+                                eepromStatusNote = if (summary.isWifiTarget) null else it.eepromStatusNote,
                                 firmwareState = if (summary.isWifiTarget) {
                                     it.firmwareState.copy(firmwareRunning = null, lastComReg0Value = null)
                                 } else {
@@ -181,6 +183,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                             it.copy(
                                 lastDetachedVidPid = vidPid,
                                 mt7601uProbeResult = if (isWifiDetached) null else it.mt7601uProbeResult,
+                                mt7601uEepromResult = if (isWifiDetached) null else it.mt7601uEepromResult,
+                                eepromStatusNote = if (isWifiDetached) null else it.eepromStatusNote,
                                 firmwareState = if (isWifiDetached) {
                                     it.firmwareState.copy(firmwareRunning = null, lastComReg0Value = null)
                                 } else {
@@ -222,7 +226,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         appendLog(
             LogLevel.INFO,
             "USB Switcher v${BuildConfig.VERSION_NAME} initialized (no root)",
-            "Step 1: 148F:2878->148F:7601 | Step 2: Endpoints & ASIC/MAC | Step 3: mt7601u.bin firmware load",
+            "Step 1: 148F:2878->148F:7601 | Step 2: Registers | Step 3: Firmware load | Step 4: EEPROM / MAC",
         )
         if (!_uiState.value.isUsbHostSupported) {
             appendLog(
@@ -291,12 +295,15 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     current.phase is SwitchPhase.Mt7601uInspected ||
                         current.phase is SwitchPhase.InspectingMt7601u ||
                         current.phase is SwitchPhase.UploadingFirmware ||
-                        current.phase is SwitchPhase.FirmwareLoaded
+                        current.phase is SwitchPhase.FirmwareLoaded ||
+                        current.phase is SwitchPhase.ReadingEeprom ||
+                        current.phase is SwitchPhase.EepromRead
                     ) -> current.phase
                 wifiTarget != null -> SwitchPhase.SwitchedToWifi(wifiTarget)
                 (current.phase is SwitchPhase.SwitchedToWifi ||
                     current.phase is SwitchPhase.Mt7601uInspected ||
-                    current.phase is SwitchPhase.FirmwareLoaded) && wifiTarget == null -> SwitchPhase.Idle
+                    current.phase is SwitchPhase.FirmwareLoaded ||
+                    current.phase is SwitchPhase.EepromRead) && wifiTarget == null -> SwitchPhase.Idle
                 else -> current.phase
             }
             current.copy(
@@ -304,6 +311,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 targetMassStorageDevice = massStorageTarget,
                 targetWifiDevice = wifiTarget,
                 mt7601uProbeResult = if (wifiTarget == null) null else current.mt7601uProbeResult,
+                mt7601uEepromResult = if (wifiTarget == null) null else current.mt7601uEepromResult,
                 phase = updatedPhase,
             )
         }
@@ -608,6 +616,132 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     }
                 }
                 is FirmwareLoaderKnownGood.FirmwareRunningCheckOutcome.Failed -> {
+                    failSwitch(outcome.message, outcome.detail)
+                }
+            }
+        }
+    }
+
+    // ==================== STEP 4: EEPROM / MAC READ (init.c / eeprom.c) ====================
+
+    fun readEepromAndMac() {
+        val currentState = _uiState.value
+        if (currentState.isReadingEeprom || currentState.firmwareState.isUploading) return
+
+        val manager = usbManager
+        if (manager == null) {
+            failSwitch("UsbManager unavailable", null)
+            return
+        }
+
+        val device = findTargetWifiUsbDevice()
+        if (device == null) {
+            val notRunningMsg = "Run Step 3 first: MT7601U (148F:7601) not attached or firmware not loaded (COM_REG0 != 1)."
+            _uiState.update { it.copy(eepromStatusNote = notRunningMsg) }
+            failSwitch(
+                message = "Run Step 3 first",
+                detail = notRunningMsg,
+            )
+            return
+        }
+
+        if (currentState.firmwareState.lastComReg0Value != 1) {
+            val curRegHex = currentState.firmwareState.lastComReg0Value?.let {
+                Mt7601uProtocol.formatU32Hex(it)
+            } ?: "unknown (not yet loaded)"
+            val msg = "Firmware is not running (COM_REG0=$curRegHex != 1). Please run Step 3 first."
+            _uiState.update { it.copy(eepromStatusNote = msg) }
+            appendLog(LogLevel.WARN, "Step 4 blocked: COM_REG0 != 1 ($curRegHex)", "Run Step 3 first.")
+            failSwitch(
+                message = "Run Step 3 first (COM_REG0 != 1)",
+                detail = msg,
+            )
+            return
+        }
+
+        if (!manager.hasPermission(device)) {
+            appendLog(LogLevel.STEP, "Requesting USB permission for 148F:7601 before Step 4...")
+            requestDevicePermission(device) {
+                readEepromAndMac()
+            }
+            return
+        }
+
+        val summary = device.toSummary(true)
+        _uiState.update {
+            it.copy(
+                isReadingEeprom = true,
+                eepromStatusNote = "Reading EEPROM / MAC via eFuse...",
+                phase = SwitchPhase.ReadingEeprom(summary),
+            )
+        }
+        appendLog(
+            LogLevel.STEP,
+            "Step 4: Read EEPROM / MAC (following Linux mt7601u init.c / eeprom.c)",
+            null,
+        )
+
+        viewModelScope.launch {
+            when (
+                val outcome = Mt7601uEepromReader.readEepromAndMac(
+                    manager = manager,
+                    device = device,
+                    log = ::appendLog,
+                )
+            ) {
+                is Mt7601uEepromReader.EepromReadOutcome.Completed -> {
+                    val result = outcome.result
+                    _uiState.update {
+                        it.copy(
+                            isReadingEeprom = false,
+                            mt7601uEepromResult = result,
+                            eepromStatusNote = "MAC=${result.macAddress} · EEPROM=0x%02X · FAE=0x%02X".format(
+                                result.eepromVersion,
+                                result.faeVersion,
+                            ),
+                            phase = SwitchPhase.EepromRead(summary, result),
+                        )
+                    }
+                }
+
+                is Mt7601uEepromReader.EepromReadOutcome.FirmwareNotRunning -> {
+                    val regHex = outcome.comReg0Value?.let { Mt7601uProtocol.formatU32Hex(it) } ?: "N/A"
+                    val msg = "Firmware is not running (MT_MCU_COM_REG0=$regHex != 1). Run Step 3 first."
+                    _uiState.update {
+                        it.copy(
+                            isReadingEeprom = false,
+                            eepromStatusNote = msg,
+                            firmwareState = it.firmwareState.copy(
+                                firmwareRunning = false,
+                                lastComReg0Value = outcome.comReg0Value,
+                            ),
+                        )
+                    }
+                    failSwitch("Run Step 3 first (COM_REG0 != 1)", msg)
+                }
+
+                is Mt7601uEepromReader.EepromReadOutcome.ChipNotResponding -> {
+                    _uiState.update {
+                        it.copy(
+                            isReadingEeprom = false,
+                            eepromStatusNote = outcome.message,
+                        )
+                    }
+                    failSwitch(
+                        message = outcome.message,
+                        detail = "Register ${outcome.registerName} (0x%04X) returned ${outcome.returnCode}.".format(
+                            outcome.offset,
+                        ),
+                    )
+                }
+
+                is Mt7601uEepromReader.EepromReadOutcome.Failed -> {
+                    _uiState.update {
+                        it.copy(
+                            isReadingEeprom = false,
+                            eepromStatusNote = outcome.message,
+                        )
+                    }
                     failSwitch(outcome.message, outcome.detail)
                 }
             }
@@ -2217,10 +2351,11 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             }
         }
 
-        // Start from the latest main Step 3 / Step 2 / Step 1 run to avoid re-copying old runs
+        // Start from the latest Step 4 / Step 3 / Step 2 / Step 1 run to avoid re-copying old runs
         val runStartIdx = logs.indexOfLast {
             it.level == LogLevel.STEP && (
-                it.title.startsWith("Step 3: Uploading firmware") ||
+                it.title.startsWith("Step 4:") ||
+                    it.title.startsWith("Step 3: Uploading firmware") ||
                     it.title.startsWith("Step 3 (DIAGNOSTIC") ||
                     it.title.startsWith("Step 3 (SPLIT TEST") ||
                     it.title.startsWith("Step 2.1:") ||

@@ -26,4 +26,5 @@
     <string name="toggle_usb_request_urb">UsbRequest URB (UNSURE)</string>
     <string name="toggle_skip_vendor_reset">Skip vendor_reset (UNSURE)</string>
     <string name="action_delete_cached_firmware">Delete cached firmware</string>
+    <string name="action_read_eeprom_mac">Read EEPROM / MAC</string>
 </resources>

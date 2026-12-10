@@ -148,6 +148,7 @@ fun UsbSwitcherScreen(
     onTest0x8000Boundary: () -> Unit,
     onTestSplitAt0x8000: () -> Unit,
     onCheckFirmwareRunning: () -> Unit,
+    onReadEepromMac: () -> Unit,
     onClearLogs: () -> Unit,
     onBuildEssentialLogs: () -> String,
     onBuildLastLogs: () -> String,
@@ -352,6 +353,7 @@ fun UsbSwitcherScreen(
                             onTest0x8000Boundary = onTest0x8000Boundary,
                             onTestSplitAt0x8000 = onTestSplitAt0x8000,
                             onCheckFirmwareRunning = onCheckFirmwareRunning,
+                            onReadEepromMac = onReadEepromMac,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
                     }
@@ -415,6 +417,7 @@ fun UsbSwitcherScreen(
                             onTest0x8000Boundary = onTest0x8000Boundary,
                             onTestSplitAt0x8000 = onTestSplitAt0x8000,
                             onCheckFirmwareRunning = onCheckFirmwareRunning,
+                            onReadEepromMac = onReadEepromMac,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
                     }
@@ -469,6 +472,7 @@ private fun ControlPaneContent(
     onTest0x8000Boundary: () -> Unit,
     onTestSplitAt0x8000: () -> Unit,
     onCheckFirmwareRunning: () -> Unit,
+    onReadEepromMac: () -> Unit,
     onDownloadUpdate: () -> Unit,
 ) {
     if (state.updateState.updateAvailable) {
@@ -507,13 +511,17 @@ private fun ControlPaneContent(
         onSendBotReset = onSendBotReset,
     )
 
+    val isUsbBusy = state.phase is SwitchPhase.UploadingFirmware ||
+        state.phase is SwitchPhase.InspectingMt7601u ||
+        state.phase is SwitchPhase.RequestingPermission ||
+        state.phase is SwitchPhase.Switching ||
+        state.phase is SwitchPhase.ReadingEeprom ||
+        state.isReadingEeprom
+
     Mt7601uFirmwareCard(
         firmwareState = state.firmwareState,
         isWifiDeviceConnected = state.targetWifiDevice != null,
-        isUsbBusy = state.phase is SwitchPhase.UploadingFirmware ||
-            state.phase is SwitchPhase.InspectingMt7601u ||
-            state.phase is SwitchPhase.RequestingPermission ||
-            state.phase is SwitchPhase.Switching,
+        isUsbBusy = isUsbBusy,
         onUpdateUrl = onUpdateFirmwareUrl,
         onResetUrl = onResetFirmwareUrl,
         onDownload = onDownloadFirmware,
@@ -526,6 +534,12 @@ private fun ControlPaneContent(
         onTest0x8000Boundary = onTest0x8000Boundary,
         onTestSplitAt0x8000 = onTestSplitAt0x8000,
         onCheckRunning = onCheckFirmwareRunning,
+    )
+
+    Mt7601uEepromCard(
+        state = state,
+        isBusy = isUsbBusy || state.firmwareState.isUploading,
+        onReadEepromMac = onReadEepromMac,
     )
 
     AnimatedVisibility(visible = state.showAlternateComposer && state.targetWifiDevice == null) {
@@ -602,7 +616,8 @@ private fun DeviceStatusCard(state: UsbSwitcherUiState) {
         state.phase is SwitchPhase.RequestingPermission ||
         state.phase is SwitchPhase.AwaitingReenumeration ||
         state.phase is SwitchPhase.InspectingMt7601u ||
-        state.phase is SwitchPhase.UploadingFirmware
+        state.phase is SwitchPhase.UploadingFirmware ||
+        state.phase is SwitchPhase.ReadingEeprom
 
     val accentColor by animateColorAsState(
         targetValue = when {
@@ -644,6 +659,9 @@ private fun DeviceStatusCard(state: UsbSwitcherUiState) {
                     )
                     Text(
                         text = when {
+                            state.phase is SwitchPhase.ReadingEeprom -> "Reading EEPROM / MAC..."
+                            state.phase is SwitchPhase.EepromRead ->
+                                "EEPROM Ready (${state.phase.result.macAddress})"
                             state.phase is SwitchPhase.UploadingFirmware -> "Uploading Firmware to MT7601U..."
                             state.phase is SwitchPhase.FirmwareLoaded && state.phase.running ->
                                 "MT7601U Firmware Running"
@@ -902,7 +920,8 @@ private fun PrimaryActionControls(
     val isBusy = state.phase is SwitchPhase.Switching ||
         state.phase is SwitchPhase.RequestingPermission ||
         state.phase is SwitchPhase.InspectingMt7601u ||
-        state.phase is SwitchPhase.UploadingFirmware
+        state.phase is SwitchPhase.UploadingFirmware ||
+        state.phase is SwitchPhase.ReadingEeprom
     val wifiDevice = state.targetWifiDevice
     val massDevice = state.targetMassStorageDevice
 
@@ -1566,6 +1585,164 @@ private fun Mt7601uFirmwareCard(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Mt7601uEepromCard(
+    state: UsbSwitcherUiState,
+    isBusy: Boolean,
+    onReadEepromMac: () -> Unit,
+) {
+    val isFwRunning = state.firmwareState.lastComReg0Value == 1
+    val eepromResult = state.mt7601uEepromResult
+
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("eeprom_card"),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (eepromResult != null) {
+                MaterialTheme.colorScheme.tertiary.copy(alpha = 0.7f)
+            } else {
+                MaterialTheme.colorScheme.outline.copy(alpha = 0.7f)
+            },
+        ),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Memory,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = "Step 4: EEPROM & MAC",
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                }
+
+                EventBadge(
+                    label = if (isFwRunning) "COM_REG0 == 1" else "RUN STEP 3 FIRST",
+                    containerColor = if (isFwRunning) {
+                        MaterialTheme.colorScheme.tertiaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.secondaryContainer
+                    },
+                    contentColor = if (isFwRunning) {
+                        MaterialTheme.colorScheme.onTertiaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.onSecondaryContainer
+                    },
+                )
+            }
+
+            Button(
+                onClick = onReadEepromMac,
+                enabled = !isBusy,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .minimumInteractiveComponentSize()
+                    .testTag("read_eeprom_mac_button"),
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (isFwRunning) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.secondary
+                    },
+                    contentColor = if (isFwRunning) {
+                        MaterialTheme.colorScheme.onPrimary
+                    } else {
+                        MaterialTheme.colorScheme.onSecondary
+                    },
+                ),
+            ) {
+                if (state.isReadingEeprom) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.Memory,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                }
+                Text(
+                    text = stringResource(R.string.action_read_eeprom_mac),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            if (!state.eepromStatusNote.isNullOrBlank()) {
+                Text(
+                    text = state.eepromStatusNote,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            if (eepromResult != null) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("eeprom_result_summary"),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = "MAC Address: ${eepromResult.macAddress}",
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                fontFamily = JetBrainsMonoFontFamily,
+                            ),
+                            color = MaterialTheme.colorScheme.tertiary,
+                        )
+                        Text(
+                            text = "EEPROM ver: 0x%02X · FAE: 0x%02X · Chip ID: 0x%04X · eFuse SEL=${if (eepromResult.efuseSelPresent) 1 else 0}".format(
+                                eepromResult.eepromVersion,
+                                eepromResult.faeVersion,
+                                eepromResult.chipId,
+                            ),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = "First 64 bytes (raw dump):\n${eepromResult.first64HexDump()}",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = JetBrainsMonoFontFamily,
+                            ),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             }
         }

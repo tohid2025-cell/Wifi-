@@ -114,4 +114,55 @@ class Mt7601uProtocolTest {
         assertEquals(0.toByte(), packet[9])
         assertEquals(0.toByte(), packet[15])
     }
+
+    @Test
+    fun `eeprom reader constants and kick word match Linux mt7601u eeprom_c`() {
+        assertEquals(0x0024, com.example.usb.Mt7601uEepromReader.MT_EFUSE_CTRL)
+        assertEquals(0x0028, com.example.usb.Mt7601uEepromReader.mtEfuseDataOffset(0))
+        assertEquals(0x002C, com.example.usb.Mt7601uEepromReader.mtEfuseDataOffset(1))
+        assertEquals(0x0030, com.example.usb.Mt7601uEepromReader.mtEfuseDataOffset(2))
+        assertEquals(0x0034, com.example.usb.Mt7601uEepromReader.mtEfuseDataOffset(3))
+        assertEquals(0x0208, com.example.usb.Mt7601uEepromReader.MT_WPDMA_GLO_CFG)
+        assertEquals(256, com.example.usb.Mt7601uEepromReader.MT7601U_EEPROM_SIZE)
+
+        // Preserve MT_EFUSE_CTRL_SEL (bit 31), clear AIN & MODE, set addr=0x30 in [25:16], mode=0 in [7:6], KICK=bit 30
+        val currentCtrl = com.example.usb.Mt7601uEepromReader.MT_EFUSE_CTRL_SEL or 0x00F000C0
+        val kick = com.example.usb.Mt7601uEepromReader.buildEfuseCtrlKickValue(
+            currentCtrl = currentCtrl,
+            addr = 0x34,
+            mode = com.example.usb.Mt7601uEepromReader.MT_EE_READ,
+        )
+        assertEquals(
+            com.example.usb.Mt7601uEepromReader.MT_EFUSE_CTRL_SEL or
+                com.example.usb.Mt7601uEepromReader.MT_EFUSE_CTRL_KICK or
+                (0x30 shl 16),
+            kick,
+        )
+    }
+
+    @Test
+    fun `parseEepromBytes extracts chipId, EEPROM ver, FAE, MAC address, and 64B dump`() {
+        val raw = ByteArray(256) { it.toByte() }
+        raw[0] = 0x01
+        raw[1] = 0x76 // 0x7601 LE
+        raw[2] = 0x0A // FAE
+        raw[3] = 0x0C // EEPROM ver
+        raw[4] = 0x7C.toByte()
+        raw[5] = 0xDD.toByte()
+        raw[6] = 0x90.toByte()
+        raw[7] = 0x12
+        raw[8] = 0x34
+        raw[9] = 0x56
+
+        val parsed = com.example.usb.Mt7601uEepromReader.parseEepromBytes(raw, efuseSelPresent = true)
+        assertEquals(0x7601, parsed.chipId)
+        assertEquals(0x0A, parsed.faeVersion)
+        assertEquals(0x0C, parsed.eepromVersion)
+        assertEquals("7C:DD:90:12:34:56", parsed.macAddress)
+        assertTrue(parsed.efuseSelPresent)
+
+        val dump = parsed.first64HexDump()
+        assertTrue(dump.startsWith("0x0000: 01 76 0A 0C 7C DD 90 12 34 56"))
+        assertTrue(dump.contains("0x0030:"))
+    }
 }

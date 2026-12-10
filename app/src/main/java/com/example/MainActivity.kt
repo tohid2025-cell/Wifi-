@@ -47,6 +47,7 @@ class MainActivity : ComponentActivity() {
                     onTest0x8000Boundary = viewModel::test0x8000BoundaryDiagnostic,
                     onTestSplitAt0x8000 = viewModel::testSplitAt0x8000,
                     onCheckFirmwareRunning = viewModel::checkFirmwareRunningStatus,
+                    onReadEepromMac = viewModel::readEepromAndMac,
                     onClearLogs = viewModel::clearLogs,
                     onBuildEssentialLogs = viewModel::buildEssentialLogs,
                     onBuildLastLogs = { viewModel.buildPlainTextLogs(lastN = 40) },
