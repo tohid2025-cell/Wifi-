@@ -150,6 +150,7 @@ fun UsbSwitcherScreen(
     onCheckFirmwareRunning: () -> Unit,
     onReadEepromMac: () -> Unit,
     onRunMcuCommandTest: () -> Unit,
+    onInitMac: () -> Unit,
     onClearLogs: () -> Unit,
     onBuildEssentialLogs: () -> String,
     onBuildLastLogs: () -> String,
@@ -356,6 +357,7 @@ fun UsbSwitcherScreen(
                             onCheckFirmwareRunning = onCheckFirmwareRunning,
                             onReadEepromMac = onReadEepromMac,
                             onRunMcuCommandTest = onRunMcuCommandTest,
+                            onInitMac = onInitMac,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
                     }
@@ -421,6 +423,7 @@ fun UsbSwitcherScreen(
                             onCheckFirmwareRunning = onCheckFirmwareRunning,
                             onReadEepromMac = onReadEepromMac,
                             onRunMcuCommandTest = onRunMcuCommandTest,
+                            onInitMac = onInitMac,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
                     }
@@ -477,6 +480,7 @@ private fun ControlPaneContent(
     onCheckFirmwareRunning: () -> Unit,
     onReadEepromMac: () -> Unit,
     onRunMcuCommandTest: () -> Unit,
+    onInitMac: () -> Unit,
     onDownloadUpdate: () -> Unit,
 ) {
     if (state.updateState.updateAvailable) {
@@ -521,8 +525,10 @@ private fun ControlPaneContent(
         state.phase is SwitchPhase.Switching ||
         state.phase is SwitchPhase.ReadingEeprom ||
         state.phase is SwitchPhase.TestingMcu ||
+        state.phase is SwitchPhase.InitializingMac ||
         state.isReadingEeprom ||
-        state.isTestingMcu
+        state.isTestingMcu ||
+        state.isInitializingMac
 
     Mt7601uFirmwareCard(
         firmwareState = state.firmwareState,
@@ -552,6 +558,12 @@ private fun ControlPaneContent(
         state = state,
         isBusy = isUsbBusy || state.firmwareState.isUploading,
         onRunMcuCommandTest = onRunMcuCommandTest,
+    )
+
+    Mt7601uMacInitCard(
+        state = state,
+        isBusy = isUsbBusy || state.firmwareState.isUploading,
+        onInitMac = onInitMac,
     )
 
     AnimatedVisibility(visible = state.showAlternateComposer && state.targetWifiDevice == null) {
@@ -630,7 +642,8 @@ private fun DeviceStatusCard(state: UsbSwitcherUiState) {
         state.phase is SwitchPhase.InspectingMt7601u ||
         state.phase is SwitchPhase.UploadingFirmware ||
         state.phase is SwitchPhase.ReadingEeprom ||
-        state.phase is SwitchPhase.TestingMcu
+        state.phase is SwitchPhase.TestingMcu ||
+        state.phase is SwitchPhase.InitializingMac
 
     val accentColor by animateColorAsState(
         targetValue = when {
@@ -672,6 +685,9 @@ private fun DeviceStatusCard(state: UsbSwitcherUiState) {
                     )
                     Text(
                         text = when {
+                            state.phase is SwitchPhase.InitializingMac -> "Initializing MAC & RX EP 0x84..."
+                            state.phase is SwitchPhase.MacInitialized ->
+                                "${state.phase.result.summaryHeadline} (${state.phase.result.macAddress})"
                             state.phase is SwitchPhase.TestingMcu -> "Testing MCU Command (EP 0x08 / 0x85)..."
                             state.phase is SwitchPhase.McuTested -> state.phase.result.summaryHeadline
                             state.phase is SwitchPhase.ReadingEeprom -> "Reading EEPROM / MAC..."
@@ -937,7 +953,8 @@ private fun PrimaryActionControls(
         state.phase is SwitchPhase.InspectingMt7601u ||
         state.phase is SwitchPhase.UploadingFirmware ||
         state.phase is SwitchPhase.ReadingEeprom ||
-        state.phase is SwitchPhase.TestingMcu
+        state.phase is SwitchPhase.TestingMcu ||
+        state.phase is SwitchPhase.InitializingMac
     val wifiDevice = state.targetWifiDevice
     val massDevice = state.targetMassStorageDevice
 

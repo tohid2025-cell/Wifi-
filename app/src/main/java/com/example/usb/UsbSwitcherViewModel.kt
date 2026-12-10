@@ -144,6 +144,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                                 eepromStatusNote = if (summary.isWifiTarget) null else it.eepromStatusNote,
                                 mt7601uMcuTestResult = if (summary.isWifiTarget) null else it.mt7601uMcuTestResult,
                                 mcuStatusNote = if (summary.isWifiTarget) null else it.mcuStatusNote,
+                                mt7601uMacInitResult = if (summary.isWifiTarget) null else it.mt7601uMacInitResult,
+                                macInitStatusNote = if (summary.isWifiTarget) null else it.macInitStatusNote,
                                 firmwareState = if (summary.isWifiTarget) {
                                     it.firmwareState.copy(firmwareRunning = null, lastComReg0Value = null)
                                 } else {
@@ -189,6 +191,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                                 eepromStatusNote = if (isWifiDetached) null else it.eepromStatusNote,
                                 mt7601uMcuTestResult = if (isWifiDetached) null else it.mt7601uMcuTestResult,
                                 mcuStatusNote = if (isWifiDetached) null else it.mcuStatusNote,
+                                mt7601uMacInitResult = if (isWifiDetached) null else it.mt7601uMacInitResult,
+                                macInitStatusNote = if (isWifiDetached) null else it.macInitStatusNote,
                                 firmwareState = if (isWifiDetached) {
                                     it.firmwareState.copy(firmwareRunning = null, lastComReg0Value = null)
                                 } else {
@@ -230,7 +234,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         appendLog(
             LogLevel.INFO,
             "USB Switcher v${BuildConfig.VERSION_NAME} initialized (no root)",
-            "Step 1: 148F:2878->148F:7601 | Step 2: Registers | Step 3: Firmware load | Step 4: EEPROM / MAC | Step 5: MCU command",
+            "Step 1: 148F:2878->148F:7601 | Step 2: Registers | Step 3: Firmware load | Step 4: EEPROM / MAC | Step 5: MCU command | Step 6: MAC init",
         )
         if (!_uiState.value.isUsbHostSupported) {
             appendLog(
@@ -303,14 +307,17 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         current.phase is SwitchPhase.ReadingEeprom ||
                         current.phase is SwitchPhase.EepromRead ||
                         current.phase is SwitchPhase.TestingMcu ||
-                        current.phase is SwitchPhase.McuTested
+                        current.phase is SwitchPhase.McuTested ||
+                        current.phase is SwitchPhase.InitializingMac ||
+                        current.phase is SwitchPhase.MacInitialized
                     ) -> current.phase
                 wifiTarget != null -> SwitchPhase.SwitchedToWifi(wifiTarget)
                 (current.phase is SwitchPhase.SwitchedToWifi ||
                     current.phase is SwitchPhase.Mt7601uInspected ||
                     current.phase is SwitchPhase.FirmwareLoaded ||
                     current.phase is SwitchPhase.EepromRead ||
-                    current.phase is SwitchPhase.McuTested) && wifiTarget == null -> SwitchPhase.Idle
+                    current.phase is SwitchPhase.McuTested ||
+                    current.phase is SwitchPhase.MacInitialized) && wifiTarget == null -> SwitchPhase.Idle
                 else -> current.phase
             }
             current.copy(
@@ -320,6 +327,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 mt7601uProbeResult = if (wifiTarget == null) null else current.mt7601uProbeResult,
                 mt7601uEepromResult = if (wifiTarget == null) null else current.mt7601uEepromResult,
                 mt7601uMcuTestResult = if (wifiTarget == null) null else current.mt7601uMcuTestResult,
+                mt7601uMacInitResult = if (wifiTarget == null) null else current.mt7601uMacInitResult,
                 phase = updatedPhase,
             )
         }
@@ -861,6 +869,127 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     failSwitch(
                         message = outcome.message,
                         detail = "${outcome.operation}: ${outcome.detail}",
+                    )
+                }
+            }
+        }
+    }
+
+    // ==================== STEP 6: MAC INIT (init.c / initvals.h / mac.c / dma.c) ====================
+
+    fun initMac() {
+        val currentState = _uiState.value
+        if (currentState.isInitializingMac ||
+            currentState.isTestingMcu ||
+            currentState.isReadingEeprom ||
+            currentState.firmwareState.isUploading
+        ) {
+            return
+        }
+
+        val manager = usbManager
+        if (manager == null) {
+            failSwitch("UsbManager unavailable", null)
+            return
+        }
+
+        val device = findTargetWifiUsbDevice()
+        if (device == null) {
+            val notRunningMsg = "Run Step 3 first: MT7601U (148F:7601) not attached or firmware not loaded (COM_REG0 != 1)."
+            _uiState.update { it.copy(macInitStatusNote = notRunningMsg) }
+            failSwitch(
+                message = "Run Step 3 first",
+                detail = notRunningMsg,
+            )
+            return
+        }
+
+        if (currentState.firmwareState.lastComReg0Value != 1) {
+            val curRegHex = currentState.firmwareState.lastComReg0Value?.let {
+                Mt7601uProtocol.formatU32Hex(it)
+            } ?: "unknown (not yet loaded)"
+            val msg = "Firmware is not running (COM_REG0=$curRegHex != 1). Please run Step 3 first."
+            _uiState.update { it.copy(macInitStatusNote = msg) }
+            appendLog(LogLevel.WARN, "Step 6 blocked: COM_REG0 != 1 ($curRegHex)", "Run Step 3 first.")
+            failSwitch(
+                message = "Run Step 3 first (COM_REG0 != 1)",
+                detail = msg,
+            )
+            return
+        }
+
+        if (!manager.hasPermission(device)) {
+            appendLog(LogLevel.STEP, "Requesting USB permission for 148F:7601 before Step 6...")
+            requestDevicePermission(device) {
+                initMac()
+            }
+            return
+        }
+
+        val summary = device.toSummary(true)
+        _uiState.update {
+            it.copy(
+                isInitializingMac = true,
+                macInitStatusNote = "Programming MAC address, mac_reg table & RX EP 0x84...",
+                phase = SwitchPhase.InitializingMac(summary),
+            )
+        }
+        appendLog(
+            LogLevel.STEP,
+            "Step 6: MAC init (following Linux mt7601u init.c / initvals.h / mac.c / dma.c)",
+            null,
+        )
+
+        viewModelScope.launch {
+            when (
+                val outcome = Mt7601uMacInitializer.initMac(
+                    manager = manager,
+                    device = device,
+                    cachedEeprom = currentState.mt7601uEepromResult,
+                    log = ::appendLog,
+                )
+            ) {
+                is Mt7601uMacInitializer.MacInitOutcome.Completed -> {
+                    val result = outcome.result
+                    _uiState.update {
+                        it.copy(
+                            isInitializingMac = false,
+                            mt7601uEepromResult = it.mt7601uEepromResult ?: outcome.eepromLoaded,
+                            mt7601uMacInitResult = result,
+                            macInitStatusNote = "${result.summaryHeadline} · ${result.registersWritten} regs · ${result.mismatches.size} diff(s) · EP 0x%02X ready".format(
+                                result.rxEndpointAddress,
+                            ),
+                            phase = SwitchPhase.MacInitialized(summary, result),
+                        )
+                    }
+                }
+
+                is Mt7601uMacInitializer.MacInitOutcome.FirmwareNotRunning -> {
+                    val regHex = outcome.comReg0Value?.let { Mt7601uProtocol.formatU32Hex(it) } ?: "N/A"
+                    val msg = "Firmware is not running (MT_MCU_COM_REG0=$regHex != 1). Run Step 3 first."
+                    _uiState.update {
+                        it.copy(
+                            isInitializingMac = false,
+                            macInitStatusNote = msg,
+                            firmwareState = it.firmwareState.copy(
+                                firmwareRunning = false,
+                                lastComReg0Value = outcome.comReg0Value,
+                            ),
+                        )
+                    }
+                    failSwitch("Run Step 3 first (COM_REG0 != 1)", msg)
+                }
+
+                is Mt7601uMacInitializer.MacInitOutcome.FailFastError -> {
+                    _uiState.update {
+                        it.copy(
+                            isInitializingMac = false,
+                            macInitStatusNote = outcome.message,
+                        )
+                    }
+                    failSwitch(
+                        message = outcome.message,
+                        detail = "${outcome.stepOrRegister}: ${outcome.detail}",
                     )
                 }
             }
@@ -2470,10 +2599,11 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             }
         }
 
-        // Start from the latest Step 5 / Step 4 / Step 3 / Step 2 / Step 1 run to avoid re-copying old runs
+        // Start from the latest Step 6 / Step 5 / Step 4 / Step 3 / Step 2 / Step 1 run to avoid re-copying old runs
         val runStartIdx = logs.indexOfLast {
             it.level == LogLevel.STEP && (
-                it.title.startsWith("Step 5:") ||
+                it.title.startsWith("Step 6:") ||
+                    it.title.startsWith("Step 5:") ||
                     it.title.startsWith("Step 4:") ||
                     it.title.startsWith("Step 3: Uploading firmware") ||
                     it.title.startsWith("Step 3 (DIAGNOSTIC") ||

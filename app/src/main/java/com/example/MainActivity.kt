@@ -49,6 +49,7 @@ class MainActivity : ComponentActivity() {
                     onCheckFirmwareRunning = viewModel::checkFirmwareRunningStatus,
                     onReadEepromMac = viewModel::readEepromAndMac,
                     onRunMcuCommandTest = viewModel::runMcuCommandTest,
+                    onInitMac = viewModel::initMac,
                     onClearLogs = viewModel::clearLogs,
                     onBuildEssentialLogs = viewModel::buildEssentialLogs,
                     onBuildLastLogs = { viewModel.buildPlainTextLogs(lastN = 40) },
