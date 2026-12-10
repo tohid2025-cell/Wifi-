@@ -50,6 +50,7 @@ class MainActivity : ComponentActivity() {
                     onReadEepromMac = viewModel::readEepromAndMac,
                     onRunMcuCommandTest = viewModel::runMcuCommandTest,
                     onInitMac = viewModel::initMac,
+                    onRunBbpWcidInit = viewModel::runBbpCheckAndWcidInit,
                     onClearLogs = viewModel::clearLogs,
                     onBuildEssentialLogs = viewModel::buildEssentialLogs,
                     onBuildLastLogs = { viewModel.buildPlainTextLogs(lastN = 40) },

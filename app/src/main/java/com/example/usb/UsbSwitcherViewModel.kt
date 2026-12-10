@@ -146,6 +146,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                                 mcuStatusNote = if (summary.isWifiTarget) null else it.mcuStatusNote,
                                 mt7601uMacInitResult = if (summary.isWifiTarget) null else it.mt7601uMacInitResult,
                                 macInitStatusNote = if (summary.isWifiTarget) null else it.macInitStatusNote,
+                                mt7601uBbpWcidResult = if (summary.isWifiTarget) null else it.mt7601uBbpWcidResult,
+                                bbpWcidStatusNote = if (summary.isWifiTarget) null else it.bbpWcidStatusNote,
                                 firmwareState = if (summary.isWifiTarget) {
                                     it.firmwareState.copy(firmwareRunning = null, lastComReg0Value = null)
                                 } else {
@@ -193,6 +195,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                                 mcuStatusNote = if (isWifiDetached) null else it.mcuStatusNote,
                                 mt7601uMacInitResult = if (isWifiDetached) null else it.mt7601uMacInitResult,
                                 macInitStatusNote = if (isWifiDetached) null else it.macInitStatusNote,
+                                mt7601uBbpWcidResult = if (isWifiDetached) null else it.mt7601uBbpWcidResult,
+                                bbpWcidStatusNote = if (isWifiDetached) null else it.bbpWcidStatusNote,
                                 firmwareState = if (isWifiDetached) {
                                     it.firmwareState.copy(firmwareRunning = null, lastComReg0Value = null)
                                 } else {
@@ -234,7 +238,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         appendLog(
             LogLevel.INFO,
             "USB Switcher v${BuildConfig.VERSION_NAME} initialized (no root)",
-            "Step 1: 148F:2878->148F:7601 | Step 2: Registers | Step 3: Firmware load | Step 4: EEPROM / MAC | Step 5: MCU command | Step 6: MAC init",
+            "Step 1: 148F:2878->148F:7601 | Step 2: Registers | Step 3: Firmware load | Step 4: EEPROM / MAC | Step 5: MCU command | Step 6: MAC init | Step 7: BBP + WCID",
         )
         if (!_uiState.value.isUsbHostSupported) {
             appendLog(
@@ -309,7 +313,9 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         current.phase is SwitchPhase.TestingMcu ||
                         current.phase is SwitchPhase.McuTested ||
                         current.phase is SwitchPhase.InitializingMac ||
-                        current.phase is SwitchPhase.MacInitialized
+                        current.phase is SwitchPhase.MacInitialized ||
+                        current.phase is SwitchPhase.CheckingBbpWcid ||
+                        current.phase is SwitchPhase.BbpWcidInitialized
                     ) -> current.phase
                 wifiTarget != null -> SwitchPhase.SwitchedToWifi(wifiTarget)
                 (current.phase is SwitchPhase.SwitchedToWifi ||
@@ -317,7 +323,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     current.phase is SwitchPhase.FirmwareLoaded ||
                     current.phase is SwitchPhase.EepromRead ||
                     current.phase is SwitchPhase.McuTested ||
-                    current.phase is SwitchPhase.MacInitialized) && wifiTarget == null -> SwitchPhase.Idle
+                    current.phase is SwitchPhase.MacInitialized ||
+                    current.phase is SwitchPhase.BbpWcidInitialized) && wifiTarget == null -> SwitchPhase.Idle
                 else -> current.phase
             }
             current.copy(
@@ -328,6 +335,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 mt7601uEepromResult = if (wifiTarget == null) null else current.mt7601uEepromResult,
                 mt7601uMcuTestResult = if (wifiTarget == null) null else current.mt7601uMcuTestResult,
                 mt7601uMacInitResult = if (wifiTarget == null) null else current.mt7601uMacInitResult,
+                mt7601uBbpWcidResult = if (wifiTarget == null) null else current.mt7601uBbpWcidResult,
                 phase = updatedPhase,
             )
         }
@@ -985,6 +993,131 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         it.copy(
                             isInitializingMac = false,
                             macInitStatusNote = outcome.message,
+                        )
+                    }
+                    failSwitch(
+                        message = outcome.message,
+                        detail = "${outcome.stepOrRegister}: ${outcome.detail}",
+                    )
+                }
+            }
+        }
+    }
+
+    fun runBbpCheckAndWcidInit() {
+        val currentState = _uiState.value
+        if (currentState.isCheckingBbpWcid ||
+            currentState.isInitializingMac ||
+            currentState.isTestingMcu ||
+            currentState.isReadingEeprom ||
+            currentState.firmwareState.isUploading
+        ) {
+            appendLog(LogLevel.WARN, "Another USB operation is already running.")
+            return
+        }
+
+        if (currentState.firmwareState.lastComReg0Value != 1) {
+            val msg = "Firmware is not running (COM_REG0 != 1). Please run Step 3 (Upload firmware) first."
+            appendLog(LogLevel.WARN, "Step 7 blocked: COM_REG0 != 1", msg)
+            _uiState.update { it.copy(bbpWcidStatusNote = msg) }
+            failSwitch("Run Step 3 first", msg)
+            return
+        }
+
+        val manager = usbManager
+        if (manager == null) {
+            failSwitch("UsbManager unavailable", null)
+            return
+        }
+
+        val device = findTargetWifiUsbDevice()
+        if (device == null) {
+            failSwitch(
+                "148F:7601 not connected",
+                "Plug in or switch the dongle first, then run Step 3 before Step 7.",
+            )
+            return
+        }
+
+        if (!manager.hasPermission(device)) {
+            appendLog(LogLevel.STEP, "Requesting USB permission for 148F:7601 before Step 7...")
+            requestDevicePermission(device) {
+                runBbpCheckAndWcidInit()
+            }
+            return
+        }
+
+        val summary = device.toSummary(true)
+        _uiState.update {
+            it.copy(
+                isCheckingBbpWcid = true,
+                bbpWcidStatusNote = "Polling BBP R0 & clearing WCID/Key/WCID-attr memory...",
+                phase = SwitchPhase.CheckingBbpWcid(summary),
+            )
+        }
+        appendLog(
+            LogLevel.STEP,
+            "Step 7: BBP check + WCID init (following Linux mt7601u init.c / phy.c)",
+            null,
+        )
+
+        viewModelScope.launch {
+            when (
+                val outcome = Mt7601uBbpWcidInitializer.runBbpCheckAndWcidInit(
+                    manager = manager,
+                    device = device,
+                    log = ::appendLog,
+                )
+            ) {
+                is Mt7601uBbpWcidInitializer.BbpWcidOutcome.Completed -> {
+                    val result = outcome.result
+                    _uiState.update {
+                        it.copy(
+                            isCheckingBbpWcid = false,
+                            mt7601uBbpWcidResult = result,
+                            bbpWcidStatusNote = "${result.summaryHeadline} · ${result.totalWordsWritten} words cleared · ${result.mismatches.size} diff(s)",
+                            phase = SwitchPhase.BbpWcidInitialized(summary, result),
+                        )
+                    }
+                }
+
+                is Mt7601uBbpWcidInitializer.BbpWcidOutcome.FirmwareNotRunning -> {
+                    val regHex = outcome.comReg0Value?.let { Mt7601uProtocol.formatU32Hex(it) } ?: "N/A"
+                    val msg = "Firmware is not running (MT_MCU_COM_REG0=$regHex != 1). Run Step 3 first."
+                    _uiState.update {
+                        it.copy(
+                            isCheckingBbpWcid = false,
+                            bbpWcidStatusNote = msg,
+                            firmwareState = it.firmwareState.copy(
+                                firmwareRunning = false,
+                                lastComReg0Value = outcome.comReg0Value,
+                            ),
+                        )
+                    }
+                    failSwitch("Run Step 3 first (COM_REG0 != 1)", msg)
+                }
+
+                is Mt7601uBbpWcidInitializer.BbpWcidOutcome.BbpNotReady -> {
+                    _uiState.update {
+                        it.copy(
+                            isCheckingBbpWcid = false,
+                            bbpWcidStatusNote = outcome.message,
+                        )
+                    }
+                    failSwitch(
+                        message = outcome.message,
+                        detail = "MT_BBP_CSR_CFG (0x101C) R0 remained 0x%02X after %d tries".format(
+                            outcome.lastR0Value,
+                            outcome.attempts,
+                        ),
+                    )
+                }
+
+                is Mt7601uBbpWcidInitializer.BbpWcidOutcome.FailFastError -> {
+                    _uiState.update {
+                        it.copy(
+                            isCheckingBbpWcid = false,
+                            bbpWcidStatusNote = outcome.message,
                         )
                     }
                     failSwitch(
@@ -2599,10 +2732,11 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             }
         }
 
-        // Start from the latest Step 6 / Step 5 / Step 4 / Step 3 / Step 2 / Step 1 run to avoid re-copying old runs
+        // Start from the latest Step 7 / Step 6 / Step 5 / Step 4 / Step 3 / Step 2 / Step 1 run to avoid re-copying old runs
         val runStartIdx = logs.indexOfLast {
             it.level == LogLevel.STEP && (
-                it.title.startsWith("Step 6:") ||
+                it.title.startsWith("Step 7:") ||
+                    it.title.startsWith("Step 6:") ||
                     it.title.startsWith("Step 5:") ||
                     it.title.startsWith("Step 4:") ||
                     it.title.startsWith("Step 3: Uploading firmware") ||
@@ -2623,9 +2757,51 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         }
 
         val relevant = logs.subList(runStartIdx, logs.size)
+        val isStep7Run = relevant.firstOrNull()?.title?.startsWith("Step 7:") == true
         var i = 0
         while (i < relevant.size) {
             val entry = relevant[i]
+            if (isStep7Run && entry.level == LogLevel.STEP && (
+                    entry.title.startsWith("Step 7.5a:") ||
+                        entry.title.startsWith("Step 7.5c:")
+                    )
+            ) {
+                // Keep header, first word, last word, and any WARN/ERROR/READ-BACK DIFF so Copy Key stays lightweight
+                out += formatLogEntry(entry, includeDetail = false)
+                val block = mutableListOf<LogEntry>()
+                var j = i + 1
+                while (j < relevant.size && relevant[j].level != LogLevel.STEP) {
+                    block += relevant[j]
+                    j++
+                }
+                val firstRxIdx = block.indexOfFirst { it.level == LogLevel.RX }
+                if (firstRxIdx >= 0) {
+                    block.subList(0, firstRxIdx + 1).forEach { e ->
+                        out += formatLogEntry(e, includeDetail = false)
+                    }
+                }
+                val diffsOrErrors = block.filter {
+                    it.level == LogLevel.WARN || it.level == LogLevel.ERROR
+                }
+                val middleOmitted = (block.size - (firstRxIdx + 1).coerceAtLeast(0) - 3).coerceAtLeast(0)
+                if (middleOmitted > 0) {
+                    out += "... ($middleOmitted middle WCID/attr write & read-back lines omitted in Copy Key; use Save .txt for all ${block.size} entries) ..."
+                }
+                diffsOrErrors.forEach { d ->
+                    out += formatLogEntry(d, includeDetail = true)
+                }
+                val tailStart = (block.size - 3).coerceAtLeast((firstRxIdx + 1).coerceAtLeast(0))
+                if (tailStart < block.size) {
+                    block.subList(tailStart, block.size).forEach { e ->
+                        if (e.level != LogLevel.WARN && e.level != LogLevel.ERROR) {
+                            out += formatLogEntry(e, includeDetail = false)
+                        }
+                    }
+                }
+                i = j
+                continue
+            }
+
             val isChunkStart = entry.level == LogLevel.STEP && (
                 entry.title.startsWith("ILM chunk #") ||
                     entry.title.startsWith("DLM chunk #") ||

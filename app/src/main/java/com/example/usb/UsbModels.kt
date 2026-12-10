@@ -173,6 +173,18 @@ data class Mt7601uMacInitResult(
     val summaryHeadline: String,
 )
 
+data class Mt7601uBbpWcidResult(
+    val bbpVersionByte: Int,
+    val bbpPollAttempts: Int,
+    val wcidWordsWritten: Int,
+    val keyWordsWritten: Int,
+    val wcidAttrWordsWritten: Int,
+    val totalWordsWritten: Int,
+    val mismatches: List<Mt7601uMacRegMismatch>,
+    val countersResetCount: Int,
+    val summaryHeadline: String,
+)
+
 sealed interface SwitchPhase {
     data object Idle : SwitchPhase
     data object RequestingPermission : SwitchPhase
@@ -205,6 +217,11 @@ sealed interface SwitchPhase {
         val device: UsbDeviceSummary,
         val result: Mt7601uMacInitResult,
     ) : SwitchPhase
+    data class CheckingBbpWcid(val device: UsbDeviceSummary) : SwitchPhase
+    data class BbpWcidInitialized(
+        val device: UsbDeviceSummary,
+        val result: Mt7601uBbpWcidResult,
+    ) : SwitchPhase
     data class Failed(val message: String, val detail: String? = null) : SwitchPhase
 }
 
@@ -223,6 +240,9 @@ data class UsbSwitcherUiState(
     val mt7601uMacInitResult: Mt7601uMacInitResult? = null,
     val isInitializingMac: Boolean = false,
     val macInitStatusNote: String? = null,
+    val mt7601uBbpWcidResult: Mt7601uBbpWcidResult? = null,
+    val isCheckingBbpWcid: Boolean = false,
+    val bbpWcidStatusNote: String? = null,
     val lastDetachedVidPid: String? = null,
     val lastAttachedVidPid: String? = null,
     val phase: SwitchPhase = SwitchPhase.Idle,

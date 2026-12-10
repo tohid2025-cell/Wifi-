@@ -151,6 +151,7 @@ fun UsbSwitcherScreen(
     onReadEepromMac: () -> Unit,
     onRunMcuCommandTest: () -> Unit,
     onInitMac: () -> Unit,
+    onRunBbpWcidInit: () -> Unit,
     onClearLogs: () -> Unit,
     onBuildEssentialLogs: () -> String,
     onBuildLastLogs: () -> String,
@@ -358,6 +359,7 @@ fun UsbSwitcherScreen(
                             onReadEepromMac = onReadEepromMac,
                             onRunMcuCommandTest = onRunMcuCommandTest,
                             onInitMac = onInitMac,
+                            onRunBbpWcidInit = onRunBbpWcidInit,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
                     }
@@ -424,6 +426,7 @@ fun UsbSwitcherScreen(
                             onReadEepromMac = onReadEepromMac,
                             onRunMcuCommandTest = onRunMcuCommandTest,
                             onInitMac = onInitMac,
+                            onRunBbpWcidInit = onRunBbpWcidInit,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
                     }
@@ -481,6 +484,7 @@ private fun ControlPaneContent(
     onReadEepromMac: () -> Unit,
     onRunMcuCommandTest: () -> Unit,
     onInitMac: () -> Unit,
+    onRunBbpWcidInit: () -> Unit,
     onDownloadUpdate: () -> Unit,
 ) {
     if (state.updateState.updateAvailable) {
@@ -526,9 +530,11 @@ private fun ControlPaneContent(
         state.phase is SwitchPhase.ReadingEeprom ||
         state.phase is SwitchPhase.TestingMcu ||
         state.phase is SwitchPhase.InitializingMac ||
+        state.phase is SwitchPhase.CheckingBbpWcid ||
         state.isReadingEeprom ||
         state.isTestingMcu ||
-        state.isInitializingMac
+        state.isInitializingMac ||
+        state.isCheckingBbpWcid
 
     Mt7601uFirmwareCard(
         firmwareState = state.firmwareState,
@@ -564,6 +570,12 @@ private fun ControlPaneContent(
         state = state,
         isBusy = isUsbBusy || state.firmwareState.isUploading,
         onInitMac = onInitMac,
+    )
+
+    Mt7601uBbpWcidCard(
+        state = state,
+        isBusy = isUsbBusy || state.firmwareState.isUploading,
+        onRunBbpWcidInit = onRunBbpWcidInit,
     )
 
     AnimatedVisibility(visible = state.showAlternateComposer && state.targetWifiDevice == null) {
@@ -643,7 +655,8 @@ private fun DeviceStatusCard(state: UsbSwitcherUiState) {
         state.phase is SwitchPhase.UploadingFirmware ||
         state.phase is SwitchPhase.ReadingEeprom ||
         state.phase is SwitchPhase.TestingMcu ||
-        state.phase is SwitchPhase.InitializingMac
+        state.phase is SwitchPhase.InitializingMac ||
+        state.phase is SwitchPhase.CheckingBbpWcid
 
     val accentColor by animateColorAsState(
         targetValue = when {
@@ -685,6 +698,8 @@ private fun DeviceStatusCard(state: UsbSwitcherUiState) {
                     )
                     Text(
                         text = when {
+                            state.phase is SwitchPhase.CheckingBbpWcid -> "Checking BBP R0 & Clearing WCID..."
+                            state.phase is SwitchPhase.BbpWcidInitialized -> state.phase.result.summaryHeadline
                             state.phase is SwitchPhase.InitializingMac -> "Initializing MAC & RX EP 0x84..."
                             state.phase is SwitchPhase.MacInitialized ->
                                 "${state.phase.result.summaryHeadline} (${state.phase.result.macAddress})"
@@ -954,7 +969,8 @@ private fun PrimaryActionControls(
         state.phase is SwitchPhase.UploadingFirmware ||
         state.phase is SwitchPhase.ReadingEeprom ||
         state.phase is SwitchPhase.TestingMcu ||
-        state.phase is SwitchPhase.InitializingMac
+        state.phase is SwitchPhase.InitializingMac ||
+        state.phase is SwitchPhase.CheckingBbpWcid
     val wifiDevice = state.targetWifiDevice
     val massDevice = state.targetMassStorageDevice
 
