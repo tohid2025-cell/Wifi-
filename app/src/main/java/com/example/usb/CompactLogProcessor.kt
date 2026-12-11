@@ -94,12 +94,20 @@ object StepLogFormatter {
         }
         outLines += summaryLines
 
-        if (passiveScanResult != null &&
-            (latestSummaryEntry?.title?.contains("STEP 12 SUMMARY") == true || runAllState.allPassed)
-        ) {
+        val isStep12Context = passiveScanResult != null && (
+            latestSummaryEntry?.title?.contains("STEP 12 SUMMARY") == true ||
+                runAllState.allPassed ||
+                runAllState.failedStep == 12
+            )
+        if (isStep12Context && passiveScanResult != null) {
             if (passiveScanResult.networks.isNotEmpty()) {
                 if (outLines.size < maxLines) {
-                    outLines += "Networks (${passiveScanResult.networks.size}):"
+                    val label = if (passiveScanResult.failed) {
+                        "Networks found before failure (${passiveScanResult.networks.size}):"
+                    } else {
+                        "Networks (${passiveScanResult.networks.size}):"
+                    }
+                    outLines += label
                 }
                 for (net in passiveScanResult.networks) {
                     if (outLines.size >= maxLines) break

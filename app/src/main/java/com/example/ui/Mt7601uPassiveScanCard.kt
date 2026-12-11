@@ -54,7 +54,7 @@ fun Mt7601uPassiveScanCard(
         border = BorderStroke(
             width = 1.dp,
             color = when {
-                state.passiveScanRestoreFailed -> MaterialTheme.colorScheme.error
+                state.passiveScanRestoreFailed || scanResult?.failed == true -> MaterialTheme.colorScheme.error
                 scanResult != null -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.7f)
                 else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.7f)
             },
@@ -107,7 +107,7 @@ fun Mt7601uPassiveScanCard(
             }
 
             Text(
-                text = "Listen-only passive beacon scan on channels 1, 6, 11 (~300 ms each, <5s total). Enables RX ONLY (0x00000008), reads EP 0x84 with timeout, never writes TX endpoints, and restores MAC_SYS_CTRL=0 & chip off in finally.",
+                text = "Listen-only passive beacon scan on channels 1, 6, 11 (~300 ms each, <5s total). Pauses MAC_SYS_CTRL=0 & drains EP 0x84/0x85 before each channel switch, enables RX ONLY (0x00000008), and restores MAC_SYS_CTRL=0 & chip off in finally.",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -186,15 +186,28 @@ fun Mt7601uPassiveScanCard(
                 Text(
                     text = state.passiveScanStatusNote,
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (scanResult?.failed == true) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
                 )
             }
 
             if (scanResult != null) {
+                val isFailed = scanResult.failed
+                val headerAccent = if (isFailed) {
+                    MaterialTheme.colorScheme.error
+                } else {
+                    MaterialTheme.colorScheme.tertiary
+                }
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = MaterialTheme.colorScheme.surfaceVariant,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)),
+                    border = BorderStroke(
+                        1.dp,
+                        if (isFailed) headerAccent.copy(alpha = 0.6f) else MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
+                    ),
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("passive_scan_summary"),
@@ -208,23 +221,40 @@ fun Mt7601uPassiveScanCard(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.CheckCircle,
+                                imageVector = if (isFailed) Icons.Rounded.ErrorOutline else Icons.Rounded.CheckCircle,
                                 contentDescription = null,
-                                tint = MaterialTheme.colorScheme.tertiary,
+                                tint = headerAccent,
                                 modifier = Modifier.size(16.dp),
                             )
                             Text(
                                 text = scanResult.summaryHeadline,
                                 style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.tertiary,
+                                color = headerAccent,
                             )
                         }
 
-                        val chStatsLine = scanResult.channelStats.joinToString(" | ") { stat ->
-                            "ch${stat.channel}:${stat.frames}f/${stat.beacons}b"
+                        if (!scanResult.failureReason.isNullOrBlank()) {
+                            Text(
+                                text = "Failure: ${scanResult.failureReason}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+
+                        val chStatsLine = if (scanResult.channelStats.isNotEmpty()) {
+                            scanResult.channelStats.joinToString(" | ") { stat ->
+                                "ch${stat.channel}:${stat.frames}f/${stat.beacons}b"
+                            }
+                        } else {
+                            "no channels finished"
+                        }
+                        val macStr = if (scanResult.macSysCtrlFinal == -1) {
+                            "N/A"
+                        } else {
+                            Mt7601uProtocol.formatU32Hex(scanResult.macSysCtrlFinal)
                         }
                         Text(
-                            text = "Beacons=${scanResult.totalBeacons} · $chStatsLine · MAC_SYS_CTRL=${Mt7601uProtocol.formatU32Hex(scanResult.macSysCtrlFinal)} · RX_FILTR=0x%08X".format(
+                            text = "Beacons=${scanResult.totalBeacons} · $chStatsLine · MAC_SYS_CTRL=$macStr · RX_FILTR=0x%08X".format(
                                 scanResult.rxFilterValue,
                             ),
                             style = MaterialTheme.typography.labelSmall.copy(

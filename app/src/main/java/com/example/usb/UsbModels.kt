@@ -321,6 +321,8 @@ data class Mt7601uPassiveScanResult(
     val rxFilterValue: Int,
     val bbpVersionByte: Int,
     val summaryHeadline: String,
+    val failed: Boolean = false,
+    val failureReason: String? = null,
 )
 
 sealed interface SwitchPhase {

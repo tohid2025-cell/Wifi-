@@ -1971,6 +1971,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                             it.copy(
                                 isRunningPassiveScan = false,
                                 passiveScanRestoreFailed = outcome.restoreFailed,
+                                mt7601uPassiveScanResult = outcome.partialResult ?: it.mt7601uPassiveScanResult,
                                 passiveScanStatusNote = critMsg,
                             )
                         }
@@ -5665,11 +5666,18 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         } else {
                             "${scanOutcome.stage}: ${scanOutcome.detail}"
                         }
-                        _uiState.update {
-                            it.copy(
+                        _uiState.update { st ->
+                            st.copy(
                                 isRunningPassiveScan = false,
                                 passiveScanRestoreFailed = scanOutcome.restoreFailed,
+                                mt7601uPassiveScanResult = scanOutcome.partialResult ?: st.mt7601uPassiveScanResult,
                                 passiveScanStatusNote = critMsg,
+                                runAllState = st.runAllState.copy(
+                                    passiveScanNetworksFound = scanOutcome.partialResult?.networks?.size
+                                        ?: st.runAllState.passiveScanNetworksFound,
+                                    passiveScanFramesTotal = scanOutcome.partialResult?.totalFrames
+                                        ?: st.runAllState.passiveScanFramesTotal,
+                                ),
                             )
                         }
                         failSwitch(

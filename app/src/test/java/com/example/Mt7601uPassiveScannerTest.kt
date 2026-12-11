@@ -236,6 +236,86 @@ class Mt7601uPassiveScannerTest {
         assertTrue(summaryText.contains("<hidden> | 11:22:33:44:55:66 | ch 1 | -71 dBm"))
     }
 
+    @Test
+    fun `nextMcuSeq wraps 1 to 15 and never returns 0`() {
+        assertEquals(1, Mt7601uPassiveScanner.nextMcuSeq(0))
+        assertEquals(2, Mt7601uPassiveScanner.nextMcuSeq(1))
+        assertEquals(15, Mt7601uPassiveScanner.nextMcuSeq(14))
+        assertEquals(1, Mt7601uPassiveScanner.nextMcuSeq(15))
+        var seq = 0
+        val seen = mutableListOf<Int>()
+        repeat(32) {
+            seq = Mt7601uPassiveScanner.nextMcuSeq(seq)
+            seen += seq
+            assertTrue("MCU seq must never be 0", seq in 1..15)
+        }
+        assertEquals((1..15).toList() + (1..15).toList() + listOf(1, 2), seen)
+    }
+
+    @Test
+    fun `StepLogFormatter buildCopySummaryText includes partial networks when Step 12 fails`() {
+        val (title, detail) = StepLogFormatter.formatFiveLineStepSummary(
+            step = 12,
+            passed = false,
+            keyLine2 = "Channels=1,6,11 | Frames=6 | Beacons=6",
+            keyLine3 = "Networks=2 | Timed out waiting for CMD_DONE",
+            statusLine4 = "MAC_SYS_CTRL=0x00000000 | RX_FILTR=0x00017F93 | BBP_R0=0x76",
+            errorCode = "MCU_TIMEOUT(BBP_GAIN(ch11))",
+        )
+        val logs = listOf(
+            LogEntry(1L, "12:00:00", LogLevel.STEP, "Step 12: Passive Scan (RX-only)"),
+            LogEntry(2L, "12:00:02", LogLevel.ERROR, title, detail),
+        )
+        val partialScanResult = Mt7601uPassiveScanResult(
+            channelsScanned = listOf(1, 6),
+            channelStats = listOf(
+                Mt7601uChannelFrameCount(1, 3, 3, 300),
+                Mt7601uChannelFrameCount(6, 3, 3, 300),
+            ),
+            totalFrames = 6,
+            totalBeacons = 6,
+            networks = listOf(
+                Mt7601uPassiveScanNetwork("HomeWifi", "AA:BB:CC:11:22:33", 1, -44, 3),
+                Mt7601uPassiveScanNetwork("CafeNet", "11:22:33:44:55:66", 6, -63, 3),
+            ),
+            firstFrameHex64 = null,
+            elapsedMs = 2100L,
+            macSysCtrlFinal = 0,
+            rxFilterValue = Mt7601uPassiveScanner.RX_FILTER_PASSIVE_SCAN,
+            bbpVersionByte = 0x76,
+            summaryHeadline = "Passive Scan FAIL (BBP_GAIN(ch11)): 2 network(s), 6 frame(s) found before failure",
+            failed = true,
+            failureReason = "BBP_GAIN(ch11): Timed out waiting for CMD_DONE after 1 retry",
+        )
+
+        // Standalone Step 12 failure (RunAllState idle)
+        val standaloneSummary = StepLogFormatter.buildCopySummaryText(
+            logs = logs,
+            runAllState = RunAllState(),
+            passiveScanResult = partialScanResult,
+        )
+        assertTrue(standaloneSummary.contains("=== STEP 12 SUMMARY: FAIL ==="))
+        assertTrue(standaloneSummary.contains("Networks found before failure (2):"))
+        assertTrue(standaloneSummary.contains("HomeWifi | AA:BB:CC:11:22:33 | ch 1 | -44 dBm"))
+        assertTrue(standaloneSummary.contains("CafeNet | 11:22:33:44:55:66 | ch 6 | -63 dBm"))
+
+        // Run All failure at Step 12
+        val runAllFailSummary = StepLogFormatter.buildCopySummaryText(
+            logs = logs,
+            runAllState = RunAllState(
+                stepStatuses = List(11) { StepRunStatus.PASS } + listOf(StepRunStatus.FAIL),
+                completed = true,
+                allPassed = false,
+                failedStep = 12,
+                failedStepName = "Passive Scan",
+                failedSummary5Lines = "Timed out waiting for CMD_DONE",
+            ),
+            passiveScanResult = partialScanResult,
+        )
+        assertTrue(runAllFailSummary.contains("Networks found before failure (2):"))
+        assertTrue(runAllFailSummary.contains("HomeWifi | AA:BB:CC:11:22:33 | ch 1 | -44 dBm"))
+    }
+
     private fun buildBeaconRxSegment(
         ssid: String,
         bssid: ByteArray,

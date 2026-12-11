@@ -7,6 +7,7 @@ import android.hardware.usb.UsbEndpoint
 import android.hardware.usb.UsbInterface
 import android.hardware.usb.UsbManager
 import android.os.Build
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -141,11 +142,31 @@ object Mt7601uPassiveScanner {
     const val MT_RXWI_GAIN_RSSI_LNA_ID_MASK = 0x03 // GENMASK(7, 6)
     const val MT_RXWI_ANT_AUX_LNA = 1 shl 7
 
-    // Scan budget: channels 1, 6, 11 (~300 ms dwell each, total step < 5000 ms)
+    // Scan budget: channels 1, 6, 11 (~300 ms dwell each, total step < 5 s)
     val SCAN_CHANNELS = listOf(1, 6, 11)
     const val CHANNEL_DWELL_MS = 300L
     const val EP84_READ_TIMEOUT_MS = 80
-    const val MAX_STEP12_BUDGET_MS = 4200L
+    const val MAX_STEP12_BUDGET_MS = 4500L
+    const val MCU_DRAIN_TIMEOUT_MS = 10
+    const val MAX_EP_DRAIN_READS = 16
+
+    // Linux mcu.c: while (!seq) seq = ++dev->mcu.msg_seq & 0xf (wraps 1..15, never 0)
+    private val mcuSeqCounter = AtomicInteger(0)
+
+    fun nextMcuSeq(prev: Int): Int {
+        val next = (prev + 1) and 0x0F
+        return if (next == 0) 1 else next
+    }
+
+    private fun acquireNextMcuSeq(): Int {
+        while (true) {
+            val prev = mcuSeqCounter.get()
+            val next = nextMcuSeq(prev)
+            if (mcuSeqCounter.compareAndSet(prev, next)) {
+                return next
+            }
+        }
+    }
 
     // phy.c:346-361 exact frequency plan table for channels 1..14 (RF regs 17, 18, 19, 20)
     val FREQ_PLAN: List<IntArray> = listOf(
@@ -477,6 +498,7 @@ object Mt7601uPassiveScanner {
             val detail: String,
             val restoreFailed: Boolean = false,
             val macSysCtrlFinal: Int? = null,
+            val partialResult: Mt7601uPassiveScanResult? = null,
             val message: String = REPLUG_AND_RELOAD_MESSAGE,
         ) : PassiveScanOutcome
     }
@@ -625,7 +647,14 @@ object Mt7601uPassiveScanner {
                 throw Step12FailFastException("BBP_R0", "BBP R0=$r0Hex not ready (run Steps 7-8 first)", "BBP_R0_NOT_READY")
             }
 
-            drainEp85(connection, epCmdIn, fullLog)
+            val urbReadLen = if (Build.VERSION.SDK_INT >= 28) MT_RX_URB_SIZE else 16384
+            val rxBuffer = ByteArray(urbReadLen)
+
+            val initD85 = drainEp85(connection, epCmdIn, fullLog)
+            val initD84 = drainEp84(connection, epRx, rxBuffer, fullLog)
+            if (initD85 > 0 || initD84 > 0) {
+                emitBoth(LogLevel.INFO, "Step 12 pre-init drain: EP85=${initD85}B, EP84=${initD84}B", null)
+            }
 
             // Parse EEPROM calibration fields (LNA gain + RSSI offset)
             val resolvedEeprom = if (eepromBytes != null && eepromBytes.size >= Mt7601uEepromReader.MT7601U_EEPROM_SIZE) {
@@ -669,52 +698,64 @@ object Mt7601uPassiveScanner {
                     null,
                 )
 
-                // Step 12.5: Set initial channel (ch 1) BEFORE enabling RX, then enable RX ONLY (0x00000008)
-                currentStage = "set_channel_${SCAN_CHANNELS.first()}"
-                setChannelRxOnly(
-                    connection = stepConn,
-                    epOut = epCmdOut,
-                    epIn = epCmdIn,
-                    channel = SCAN_CHANNELS.first(),
-                    lnaGain = eeParams.lnaGain,
-                    fullLog = fullLog,
-                )
-
-                // Step 12.6: MT_MAC_SYS_CTRL = 0x00000008 (ENABLE_RX ONLY; NEVER ENABLE_TX)
-                currentStage = "enable_rx_only"
-                writeReg32FailFast(stepConn, "MT_MAC_SYS_CTRL (ENABLE_RX ONLY)", MT_MAC_SYS_CTRL, MT_MAC_SYS_CTRL_ENABLE_RX, fullLog)
-                waitWpdmaIdle(stepConn, "post-enable-rx", 50, fullLog)
-                emitBoth(
-                    LogLevel.RX,
-                    "Step 12.5: Listening on EP 0x%02X (MT_MAC_SYS_CTRL=0x00000008 RX-only) across channels ${SCAN_CHANNELS.joinToString(",")}".format(
-                        epRx.address,
-                    ),
-                    null,
-                )
-
-                val urbReadLen = if (Build.VERSION.SDK_INT >= 28) MT_RX_URB_SIZE else 16384
-                val rxBuffer = ByteArray(urbReadLen)
-
-                // Step 12.7: Dwell on Channels 1, 6, 11 (~300 ms each, strictly bounded < 5s total)
+                // Step 12.5: For each channel (1, 6, 11): pause MAC_SYS_CTRL=0 -> drain EP85 & EP84 -> set channel -> ENABLE_RX=8 -> dwell
                 val stepDeadlineMs = System.currentTimeMillis() + MAX_STEP12_BUDGET_MS
                 for ((idx, channel) in SCAN_CHANNELS.withIndex()) {
                     currentCoroutineContext().ensureActive()
-                    if (idx > 0) {
-                        if (System.currentTimeMillis() >= stepDeadlineMs) {
-                            emitBoth(LogLevel.WARN, "Step 12 time budget reached before channel $channel — stopping scan early", null)
-                            break
-                        }
-                        currentStage = "set_channel_$channel"
-                        setChannelRxOnly(
-                            connection = stepConn,
-                            epOut = epCmdOut,
-                            epIn = epCmdIn,
-                            channel = channel,
-                            lnaGain = eeParams.lnaGain,
-                            fullLog = fullLog,
+                    if (idx > 0 && System.currentTimeMillis() >= stepDeadlineMs) {
+                        emitBoth(LogLevel.WARN, "Step 12 time budget reached before channel $channel — stopping scan early", null)
+                        break
+                    }
+
+                    // 1. Pause RX (MAC_SYS_CTRL = 0x00000000) and drain EP 0x85 & EP 0x84 before channel change
+                    currentStage = "pre_switch_drain_ch_$channel"
+                    writeReg32FailFast(
+                        stepConn,
+                        "MT_MAC_SYS_CTRL (pause before ch$channel)",
+                        MT_MAC_SYS_CTRL,
+                        0x00000000,
+                        fullLog,
+                    )
+                    waitWpdmaIdle(stepConn, "pre-ch$channel", 20, fullLog)
+                    val drained85 = drainEp85(stepConn, epCmdIn, fullLog)
+                    val drained84 = drainEp84(stepConn, epRx, rxBuffer, fullLog)
+                    if (drained85 > 0 || drained84 > 0) {
+                        emitBoth(
+                            LogLevel.INFO,
+                            "Pre-ch$channel drain: EP85=${drained85}B, EP84=${drained84}B",
+                            null,
                         )
                     }
 
+                    // 2. Tune channel (RX-only)
+                    currentStage = "set_channel_$channel"
+                    val seqTrace = setChannelRxOnly(
+                        connection = stepConn,
+                        epOut = epCmdOut,
+                        epIn = epCmdIn,
+                        channel = channel,
+                        lnaGain = eeParams.lnaGain,
+                        emitBoth = emitBoth,
+                        fullLog = fullLog,
+                    )
+
+                    // 3. Re-enable RX ONLY (MT_MAC_SYS_CTRL = 0x00000008; NEVER ENABLE_TX)
+                    currentStage = "enable_rx_ch_$channel"
+                    writeReg32FailFast(
+                        stepConn,
+                        "MT_MAC_SYS_CTRL (ENABLE_RX ch$channel)",
+                        MT_MAC_SYS_CTRL,
+                        MT_MAC_SYS_CTRL_ENABLE_RX,
+                        fullLog,
+                    )
+                    waitWpdmaIdle(stepConn, "post-enable-rx-ch$channel", 50, fullLog)
+                    emitBoth(
+                        LogLevel.TX,
+                        "ch$channel tuned (MAC_SYS_CTRL=0->set->8) | MCU seqs: $seqTrace",
+                        null,
+                    )
+
+                    // 4. Dwell ~300ms reading EP 0x84 with timeout
                     currentStage = "rx_dwell_ch_$channel"
                     val chStartMs = System.currentTimeMillis()
                     val chDeadlineMs = minOf(chStartMs + CHANNEL_DWELL_MS, stepDeadlineMs)
@@ -870,18 +911,63 @@ object Mt7601uPassiveScanner {
                     onMacRestoreCriticalError?.invoke(msg)
                 }
 
+                // Drain any residual RX/MCU packets after stopping MAC cleanly so reruns without replug stay healthy
+                runCatching {
+                    drainEp84(stepConn, epRx, rxBuffer, fullLog)
+                    drainEp85(stepConn, epCmdIn, fullLog)
+                }
+
                 if (cleanupErrors.isNotEmpty()) {
                     fullLog(LogLevel.WARN, "Step 12 cleanup non-fatal notes: ${cleanupErrors.joinToString("; ")}", null)
                 }
             }
 
+            fun logPartialFindingsOnFailure() {
+                val partialNets = deduplicateNetworks(allBeacons)
+                if (partialNets.isNotEmpty()) {
+                    val netLines = partialNets.joinToString("\n") { "  • ${it.formattedLine()} (${it.beaconCount} bcn)" }
+                    emitBoth(
+                        LogLevel.INFO,
+                        "Step 12 partial networks found before failure (${partialNets.size} unique from $totalBeacons beacon(s)):",
+                        netLines,
+                    )
+                } else if (totalFrames > 0) {
+                    emitBoth(
+                        LogLevel.INFO,
+                        "Step 12 partial frames before failure: $totalFrames frame(s), 0 beacons",
+                        "First 64B:\n${firstFrameHex64 ?: "<empty>"}",
+                    )
+                }
+            }
+
+            fun buildPartialScanResult(stage: String, reason: String): Mt7601uPassiveScanResult {
+                val partialNets = deduplicateNetworks(allBeacons)
+                return Mt7601uPassiveScanResult(
+                    channelsScanned = channelStats.map { it.channel },
+                    channelStats = channelStats.toList(),
+                    totalFrames = totalFrames,
+                    totalBeacons = totalBeacons,
+                    networks = partialNets,
+                    firstFrameHex64 = firstFrameHex64,
+                    elapsedMs = elapsedSinceStartMs(),
+                    macSysCtrlFinal = macSysCtrlFinal,
+                    rxFilterValue = RX_FILTER_PASSIVE_SCAN,
+                    bbpVersionByte = bbpR0,
+                    summaryHeadline = "Passive Scan FAIL ($stage): ${partialNets.size} network(s), $totalFrames frame(s) found before failure",
+                    failed = true,
+                    failureReason = reason,
+                )
+            }
+
             if (macRestoreFailed) {
                 val macHex = if (macSysCtrlFinal == -1) "N/A" else Mt7601uProtocol.formatU32Hex(macSysCtrlFinal)
                 val err = "MT_MAC_SYS_CTRL restore verification failed ($macHex != 0x00000000)"
+                logPartialFindingsOnFailure()
+                val partial = buildPartialScanResult("MAC_SYS_CTRL_RESTORE", err)
                 emitStep12Summary(
                     passed = false,
                     keyLine2 = "Channels=${SCAN_CHANNELS.joinToString(",")} | Frames=$totalFrames | Beacons=$totalBeacons",
-                    keyLine3 = "Networks=${deduplicateNetworks(allBeacons).size} | $err",
+                    keyLine3 = "Networks=${partial.networks.size} | $err",
                     statusLine4 = "MAC_SYS_CTRL=$macHex | RX_FILTR=0x%08X | BBP_R0=0x%02X".format(RX_FILTER_PASSIVE_SCAN, bbpR0),
                     errorCode = "MAC_SYS_CTRL_RESTORE_FAILED",
                 )
@@ -890,6 +976,7 @@ object Mt7601uPassiveScanner {
                     detail = err,
                     restoreFailed = true,
                     macSysCtrlFinal = if (macSysCtrlFinal == -1) null else macSysCtrlFinal,
+                    partialResult = partial,
                 )
             }
 
@@ -963,11 +1050,41 @@ object Mt7601uPassiveScanner {
             val macHex = if (macSysCtrlFinal == -1) "N/A" else Mt7601uProtocol.formatU32Hex(macSysCtrlFinal)
             val r0Str = if (bbpR0 == 0) "N/A" else "0x%02X".format(bbpR0)
             val anyRestoreFail = macRestoreFailed || e.restoreFailed
+            val partialNets = deduplicateNetworks(allBeacons)
+            if (partialNets.isNotEmpty()) {
+                val netLines = partialNets.joinToString("\n") { "  • ${it.formattedLine()} (${it.beaconCount} bcn)" }
+                emitBoth(
+                    LogLevel.INFO,
+                    "Step 12 partial networks found before failure (${partialNets.size} unique from $totalBeacons beacon(s)):",
+                    netLines,
+                )
+            } else if (totalFrames > 0 && !firstFrameHex64.isNullOrBlank()) {
+                emitBoth(
+                    LogLevel.INFO,
+                    "Step 12 partial frames before failure: $totalFrames frame(s), 0 beacons",
+                    "First 64B:\n$firstFrameHex64",
+                )
+            }
+            val partial = Mt7601uPassiveScanResult(
+                channelsScanned = channelStats.map { it.channel },
+                channelStats = channelStats.toList(),
+                totalFrames = totalFrames,
+                totalBeacons = totalBeacons,
+                networks = partialNets,
+                firstFrameHex64 = firstFrameHex64,
+                elapsedMs = elapsedSinceStartMs(),
+                macSysCtrlFinal = macSysCtrlFinal,
+                rxFilterValue = RX_FILTER_PASSIVE_SCAN,
+                bbpVersionByte = bbpR0,
+                summaryHeadline = "Passive Scan FAIL (${e.stage}): ${partialNets.size} network(s), $totalFrames frame(s) found before failure",
+                failed = true,
+                failureReason = "${e.stage}: ${e.detail}",
+            )
             emitBoth(LogLevel.ERROR, "Step 12 FAIL at ${e.stage}: ${e.detail}", REPLUG_AND_RELOAD_MESSAGE)
             emitStep12Summary(
                 passed = false,
                 keyLine2 = "Channels=${SCAN_CHANNELS.joinToString(",")} | Frames=$totalFrames | Beacons=$totalBeacons",
-                keyLine3 = "Networks=${deduplicateNetworks(allBeacons).size} | ${e.detail.take(80)}",
+                keyLine3 = "Networks=${partialNets.size} | ${e.detail.take(80)}",
                 statusLine4 = "MAC_SYS_CTRL=$macHex | RX_FILTR=0x%08X | BBP_R0=$r0Str".format(RX_FILTER_PASSIVE_SCAN),
                 errorCode = e.errorCode,
             )
@@ -976,16 +1093,41 @@ object Mt7601uPassiveScanner {
                 detail = e.detail,
                 restoreFailed = anyRestoreFail,
                 macSysCtrlFinal = if (macSysCtrlFinal == -1) null else macSysCtrlFinal,
+                partialResult = partial,
             )
         } catch (e: Exception) {
             val detail = e.message ?: e::class.java.simpleName
             val macHex = if (macSysCtrlFinal == -1) "N/A" else Mt7601uProtocol.formatU32Hex(macSysCtrlFinal)
             val r0Str = if (bbpR0 == 0) "N/A" else "0x%02X".format(bbpR0)
+            val partialNets = deduplicateNetworks(allBeacons)
+            if (partialNets.isNotEmpty()) {
+                val netLines = partialNets.joinToString("\n") { "  • ${it.formattedLine()} (${it.beaconCount} bcn)" }
+                emitBoth(
+                    LogLevel.INFO,
+                    "Step 12 partial networks found before exception (${partialNets.size} unique from $totalBeacons beacon(s)):",
+                    netLines,
+                )
+            }
+            val partial = Mt7601uPassiveScanResult(
+                channelsScanned = channelStats.map { it.channel },
+                channelStats = channelStats.toList(),
+                totalFrames = totalFrames,
+                totalBeacons = totalBeacons,
+                networks = partialNets,
+                firstFrameHex64 = firstFrameHex64,
+                elapsedMs = elapsedSinceStartMs(),
+                macSysCtrlFinal = macSysCtrlFinal,
+                rxFilterValue = RX_FILTER_PASSIVE_SCAN,
+                bbpVersionByte = bbpR0,
+                summaryHeadline = "Passive Scan FAIL ($currentStage): ${partialNets.size} network(s), $totalFrames frame(s) found before failure",
+                failed = true,
+                failureReason = "$currentStage: $detail",
+            )
             emitBoth(LogLevel.ERROR, "Step 12 exception at $currentStage: $detail", REPLUG_AND_RELOAD_MESSAGE)
             emitStep12Summary(
                 passed = false,
                 keyLine2 = "Channels=${SCAN_CHANNELS.joinToString(",")} | Frames=$totalFrames | Beacons=$totalBeacons",
-                keyLine3 = "Networks=${deduplicateNetworks(allBeacons).size} | ${detail.take(80)}",
+                keyLine3 = "Networks=${partialNets.size} | ${detail.take(80)}",
                 statusLine4 = "MAC_SYS_CTRL=$macHex | RX_FILTR=0x%08X | BBP_R0=$r0Str".format(RX_FILTER_PASSIVE_SCAN),
                 errorCode = if (macRestoreFailed) "MAC_RESTORE_FAILED" else "EXCEPTION",
             )
@@ -994,6 +1136,7 @@ object Mt7601uPassiveScanner {
                 detail = detail,
                 restoreFailed = macRestoreFailed,
                 macSysCtrlFinal = if (macSysCtrlFinal == -1) null else macSysCtrlFinal,
+                partialResult = partial,
             )
         } finally {
             if (connection != null && claimedInterface != null) {
@@ -1025,10 +1168,11 @@ object Mt7601uPassiveScanner {
         epIn: UsbEndpoint,
         channel: Int,
         lnaGain: Int,
+        emitBoth: (LogLevel, String, String?) -> Unit,
         fullLog: (LogLevel, String, String?) -> Unit,
-    ) {
+    ): String {
         val rfPairs = buildFreqPlanRfPairs(channel)
-        sendMcuCmdAndWait(
+        val rfSeq = sendMcuCmdAndWait(
             connection = connection,
             epOut = epOut,
             epIn = epIn,
@@ -1036,13 +1180,14 @@ object Mt7601uPassiveScanner {
             payload = buildRandomWriteRfPayload(rfPairs),
             label = "ch$channel RF freq_plan (MEMMAP_RF 17..20)",
             failTag = "RF_FREQ_PLAN(ch$channel)",
+            emitBoth = emitBoth,
             fullLog = fullLog,
         )
 
         // DELIBERATE DEVIATION (Step 12 RX-only): Omit MT_TX_ALC_CFG_0 (0x13B0) TX power limit write.
 
         val bbpPairs = buildChannelBbpGainPairs(lnaGain)
-        sendMcuCmdAndWait(
+        val bbpSeq = sendMcuCmdAndWait(
             connection = connection,
             epOut = epOut,
             epIn = epIn,
@@ -1050,6 +1195,7 @@ object Mt7601uPassiveScanner {
             payload = Mt7601uCalibrator.buildRandomWriteBbpPayload(bbpPairs),
             label = "ch$channel BBP gain (R62..R64)",
             failTag = "BBP_GAIN(ch$channel)",
+            emitBoth = emitBoth,
             fullLog = fullLog,
         )
 
@@ -1064,7 +1210,7 @@ object Mt7601uPassiveScanner {
         bbpRmc(connection, 4, 0x18, 0x00, "ch$channel bbp_set_bw(20MHz)", fullLog)
 
         // mt7601u_set_bw_filter(false) (phy.c:271-287) -> filter = 0x10000
-        sendMcuCmdAndWait(
+        val bwTxSeq = sendMcuCmdAndWait(
             connection = connection,
             epOut = epOut,
             epIn = epIn,
@@ -1072,9 +1218,10 @@ object Mt7601uPassiveScanner {
             payload = Mt7601uCalibrator.buildCalibrationPayload(MCU_CAL_BW, 0x00010001),
             label = "ch$channel CAL_BW TX (0x00010001)",
             failTag = "CAL_BW_TX(ch$channel)",
+            emitBoth = emitBoth,
             fullLog = fullLog,
         )
-        sendMcuCmdAndWait(
+        val bwRxSeq = sendMcuCmdAndWait(
             connection = connection,
             epOut = epOut,
             epIn = epIn,
@@ -1082,6 +1229,7 @@ object Mt7601uPassiveScanner {
             payload = Mt7601uCalibrator.buildCalibrationPayload(MCU_CAL_BW, 0x00010000),
             label = "ch$channel CAL_BW RX (0x00010000)",
             failTag = "CAL_BW_RX(ch$channel)",
+            emitBoth = emitBoth,
             fullLog = fullLog,
         )
 
@@ -1099,6 +1247,8 @@ object Mt7601uPassiveScanner {
         // mt7601u_agc_reset() (phy.c:434-435,953-958)
         val agcVal = computeAgcDefault(lnaGain)
         writeBbpSerialFailFast(connection, 66, agcVal, "ch$channel agc_reset BBP R66<=0x%02X".format(agcVal), fullLog)
+
+        return "RF=$rfSeq, BBP=$bbpSeq, BW_TX=$bwTxSeq, BW_RX=$bwRxSeq"
     }
 
     /**
@@ -1182,66 +1332,117 @@ object Mt7601uPassiveScanner {
         payload: ByteArray,
         label: String,
         failTag: String,
+        emitBoth: (LogLevel, String, String?) -> Unit,
         fullLog: (LogLevel, String, String?) -> Unit,
-    ) {
-        val seq = Mt7601uMcuTester.nextSeqNumber()
-        val txPacket = Mt7601uMcuTester.buildMcuCommandPacket(payload = payload, seq = seq, cmd = cmd)
-        val outRet = connection.bulkTransfer(
-            epOut,
-            txPacket,
-            txPacket.size,
-            Mt7601uCalibrator.MCU_CMD_SEND_TIMEOUT_MS,
-        )
-        fullLog(
-            if (outRet == txPacket.size) LogLevel.TX else LogLevel.ERROR,
-            "MCU OUT $label seq=$seq -> $outRet/${txPacket.size}B",
-            "TX Raw: ${ScsiBotProtocol.formatHex(txPacket)}",
-        )
-        if (outRet != txPacket.size) {
-            throw Step12FailFastException(failTag, "bulkTransfer OUT returned $outRet (expected ${txPacket.size})", "MCU_OUT_ERR")
-        }
-
+    ): String {
         val rxBuffer = ByteArray(maxOf(Mt7601uMcuTester.MCU_RESP_URB_SIZE, epIn.maxPacketSize))
-        var matched = false
-        for (attempt in 1..Mt7601uCalibrator.MCU_CAL_WAIT_ATTEMPTS) {
-            currentCoroutineContext().ensureActive()
-            val inRet = connection.bulkTransfer(
-                epIn,
-                rxBuffer,
-                rxBuffer.size,
-                Mt7601uCalibrator.MCU_CAL_WAIT_TIMEOUT_MS,
+        var firstSeq = 0
+
+        for (retryAttempt in 0..1) {
+            val seq = acquireNextMcuSeq()
+            if (retryAttempt == 0) {
+                firstSeq = seq
+            }
+            val txPacket = Mt7601uMcuTester.buildMcuCommandPacket(payload = payload, seq = seq, cmd = cmd)
+            val outRet = connection.bulkTransfer(
+                epOut,
+                txPacket,
+                txPacket.size,
+                Mt7601uCalibrator.MCU_CMD_SEND_TIMEOUT_MS,
             )
-            if (inRet > 0) {
-                val slice = rxBuffer.copyOfRange(0, inRet.coerceAtMost(rxBuffer.size))
-                val hdr = Mt7601uMcuTester.parseResponseHeader(slice)
-                fullLog(
-                    LogLevel.RX,
-                    "MCU IN attempt $attempt $failTag -> $inRet B (evt=${hdr?.evtType}, rx_seq=${hdr?.seq}, tx_seq=$seq)",
-                    "RX Raw: ${ScsiBotProtocol.formatHex(slice)}",
+            fullLog(
+                if (outRet == txPacket.size) LogLevel.TX else LogLevel.ERROR,
+                "MCU OUT $label seq=$seq (attempt ${retryAttempt + 1}/2) -> $outRet/${txPacket.size}B",
+                "TX Raw: ${ScsiBotProtocol.formatHex(txPacket)}",
+            )
+            if (outRet != txPacket.size) {
+                throw Step12FailFastException(
+                    failTag,
+                    "bulkTransfer OUT ep 0x%02X returned $outRet (expected ${txPacket.size}, seq=$seq)".format(epOut.address),
+                    "MCU_OUT_ERR",
                 )
-                if (Mt7601uCalibrator.isCmdDoneMatchingSeq(slice, seq)) {
-                    matched = true
-                    break
+            }
+
+            for (attempt in 1..Mt7601uCalibrator.MCU_CAL_WAIT_ATTEMPTS) {
+                currentCoroutineContext().ensureActive()
+                val inRet = connection.bulkTransfer(
+                    epIn,
+                    rxBuffer,
+                    rxBuffer.size,
+                    Mt7601uCalibrator.MCU_CAL_WAIT_TIMEOUT_MS,
+                )
+                if (inRet > 0) {
+                    val slice = rxBuffer.copyOfRange(0, inRet.coerceAtMost(rxBuffer.size))
+                    val hdr = Mt7601uMcuTester.parseResponseHeader(slice)
+                    fullLog(
+                        LogLevel.RX,
+                        "MCU IN attempt $attempt $failTag -> $inRet B (evt=${hdr?.evtType}, rx_seq=${hdr?.seq}, tx_seq=$seq)",
+                        "RX Raw: ${ScsiBotProtocol.formatHex(slice)}",
+                    )
+                    if (hdr != null && hdr.isCmdDone && hdr.seq == seq) {
+                        return if (retryAttempt == 0) {
+                            "$seq->${hdr.seq}"
+                        } else {
+                            "$firstSeq(to),$seq->${hdr.seq}"
+                        }
+                    }
+                    emitBoth(
+                        LogLevel.WARN,
+                        "MCU stale/mismatch $failTag: evt=${hdr?.evtType} rx_seq=${hdr?.seq} tx_seq=$seq (continuing)",
+                        null,
+                    )
                 }
             }
+
+            if (retryAttempt == 0) {
+                val drained = drainEp85(connection, epIn, fullLog)
+                emitBoth(
+                    LogLevel.WARN,
+                    "MCU timeout $failTag seq=$seq — drained EP 0x%02X (${drained}B), retrying ONCE...".format(epIn.address),
+                    null,
+                )
+            } else {
+                drainEp85(connection, epIn, fullLog)
+                throw Step12FailFastException(
+                    failTag,
+                    "Timed out waiting for CMD_DONE after 1 retry (seq=$firstSeq, retry_seq=$seq)",
+                    "MCU_TIMEOUT($failTag)",
+                )
+            }
         }
-        drainEp85(connection, epIn, fullLog)
-        if (!matched) {
-            throw Step12FailFastException(failTag, "Timed out waiting for CMD_DONE seq=$seq", "MCU_TIMEOUT($failTag)")
-        }
+        throw Step12FailFastException(failTag, "Timed out waiting for CMD_DONE seq=$firstSeq", "MCU_TIMEOUT($failTag)")
     }
 
     private fun drainEp85(
         connection: UsbDeviceConnection,
         epIn: UsbEndpoint,
         fullLog: (LogLevel, String, String?) -> Unit,
-    ) {
+    ): Int {
         val buf = ByteArray(maxOf(Mt7601uMcuTester.MCU_RESP_URB_SIZE, epIn.maxPacketSize))
-        for (i in 0 until Mt7601uCalibrator.MCU_DRAIN_MAX_READS) {
-            val ret = connection.bulkTransfer(epIn, buf, buf.size, Mt7601uCalibrator.MCU_DRAIN_TIMEOUT_MS)
+        var totalDrained = 0
+        for (i in 0 until MAX_EP_DRAIN_READS) {
+            val ret = connection.bulkTransfer(epIn, buf, buf.size, MCU_DRAIN_TIMEOUT_MS)
             if (ret <= 0) break
+            totalDrained += ret
             fullLog(LogLevel.INFO, "Drained $ret B from EP 0x%02X".format(epIn.address), null)
         }
+        return totalDrained
+    }
+
+    private fun drainEp84(
+        connection: UsbDeviceConnection,
+        epRx: UsbEndpoint,
+        rxBuffer: ByteArray,
+        fullLog: (LogLevel, String, String?) -> Unit,
+    ): Int {
+        var totalDrained = 0
+        for (i in 0 until MAX_EP_DRAIN_READS) {
+            val ret = connection.bulkTransfer(epRx, rxBuffer, rxBuffer.size, MCU_DRAIN_TIMEOUT_MS)
+            if (ret <= 0) break
+            totalDrained += ret
+            fullLog(LogLevel.INFO, "Drained $ret B from EP 0x%02X".format(epRx.address), null)
+        }
+        return totalDrained
     }
 
     private fun readFull256EepromFromEfuse(
