@@ -176,12 +176,150 @@ data class Mt7601uMacInitResult(
 data class Mt7601uBbpWcidResult(
     val bbpVersionByte: Int,
     val bbpPollAttempts: Int,
+    val bbpModeUsed: String = "serial",
+    val fallbackResetUsed: Boolean = false,
     val wcidWordsWritten: Int,
     val keyWordsWritten: Int,
     val wcidAttrWordsWritten: Int,
     val totalWordsWritten: Int,
     val mismatches: List<Mt7601uMacRegMismatch>,
     val countersResetCount: Int,
+    val summaryHeadline: String,
+)
+
+data class Mt7601uBbpRegMismatch(
+    val index: Int,
+    val bbpReg: Int,
+    val writtenValue: Int,
+    val readBackValue: Int,
+    val sourceGroup: String,
+)
+
+data class Mt7601uBbpInitResult(
+    val bbpVersionByte: Int,
+    val commonCount: Int,
+    val chipCount: Int,
+    val registersWritten: Int,
+    val mismatches: List<Mt7601uBbpRegMismatch>,
+    val macSysCtrlValue: Int,
+    val summaryHeadline: String,
+)
+
+data class Mt7601uRfRegMismatch(
+    val index: Int,
+    val bank: Int,
+    val rfReg: Int,
+    val writtenValue: Int,
+    val readBackValue: Int,
+    val sourceGroup: String,
+)
+
+data class Mt7601uRfInitResult(
+    val rfFreqOff: Int,
+    val rfFreqOffFromEeprom: Boolean,
+    val centralCount: Int,
+    val channelCount: Int,
+    val vgaCount: Int,
+    val registersWritten: Int,
+    val mismatches: List<Mt7601uRfRegMismatch>,
+    val bbpVersionByte: Int,
+    val macSysCtrlValue: Int,
+    val summaryHeadline: String,
+)
+
+data class Mt7601uCalEepromParams(
+    val nicConf1: Int,
+    val hasTssi: Boolean,
+    val tssiEnabled: Boolean,
+    val refTemp: Int,
+    val lnaGain: Int,
+    val rssiOffset0: Int,
+    val rssiOffset1: Int,
+    val tssiSlope: Int,
+    val tssiTx0DeltaOffset: Int,
+    val tssiOffset0: Int,
+    val tssiOffset1: Int,
+    val tssiOffset2: Int,
+)
+
+data class Mt7601uCalItemLog(
+    val id: String,
+    val description: String,
+    val status: String,
+    val elapsedMs: Long? = null,
+    val seq: Int? = null,
+)
+
+data class Mt7601uCalResult(
+    val itemsDone: Int,
+    val totalActiveItems: Int,
+    val skippedItems: List<String>,
+    val eepromParams: Mt7601uCalEepromParams,
+    val rawTemp: Int,
+    val currTemp: Int,
+    val dpdTemp: Int,
+    val tssiRes: List<Int>,
+    val tssiInitDb: Int,
+    val tssiInitHvgaDb: Int,
+    val initialTssiOffset: Int,
+    val tempModeLabel: String,
+    val bbpVersionByte: Int,
+    val macSysCtrlValue: Int,
+    val itemLogs: List<Mt7601uCalItemLog>,
+    val summaryHeadline: String,
+)
+
+data class Mt7601uRxdcCallDetail(
+    val itemTag: String,
+    val pollsUsed: Int,
+    val converged: Boolean,
+    val finalBbp159: Int?,
+    val macSysCtrlBefore: Int,
+    val macSysCtrlRestored: Int?,
+    val elapsedMs: Long,
+)
+
+data class Mt7601uRxdcCalResult(
+    val callsRan: List<String>,
+    val callE: Mt7601uRxdcCallDetail?,
+    val callK: Mt7601uRxdcCallDetail?,
+    val itemsDone: Int,
+    val totalItems: Int,
+    val currTemp: Int,
+    val bbpVersionByte: Int,
+    val macSysCtrlFinal: Int,
+    val summaryHeadline: String,
+)
+
+data class Mt7601uPassiveScanNetwork(
+    val ssid: String,
+    val bssid: String,
+    val channel: Int,
+    val rssiDbm: Int,
+    val beaconCount: Int = 1,
+) {
+    fun formattedLine(): String =
+        "$ssid | $bssid | ch $channel | $rssiDbm dBm"
+}
+
+data class Mt7601uChannelFrameCount(
+    val channel: Int,
+    val frames: Int,
+    val beacons: Int,
+    val dwellMs: Long,
+)
+
+data class Mt7601uPassiveScanResult(
+    val channelsScanned: List<Int>,
+    val channelStats: List<Mt7601uChannelFrameCount>,
+    val totalFrames: Int,
+    val totalBeacons: Int,
+    val networks: List<Mt7601uPassiveScanNetwork>,
+    val firstFrameHex64: String?,
+    val elapsedMs: Long,
+    val macSysCtrlFinal: Int,
+    val rxFilterValue: Int,
+    val bbpVersionByte: Int,
     val summaryHeadline: String,
 )
 
@@ -222,8 +360,67 @@ sealed interface SwitchPhase {
         val device: UsbDeviceSummary,
         val result: Mt7601uBbpWcidResult,
     ) : SwitchPhase
+    data class InitializingBbp(val device: UsbDeviceSummary) : SwitchPhase
+    data class BbpInitialized(
+        val device: UsbDeviceSummary,
+        val result: Mt7601uBbpInitResult,
+    ) : SwitchPhase
+    data class InitializingRf(val device: UsbDeviceSummary) : SwitchPhase
+    data class RfInitialized(
+        val device: UsbDeviceSummary,
+        val result: Mt7601uRfInitResult,
+    ) : SwitchPhase
+    data class Calibrating(val device: UsbDeviceSummary) : SwitchPhase
+    data class Calibrated(
+        val device: UsbDeviceSummary,
+        val result: Mt7601uCalResult,
+    ) : SwitchPhase
+    data class RunningRxdcCal(val device: UsbDeviceSummary) : SwitchPhase
+    data class RxdcCalibrated(
+        val device: UsbDeviceSummary,
+        val result: Mt7601uRxdcCalResult,
+    ) : SwitchPhase
+    data class ScanningPassive(val device: UsbDeviceSummary) : SwitchPhase
+    data class PassiveScanCompleted(
+        val device: UsbDeviceSummary,
+        val result: Mt7601uPassiveScanResult,
+    ) : SwitchPhase
     data class Failed(val message: String, val detail: String? = null) : SwitchPhase
 }
+
+enum class StepRunStatus {
+    PENDING,
+    RUNNING,
+    PASS,
+    FAIL,
+    SKIPPED,
+}
+
+data class RunAllState(
+    val isRunning: Boolean = false,
+    val currentStep: Int? = null,
+    val stepStatuses: List<StepRunStatus> = List(12) { StepRunStatus.PENDING },
+    val failedStep: Int? = null,
+    val failedStepName: String? = null,
+    val failedSummary5Lines: String? = null,
+    val completed: Boolean = false,
+    val allPassed: Boolean = false,
+    val macAddress: String? = null,
+    val bbpR0Byte: Int? = null,
+    val bbpModeUsed: String? = null,
+    val bbpRegsWritten: Int? = null,
+    val bbpMismatchesCount: Int? = null,
+    val rfRegsWritten: Int? = null,
+    val rfMismatchesCount: Int? = null,
+    val rfFreqOff: Int? = null,
+    val calItemsDone: Int? = null,
+    val calTemp: Int? = null,
+    val rxdcCallsRan: Int? = null,
+    val rxdcPollsE: Int? = null,
+    val rxdcPollsK: Int? = null,
+    val passiveScanNetworksFound: Int? = null,
+    val passiveScanFramesTotal: Int? = null,
+)
 
 data class UsbSwitcherUiState(
     val isUsbHostSupported: Boolean = true,
@@ -243,6 +440,24 @@ data class UsbSwitcherUiState(
     val mt7601uBbpWcidResult: Mt7601uBbpWcidResult? = null,
     val isCheckingBbpWcid: Boolean = false,
     val bbpWcidStatusNote: String? = null,
+    val mt7601uBbpInitResult: Mt7601uBbpInitResult? = null,
+    val isInitializingBbp: Boolean = false,
+    val bbpInitStatusNote: String? = null,
+    val mt7601uRfInitResult: Mt7601uRfInitResult? = null,
+    val isInitializingRf: Boolean = false,
+    val rfInitStatusNote: String? = null,
+    val mt7601uCalResult: Mt7601uCalResult? = null,
+    val isCalibrating: Boolean = false,
+    val calStatusNote: String? = null,
+    val mt7601uRxdcCalResult: Mt7601uRxdcCalResult? = null,
+    val isRunningRxdcCal: Boolean = false,
+    val rxdcCalStatusNote: String? = null,
+    val rxdcCalRestoreFailed: Boolean = false,
+    val mt7601uPassiveScanResult: Mt7601uPassiveScanResult? = null,
+    val isRunningPassiveScan: Boolean = false,
+    val passiveScanStatusNote: String? = null,
+    val passiveScanRestoreFailed: Boolean = false,
+    val runAllState: RunAllState = RunAllState(),
     val lastDetachedVidPid: String? = null,
     val lastAttachedVidPid: String? = null,
     val phase: SwitchPhase = SwitchPhase.Idle,

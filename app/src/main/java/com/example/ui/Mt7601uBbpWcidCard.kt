@@ -109,7 +109,7 @@ fun Mt7601uBbpWcidCard(
             }
 
             Text(
-                text = "Polls BBP R0 via MT_BBP_CSR_CFG (max 20 tries, 10ms gap), clears WCID/Key/WCID-attr tables with 2ms read-backs, and resets counters (no RF/BBP tables/RX/TX).",
+                text = "Auto-tries BBP R0 (10 tries/mode): serial (0x00030000) -> parallel (0x000B0000) -> 0x1004=0x03/0x00 reset fallback + retry, then clears WCID/Key/WCID-attr tables and resets counters (no RF/RX/TX).",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -198,14 +198,14 @@ fun Mt7601uBbpWcidCard(
                                 modifier = Modifier.size(16.dp),
                             )
                             Text(
-                                text = "${bbpResult.summaryHeadline} (try #${bbpResult.bbpPollAttempts}/20)",
+                                text = "${bbpResult.summaryHeadline} · ${bbpResult.bbpPollAttempts} total tries",
                                 style = MaterialTheme.typography.labelLarge,
                                 color = MaterialTheme.colorScheme.tertiary,
                             )
                         }
 
                         Text(
-                            text = "Cleared ${bbpResult.totalWordsWritten} words (WCID=${bbpResult.wcidWordsWritten}, Key=${bbpResult.keyWordsWritten}, Attr=${bbpResult.wcidAttrWordsWritten}) · ${bbpResult.countersResetCount} counters reset · ${bbpResult.mismatches.size} diff(s)",
+                            text = "Mode worked: ${bbpResult.bbpModeUsed} · Cleared ${bbpResult.totalWordsWritten} words (WCID=${bbpResult.wcidWordsWritten}, Key=${bbpResult.keyWordsWritten}, Attr=${bbpResult.wcidAttrWordsWritten}) · ${bbpResult.countersResetCount} counters reset · fallback=${if (bbpResult.fallbackResetUsed) "YES" else "NO"} · ${bbpResult.mismatches.size} diff(s)",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurface,
                         )

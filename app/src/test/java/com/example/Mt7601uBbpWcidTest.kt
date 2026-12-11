@@ -9,18 +9,33 @@ import org.junit.Test
 class Mt7601uBbpWcidTest {
 
     @Test
-    fun bbpCsrReadRequestAndBusyHelpersMatchLinuxPhy() {
-        val reqR0 = Mt7601uBbpWcidInitializer.buildBbpReadRequestValue(0)
-        // BIT(31) | BIT(19) | BIT(16) | (0 << 8) == 0x80090000
-        assertEquals(0x80090000L.toInt(), reqR0)
-        assertTrue(Mt7601uBbpWcidInitializer.isBbpBusy(reqR0))
+    fun bbpCsrReadRequestAndBusyHelpersSupportSerialAndParallelModes() {
+        val reqSerialR0 = Mt7601uBbpWcidInitializer.buildBbpReadRequestValue(0, Mt7601uBbpWcidInitializer.BbpReadMode.SERIAL)
+        // BIT(17) BUSY | BIT(16) READ | (0 << 8) == 0x00030000
+        assertEquals(0x00030000, reqSerialR0)
+        assertTrue(Mt7601uBbpWcidInitializer.isBbpBusy(reqSerialR0))
 
-        val reqR12 = Mt7601uBbpWcidInitializer.buildBbpReadRequestValue(0x12)
-        assertEquals(0x80091200L.toInt(), reqR12)
+        val reqParallelR0 = Mt7601uBbpWcidInitializer.buildBbpReadRequestValue(0, Mt7601uBbpWcidInitializer.BbpReadMode.PARALLEL)
+        // BIT(19) RW_MODE | BIT(17) BUSY | BIT(16) READ | (0 << 8) == 0x000B0000
+        assertEquals(0x000B0000, reqParallelR0)
+        assertTrue(Mt7601uBbpWcidInitializer.isBbpBusy(reqParallelR0))
 
-        val doneCsr = 0x00090076
+        val reqSerialR12 = Mt7601uBbpWcidInitializer.buildBbpReadRequestValue(0x12)
+        assertEquals(0x00031200, reqSerialR12)
+        val reqParallelR12 = Mt7601uBbpWcidInitializer.buildBbpReadRequestValue(0x12, Mt7601uBbpWcidInitializer.BbpReadMode.PARALLEL)
+        assertEquals(0x000B1200, reqParallelR12)
+
+        // BIT(31) is NOT the BUSY bit on MT7601U; bit 17 cleared means not busy
+        assertFalse(Mt7601uBbpWcidInitializer.isBbpBusy(0x80090076L.toInt()))
+        val doneCsr = 0x00010076
         assertFalse(Mt7601uBbpWcidInitializer.isBbpBusy(doneCsr))
         assertEquals(0x76, Mt7601uBbpWcidInitializer.extractBbpReadValue(doneCsr))
+
+        // 10 tries per mode + fallback reset: MT_MAC_SYS_CTRL (0x1004) = 0x03 (MAC_SRST | BBP_HRST, no RX/TX)
+        assertEquals(10, Mt7601uBbpWcidInitializer.BBP_READY_MAX_TRIES)
+        assertEquals(0x03, Mt7601uBbpWcidInitializer.MT_MAC_SYS_CTRL_RESET_BITS)
+        assertEquals(1L, Mt7601uBbpWcidInitializer.BBP_FALLBACK_RESET_ASSERT_DELAY_MS)
+        assertEquals(10L, Mt7601uBbpWcidInitializer.BBP_FALLBACK_RESET_SETTLE_DELAY_MS)
     }
 
     @Test
