@@ -166,6 +166,8 @@ fun UsbSwitcherScreen(
     onRunOpenAuthAssoc: () -> Unit,
     onUpdateTargetSsid: (String) -> Unit,
     onRunWpa2CryptoSelfTest: () -> Unit,
+    onRunWpa2Handshake: () -> Unit,
+    onUpdateWpa2Passphrase: (String) -> Unit,
     onClearLogs: () -> Unit,
     onBuildCopySummaryLogs: () -> String,
     onBuildEssentialLogs: () -> String,
@@ -396,6 +398,8 @@ fun UsbSwitcherScreen(
                             onRunOpenAuthAssoc = onRunOpenAuthAssoc,
                             onUpdateTargetSsid = onUpdateTargetSsid,
                             onRunWpa2CryptoSelfTest = onRunWpa2CryptoSelfTest,
+                            onRunWpa2Handshake = onRunWpa2Handshake,
+                            onUpdateWpa2Passphrase = onUpdateWpa2Passphrase,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
                     }
@@ -474,6 +478,8 @@ fun UsbSwitcherScreen(
                             onRunOpenAuthAssoc = onRunOpenAuthAssoc,
                             onUpdateTargetSsid = onUpdateTargetSsid,
                             onRunWpa2CryptoSelfTest = onRunWpa2CryptoSelfTest,
+                            onRunWpa2Handshake = onRunWpa2Handshake,
+                            onUpdateWpa2Passphrase = onUpdateWpa2Passphrase,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
                     }
@@ -543,6 +549,8 @@ private fun ControlPaneContent(
     onRunOpenAuthAssoc: () -> Unit,
     onUpdateTargetSsid: (String) -> Unit,
     onRunWpa2CryptoSelfTest: () -> Unit,
+    onRunWpa2Handshake: () -> Unit,
+    onUpdateWpa2Passphrase: (String) -> Unit,
     onDownloadUpdate: () -> Unit,
 ) {
     val isUsbBusy = state.runAllState.isRunning ||
@@ -561,6 +569,7 @@ private fun ControlPaneContent(
         state.phase is SwitchPhase.ScanningPassive ||
         state.phase is SwitchPhase.ScanningActive ||
         state.phase is SwitchPhase.RunningOpenAuthAssoc ||
+        state.phase is SwitchPhase.RunningWpa2Handshake ||
         state.isReadingEeprom ||
         state.isTestingMcu ||
         state.isInitializingMac ||
@@ -572,6 +581,7 @@ private fun ControlPaneContent(
         state.isRunningPassiveScan ||
         state.isRunningActiveScan ||
         state.isRunningOpenAuthAssoc ||
+        state.isRunningWpa2Handshake ||
         state.firmwareState.isDownloading ||
         state.firmwareState.isUploading
 
@@ -708,6 +718,14 @@ private fun ControlPaneContent(
     Mt7601uWpa2CryptoCard(
         state = state,
         onRunWpa2CryptoSelfTest = onRunWpa2CryptoSelfTest,
+    )
+
+    Mt7601uWpa2HandshakeCard(
+        state = state,
+        isBusy = isUsbBusy || state.firmwareState.isUploading,
+        onRunWpa2Handshake = onRunWpa2Handshake,
+        onUpdateTargetSsid = onUpdateTargetSsid,
+        onUpdateWpa2Passphrase = onUpdateWpa2Passphrase,
     )
 
     AnimatedVisibility(visible = state.showAlternateComposer && state.targetWifiDevice == null) {
@@ -2514,8 +2532,9 @@ private fun RunAllControlAndSummaryCard(
                         color = MaterialTheme.colorScheme.onPrimary,
                     )
                     Spacer(Modifier.width(10.dp))
+                    val stepText = if (runAllState.currentStep == 15) "15b" else "${runAllState.currentStep ?: 1}/14"
                     Text(
-                        text = "Running Step ${runAllState.currentStep ?: 1}/14...",
+                        text = "Running Step $stepText...",
                         style = MaterialTheme.typography.labelLarge,
                     )
                 } else {
@@ -2533,7 +2552,7 @@ private fun RunAllControlAndSummaryCard(
             }
 
             Text(
-                text = "Offline RUN ALL · Skip vendor_reset ON · FW chunk 4096 B · Step 12 RX-only, Step 13 active probe (1/ch), Step 14 Open Auth+Assoc",
+                text = "Offline RUN ALL · Skip vendor_reset ON · FW chunk 4096 B · Step 12 RX-only, Step 13 active probe (1/ch), Step 14 Open Auth+Assoc, Step 15b WPA2 (if passphrase entered)",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -2575,11 +2594,16 @@ private fun RunAllControlAndSummaryCard(
                         ) {
                             Text(
                                 text = when {
+                                    runAllState.allPassed && runAllState.step15bStatus == StepRunStatus.PASS ->
+                                        "Final Summary: Steps 1–14 + 15b PASS"
                                     runAllState.allPassed -> "Final Summary: Steps 1–14 PASS"
                                     runAllState.failedStep == 0 ->
                                         "Stopped: ${runAllState.failedStepName ?: "Firmware not cached"}"
+                                    runAllState.failedStep == 15 ->
+                                        "Stopped at Step 15b: ${runAllState.failedStepName ?: "FAIL"}"
                                     runAllState.failedStep != null ->
                                         "Stopped at Step ${runAllState.failedStep}: ${runAllState.failedStepName ?: "FAIL"}"
+                                    runAllState.currentStep == 15 -> "Running Step 15b (WPA2)..."
                                     else -> "Running Step ${runAllState.currentStep ?: 1} of 14..."
                                 },
                                 style = MaterialTheme.typography.titleSmall,
@@ -2645,6 +2669,40 @@ private fun RunAllControlAndSummaryCard(
                                         contentColor = fg,
                                     )
                                 }
+                                runAllState.step15bStatus?.let { s15 ->
+                                    val (bg, fg, statusText) = when (s15) {
+                                        StepRunStatus.PASS -> Triple(
+                                            MaterialTheme.colorScheme.tertiaryContainer,
+                                            MaterialTheme.colorScheme.onTertiaryContainer,
+                                            "PASS",
+                                        )
+                                        StepRunStatus.FAIL -> Triple(
+                                            MaterialTheme.colorScheme.errorContainer,
+                                            MaterialTheme.colorScheme.onErrorContainer,
+                                            "FAIL",
+                                        )
+                                        StepRunStatus.RUNNING -> Triple(
+                                            MaterialTheme.colorScheme.primaryContainer,
+                                            MaterialTheme.colorScheme.onPrimaryContainer,
+                                            "RUN",
+                                        )
+                                        StepRunStatus.SKIPPED -> Triple(
+                                            MaterialTheme.colorScheme.background,
+                                            MaterialTheme.colorScheme.onSurfaceVariant,
+                                            "SKIP",
+                                        )
+                                        StepRunStatus.PENDING -> Triple(
+                                            MaterialTheme.colorScheme.background.copy(alpha = 0.6f),
+                                            MaterialTheme.colorScheme.onSurfaceVariant,
+                                            "WAIT",
+                                        )
+                                    }
+                                    EventBadge(
+                                        label = "15b:WPA2 $statusText",
+                                        containerColor = bg,
+                                        contentColor = fg,
+                                    )
+                                }
                             }
 
                             val macDisplay = runAllState.macAddress ?: "N/A"
@@ -2683,8 +2741,15 @@ private fun RunAllControlAndSummaryCard(
                                 val assocSt = runAllState.openAssocStatusCode ?: -1
                                 "   ·   AuthAssoc: auth=$authSt,assoc=$assocSt,AID=$aid"
                             } ?: ""
+                            val wpa2Display = runAllState.wpa2M3MicStatus?.let { mic ->
+                                "   ·   WPA2: M3 MIC $mic"
+                            } ?: if (runAllState.step15bStatus == StepRunStatus.SKIPPED) {
+                                "   ·   Step 15b: SKIP (no passphrase)"
+                            } else {
+                                ""
+                            }
                             Text(
-                                text = "MAC: $macDisplay   ·   BBP R0: $bbpDisplay$bbpInitDisplay$rfInitDisplay$calDisplay$rxdcDisplay$scanDisplay$activeDisplay$authAssocDisplay",
+                                text = "MAC: $macDisplay   ·   BBP R0: $bbpDisplay$bbpInitDisplay$rfInitDisplay$calDisplay$rxdcDisplay$scanDisplay$activeDisplay$authAssocDisplay$wpa2Display",
                                 style = MaterialTheme.typography.labelMedium.copy(
                                     fontFamily = JetBrainsMonoFontFamily,
                                 ),

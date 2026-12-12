@@ -206,6 +206,9 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                                 mt7601uOpenAuthAssocResult = if (summary.isWifiTarget) null else it.mt7601uOpenAuthAssocResult,
                                 openAuthAssocStatusNote = if (summary.isWifiTarget) null else it.openAuthAssocStatusNote,
                                 openAuthAssocRestoreFailed = if (summary.isWifiTarget) false else it.openAuthAssocRestoreFailed,
+                                mt7601uWpa2HandshakeResult = if (summary.isWifiTarget) null else it.mt7601uWpa2HandshakeResult,
+                                wpa2HandshakeStatusNote = if (summary.isWifiTarget) null else it.wpa2HandshakeStatusNote,
+                                wpa2HandshakeRestoreFailed = if (summary.isWifiTarget) false else it.wpa2HandshakeRestoreFailed,
                                 firmwareState = if (summary.isWifiTarget) {
                                     it.firmwareState.copy(firmwareRunning = null, lastComReg0Value = null)
                                 } else {
@@ -284,6 +287,9 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                                 mt7601uOpenAuthAssocResult = if (isWifiDetached) null else it.mt7601uOpenAuthAssocResult,
                                 openAuthAssocStatusNote = if (isWifiDetached) null else it.openAuthAssocStatusNote,
                                 openAuthAssocRestoreFailed = if (isWifiDetached) false else it.openAuthAssocRestoreFailed,
+                                mt7601uWpa2HandshakeResult = if (isWifiDetached) null else it.mt7601uWpa2HandshakeResult,
+                                wpa2HandshakeStatusNote = if (isWifiDetached) null else it.wpa2HandshakeStatusNote,
+                                wpa2HandshakeRestoreFailed = if (isWifiDetached) false else it.wpa2HandshakeRestoreFailed,
                                 firmwareState = if (isWifiDetached) {
                                     it.firmwareState.copy(firmwareRunning = null, lastComReg0Value = null)
                                 } else {
@@ -325,7 +331,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         appendLog(
             LogLevel.INFO,
             "USB Switcher v${BuildConfig.VERSION_NAME} initialized (no root)",
-            "Step 1: 148F:2878->148F:7601 | Step 2: Registers | Step 3: Firmware load | Step 4: EEPROM / MAC | Step 5: MCU command | Step 6: MAC init | Step 7: BBP + WCID | Step 8: BBP init | Step 9: RF init | Step 10: Calibration | Step 11: RXDC Cal | Step 12: Passive scan (RX-only) | Step 13: Active scan (1 probe/ch) | Step 14: Open Auth + Assoc (\"Tawhid\")",
+            "Step 1: 148F:2878->148F:7601 | Step 2: Registers | Step 3: Firmware load | Step 4: EEPROM / MAC | Step 5: MCU command | Step 6: MAC init | Step 7: BBP + WCID | Step 8: BBP init | Step 9: RF init | Step 10: Calibration | Step 11: RXDC Cal | Step 12: Passive scan (RX-only) | Step 13: Active scan (1 probe/ch) | Step 14: Open Auth + Assoc (\"Tawhid\") | Step 15a: WPA2 crypto | Step 15b: WPA2 M1-M3",
         )
         if (!_uiState.value.isUsbHostSupported) {
             appendLog(
@@ -416,7 +422,9 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         current.phase is SwitchPhase.ScanningActive ||
                         current.phase is SwitchPhase.ActiveScanCompleted ||
                         current.phase is SwitchPhase.RunningOpenAuthAssoc ||
-                        current.phase is SwitchPhase.OpenAuthAssocCompleted
+                        current.phase is SwitchPhase.OpenAuthAssocCompleted ||
+                        current.phase is SwitchPhase.RunningWpa2Handshake ||
+                        current.phase is SwitchPhase.Wpa2HandshakeCompleted
                     ) -> current.phase
                 wifiTarget != null -> SwitchPhase.SwitchedToWifi(wifiTarget)
                 current.phase is SwitchPhase.SwitchedToWifi ||
@@ -432,7 +440,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     current.phase is SwitchPhase.RxdcCalibrated ||
                     current.phase is SwitchPhase.PassiveScanCompleted ||
                     current.phase is SwitchPhase.ActiveScanCompleted ||
-                    current.phase is SwitchPhase.OpenAuthAssocCompleted -> SwitchPhase.Idle
+                    current.phase is SwitchPhase.OpenAuthAssocCompleted ||
+                    current.phase is SwitchPhase.Wpa2HandshakeCompleted -> SwitchPhase.Idle
                 else -> current.phase
             }
             current.copy(
@@ -458,6 +467,9 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 mt7601uOpenAuthAssocResult = if (wifiTarget == null) null else current.mt7601uOpenAuthAssocResult,
                 openAuthAssocStatusNote = if (wifiTarget == null) null else current.openAuthAssocStatusNote,
                 openAuthAssocRestoreFailed = if (wifiTarget == null) false else current.openAuthAssocRestoreFailed,
+                mt7601uWpa2HandshakeResult = if (wifiTarget == null) null else current.mt7601uWpa2HandshakeResult,
+                wpa2HandshakeStatusNote = if (wifiTarget == null) null else current.wpa2HandshakeStatusNote,
+                wpa2HandshakeRestoreFailed = if (wifiTarget == null) false else current.wpa2HandshakeRestoreFailed,
                 phase = updatedPhase,
             )
         }
@@ -2188,7 +2200,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         val currentState = _uiState.value
         val targetSsid = currentState.openAuthAssocTargetSsid
         val trimmedTarget = targetSsid.trim()
-        if (currentState.isRunningOpenAuthAssoc ||
+        if (currentState.isRunningWpa2Handshake ||
+            currentState.isRunningOpenAuthAssoc ||
             currentState.isRunningActiveScan ||
             currentState.isRunningPassiveScan ||
             currentState.isRunningRxdcCal ||
@@ -2360,6 +2373,183 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 title = "Step 15a WPA2 crypto self-test: ${result.summaryHeadline}",
                 detail = detail,
             )
+        }
+    }
+
+    fun updateWpa2Passphrase(passphrase: String) {
+        // Memory-only: NEVER log passphrase or its contents
+        _uiState.update { it.copy(wpa2Passphrase = passphrase) }
+    }
+
+    fun runWpa2Handshake() {
+        val currentState = _uiState.value
+        val targetSsid = currentState.openAuthAssocTargetSsid
+        val trimmedTarget = targetSsid.trim()
+        val passphrase = currentState.wpa2Passphrase
+        if (currentState.isRunningWpa2Handshake ||
+            currentState.isRunningOpenAuthAssoc ||
+            currentState.isRunningActiveScan ||
+            currentState.isRunningPassiveScan ||
+            currentState.isRunningRxdcCal ||
+            currentState.isCalibrating ||
+            currentState.isInitializingRf ||
+            currentState.isInitializingBbp ||
+            currentState.isCheckingBbpWcid ||
+            currentState.isInitializingMac ||
+            currentState.isTestingMcu ||
+            currentState.isReadingEeprom ||
+            currentState.firmwareState.isUploading ||
+            currentState.runAllState.isRunning
+        ) {
+            appendLog(LogLevel.WARN, "Another USB operation is already running.")
+            return
+        }
+
+        if (passphrase.isEmpty()) {
+            val msg = "Enter WPA2 passphrase first (held in memory only)."
+            _uiState.update { it.copy(wpa2HandshakeStatusNote = msg) }
+            appendLog(LogLevel.WARN, "Step 15b blocked: passphrase empty", msg)
+            return
+        }
+
+        if (currentState.firmwareState.lastComReg0Value != 1) {
+            val msg = "Firmware is not running (COM_REG0 != 1). Please run Step 3 (Upload firmware) first."
+            appendLog(LogLevel.WARN, "Step 15b blocked: COM_REG0 != 1", msg)
+            _uiState.update { it.copy(wpa2HandshakeStatusNote = msg) }
+            failSwitch("Run Step 3 first", msg)
+            appendStepSummary(
+                step = 15,
+                passed = false,
+                keyLine2 = "Target=$trimmedTarget | Found=false",
+                keyLine3 = "M1=no | M2=no | M3=no | M3 MIC N/A",
+                statusLine4 = "MAC_SYS_CTRL=N/A | Firmware not running",
+                errorCode = "COM_REG0_NOT_1",
+            )
+            return
+        }
+
+        val manager = usbManager
+        if (manager == null) {
+            failSwitch("UsbManager unavailable", null)
+            appendStepSummary(15, false, "Target=$trimmedTarget | Found=false", "UsbManager unavailable", "MAC_SYS_CTRL=N/A", "NO_USB_MANAGER")
+            return
+        }
+
+        val device = findTargetWifiUsbDevice()
+        if (device == null) {
+            failSwitch(
+                "148F:7601 not connected",
+                "Plug in or switch the dongle first, then run Steps 3-11 before Step 15b.",
+            )
+            appendStepSummary(15, false, "Target=$trimmedTarget | Found=false", "148F:7601 not connected", "MAC_SYS_CTRL=N/A", "DEVICE_NOT_FOUND")
+            return
+        }
+
+        if (!manager.hasPermission(device)) {
+            appendLog(LogLevel.STEP, "Requesting USB permission for 148F:7601 before Step 15b...")
+            requestDevicePermission(device) {
+                runWpa2Handshake()
+            }
+            return
+        }
+
+        val summary = device.toSummary(true)
+        _uiState.update {
+            it.copy(
+                isRunningWpa2Handshake = true,
+                wpa2HandshakeRestoreFailed = false,
+                wpa2HandshakeStatusNote = "Running Step 15b WPA2 handshake with \"$trimmedTarget\" (<10s)...",
+                phase = SwitchPhase.RunningWpa2Handshake(summary),
+            )
+        }
+        appendBothDirect(
+            LogLevel.STEP,
+            "Step 15b: WPA2-PSK Handshake with \"$trimmedTarget\" (passphrase len=${passphrase.length}; M1->M2 on out_eps[4]->M3 MIC)",
+            null,
+        )
+
+        val eepromBytes = currentState.mt7601uEepromResult?.rawBytes
+        viewModelScope.launch {
+            try {
+                when (
+                    val outcome = Mt7601uWpa2Authenticator.runWpa2Handshake(
+                        manager = manager,
+                        device = device,
+                        eepromBytes = eepromBytes,
+                        targetSsid = targetSsid,
+                        passphrase = passphrase,
+                        log = ::appendCompactDirect,
+                        fullLog = ::appendFullOnly,
+                        onMacRestoreCriticalError = { critMsg ->
+                            _uiState.update { st ->
+                                st.copy(
+                                    wpa2HandshakeRestoreFailed = true,
+                                    wpa2HandshakeStatusNote = critMsg,
+                                )
+                            }
+                            failSwitch("CRITICAL: MAC_SYS_CTRL != 0x00000000", critMsg)
+                        },
+                    )
+                ) {
+                    is Mt7601uWpa2Authenticator.Wpa2HandshakeOutcome.Completed -> {
+                        val result = outcome.result
+                        _uiState.update {
+                            it.copy(
+                                isRunningWpa2Handshake = false,
+                                wpa2HandshakeRestoreFailed = false,
+                                mt7601uWpa2HandshakeResult = result,
+                                wpa2HandshakeStatusNote = "${result.summaryHeadline} · MAC_SYS_CTRL=${Mt7601uProtocol.formatU32Hex(result.macSysCtrlFinal)} · ${result.elapsedMs}ms",
+                                phase = SwitchPhase.Wpa2HandshakeCompleted(summary, result),
+                            )
+                        }
+                    }
+
+                    is Mt7601uWpa2Authenticator.Wpa2HandshakeOutcome.FirmwareNotRunning -> {
+                        val regHex = outcome.comReg0Value?.let { Mt7601uProtocol.formatU32Hex(it) } ?: "N/A"
+                        val msg = "Firmware is not running (MT_MCU_COM_REG0=$regHex != 1). Run Step 3 first."
+                        _uiState.update {
+                            it.copy(
+                                isRunningWpa2Handshake = false,
+                                wpa2HandshakeStatusNote = msg,
+                                firmwareState = it.firmwareState.copy(
+                                    firmwareRunning = false,
+                                    lastComReg0Value = outcome.comReg0Value,
+                                ),
+                            )
+                        }
+                        failSwitch("Run Step 3 first (COM_REG0 != 1)", msg)
+                    }
+
+                    is Mt7601uWpa2Authenticator.Wpa2HandshakeOutcome.FailFastError -> {
+                        val critMsg = if (outcome.restoreFailed) {
+                            val macStr = outcome.macSysCtrlFinal?.let { Mt7601uProtocol.formatU32Hex(it) } ?: "unknown"
+                            "CRITICAL: MT_MAC_SYS_CTRL restore check failed ($macStr != 0x00000000). ${outcome.detail}"
+                        } else {
+                            "${outcome.stage}: ${outcome.detail}"
+                        }
+                        _uiState.update {
+                            it.copy(
+                                isRunningWpa2Handshake = false,
+                                wpa2HandshakeRestoreFailed = outcome.restoreFailed,
+                                mt7601uWpa2HandshakeResult = outcome.partialResult ?: it.mt7601uWpa2HandshakeResult,
+                                wpa2HandshakeStatusNote = critMsg,
+                            )
+                        }
+                        failSwitch(
+                            message = if (outcome.restoreFailed) "CRITICAL: MAC_SYS_CTRL != 0x00000000" else outcome.message,
+                            detail = critMsg,
+                        )
+                    }
+                }
+            } catch (ce: CancellationException) {
+                _uiState.update {
+                    it.copy(
+                        isRunningWpa2Handshake = false,
+                        wpa2HandshakeStatusNote = "Step 15b cancelled (MAC_SYS_CTRL restored to 0x00000000).",
+                    )
+                }
+                throw ce
+            }
         }
     }
 
@@ -4072,6 +4262,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             passiveScanResult = snapshot.mt7601uPassiveScanResult,
             activeScanResult = snapshot.mt7601uActiveScanResult,
             openAuthAssocResult = snapshot.mt7601uOpenAuthAssocResult,
+            wpa2HandshakeResult = snapshot.mt7601uWpa2HandshakeResult,
         )
     }
 
@@ -4738,10 +4929,12 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 passiveScanRestoreFailed = false,
                 activeScanRestoreFailed = false,
                 openAuthAssocRestoreFailed = false,
+                wpa2HandshakeRestoreFailed = false,
                 runAllState = RunAllState(
                     isRunning = true,
                     currentStep = 1,
                     stepStatuses = List(14) { StepRunStatus.PENDING },
+                    step15bStatus = if (_uiState.value.wpa2Passphrase.isNotEmpty()) StepRunStatus.PENDING else null,
                 ),
             )
         }
@@ -4756,11 +4949,15 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             fun updateStepStatus(step: Int, status: StepRunStatus) {
                 _uiState.update { st ->
                     val list = st.runAllState.stepStatuses.toMutableList()
-                    list[step - 1] = status
+                    if (step in 1..list.size) {
+                        list[step - 1] = status
+                    }
+                    val updated15b = if (step == 15) status else st.runAllState.step15bStatus
                     st.copy(
                         runAllState = st.runAllState.copy(
                             currentStep = if (status == StepRunStatus.RUNNING) step else st.runAllState.currentStep,
                             stepStatuses = list,
+                            step15bStatus = updated15b,
                         ),
                     )
                 }
@@ -4776,10 +4973,14 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             ) {
                 _uiState.update { st ->
                     val list = st.runAllState.stepStatuses.toMutableList()
-                    list[step - 1] = StepRunStatus.PASS
+                    if (step in 1..list.size) {
+                        list[step - 1] = StepRunStatus.PASS
+                    }
+                    val updated15b = if (step == 15) StepRunStatus.PASS else st.runAllState.step15bStatus
                     st.copy(
                         runAllState = st.runAllState.copy(
                             stepStatuses = list,
+                            step15bStatus = updated15b,
                             macAddress = macAddress ?: st.runAllState.macAddress,
                             bbpR0Byte = bbpR0Byte ?: st.runAllState.bbpR0Byte,
                             bbpModeUsed = bbpModeUsed ?: st.runAllState.bbpModeUsed,
@@ -4803,9 +5004,16 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
                 _uiState.update { st ->
                     val list = st.runAllState.stepStatuses.toMutableList()
-                    list[step - 1] = StepRunStatus.FAIL
-                    for (idx in step until 14) {
-                        list[idx] = StepRunStatus.SKIPPED
+                    if (step in 1..list.size) {
+                        list[step - 1] = StepRunStatus.FAIL
+                        for (idx in step until list.size) {
+                            list[idx] = StepRunStatus.SKIPPED
+                        }
+                    }
+                    val updated15b = when {
+                        step == 15 -> StepRunStatus.FAIL
+                        st.runAllState.step15bStatus != null -> StepRunStatus.SKIPPED
+                        else -> null
                     }
                     st.copy(
                         isReadingEeprom = false,
@@ -4819,6 +5027,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         isRunningPassiveScan = false,
                         isRunningActiveScan = false,
                         isRunningOpenAuthAssoc = false,
+                        isRunningWpa2Handshake = false,
                         firmwareState = st.firmwareState.copy(
                             isDownloading = false,
                             isUploading = false,
@@ -4827,6 +5036,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                             isRunning = false,
                             currentStep = step,
                             stepStatuses = list,
+                            step15bStatus = updated15b,
                             failedStep = step,
                             failedStepName = stepName,
                             failedSummary5Lines = summary5,
@@ -6213,14 +6423,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                                 openAuthAssocStatusNote = "${authResult.summaryHeadline} · MAC_SYS_CTRL=${Mt7601uProtocol.formatU32Hex(authResult.macSysCtrlFinal)} · ${authResult.elapsedMs}ms",
                                 phase = SwitchPhase.OpenAuthAssocCompleted(summary14, authResult),
                                 runAllState = st.runAllState.copy(
-                                    isRunning = false,
-                                    currentStep = null,
                                     stepStatuses = list,
-                                    failedStep = null,
-                                    failedStepName = null,
-                                    failedSummary5Lines = null,
-                                    completed = true,
-                                    allPassed = true,
                                     openAuthAssocTargetSummary = targetDesc,
                                     openAuthStatusCode = authResult.authStatusCode,
                                     openAssocStatusCode = authResult.assocStatusCode,
@@ -6228,6 +6431,147 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                                 ),
                             )
                         }
+
+                        // ---------- STEP 15b: WPA2 HANDSHAKE (ONLY IF PASSPHRASE ENTERED) ----------
+                        val wpa2PassphraseNow = _uiState.value.wpa2Passphrase
+                        var wpa2FinalTag = "SKIP (no passphrase)"
+                        if (wpa2PassphraseNow.isEmpty()) {
+                            val skipMsg = "Step 15b skipped: no WPA2 passphrase entered"
+                            _uiState.update { st ->
+                                st.copy(
+                                    wpa2HandshakeStatusNote = skipMsg,
+                                    runAllState = st.runAllState.copy(
+                                        isRunning = false,
+                                        currentStep = null,
+                                        step15bStatus = StepRunStatus.SKIPPED,
+                                        step15bNote = skipMsg,
+                                        failedStep = null,
+                                        failedStepName = null,
+                                        failedSummary5Lines = null,
+                                        completed = true,
+                                        allPassed = true,
+                                    ),
+                                )
+                            }
+                            appendBothDirect(LogLevel.INFO, skipMsg, null)
+                        } else {
+                            updateStepStatus(15, StepRunStatus.RUNNING)
+                            val device15b = findTargetWifiUsbDevice()
+                            if (device15b == null) {
+                                failSwitch("148F:7601 disconnected", "USB device detached before Step 15b")
+                                failRunAll(15, "WPA2 Handshake (M1-M3)", "DEVICE_NOT_FOUND")
+                                return@launch
+                            }
+                            if (!ensureDevicePermission(manager, device15b, "148F:7601 Step 15b")) {
+                                failSwitch("USB permission denied", "Permission required for 148F:7601")
+                                failRunAll(15, "WPA2 Handshake (M1-M3)", "PERMISSION_DENIED")
+                                return@launch
+                            }
+
+                            val summary15b = device15b.toSummary(true)
+                            val targetSsid15b = _uiState.value.openAuthAssocTargetSsid
+                            _uiState.update {
+                                it.copy(
+                                    isRunningWpa2Handshake = true,
+                                    wpa2HandshakeRestoreFailed = false,
+                                    wpa2HandshakeStatusNote = "Running Step 15b WPA2 Handshake with \"${targetSsid15b.trim()}\"...",
+                                    phase = SwitchPhase.RunningWpa2Handshake(summary15b),
+                                )
+                            }
+
+                            when (
+                                val wpa2Outcome = Mt7601uWpa2Authenticator.runWpa2Handshake(
+                                    manager = manager,
+                                    device = device15b,
+                                    eepromBytes = _uiState.value.mt7601uEepromResult?.rawBytes,
+                                    targetSsid = targetSsid15b,
+                                    passphrase = wpa2PassphraseNow,
+                                    log = ::appendCompactDirect,
+                                    fullLog = ::appendFullOnly,
+                                    onMacRestoreCriticalError = { critMsg ->
+                                        _uiState.update { st ->
+                                            st.copy(
+                                                wpa2HandshakeRestoreFailed = true,
+                                                wpa2HandshakeStatusNote = critMsg,
+                                            )
+                                        }
+                                        failSwitch("CRITICAL: MAC_SYS_CTRL != 0x00000000", critMsg)
+                                    },
+                                )
+                            ) {
+                                is Mt7601uWpa2Authenticator.Wpa2HandshakeOutcome.Completed -> {
+                                    val wpa2Res = wpa2Outcome.result
+                                    wpa2FinalTag = "M3 MIC ${wpa2Res.m3MicStatus}"
+                                    _uiState.update { st ->
+                                        st.copy(
+                                            isRunningWpa2Handshake = false,
+                                            wpa2HandshakeRestoreFailed = false,
+                                            mt7601uWpa2HandshakeResult = wpa2Res,
+                                            wpa2HandshakeStatusNote = "${wpa2Res.summaryHeadline} · MAC_SYS_CTRL=${Mt7601uProtocol.formatU32Hex(wpa2Res.macSysCtrlFinal)} · ${wpa2Res.elapsedMs}ms",
+                                            phase = SwitchPhase.Wpa2HandshakeCompleted(summary15b, wpa2Res),
+                                            runAllState = st.runAllState.copy(
+                                                isRunning = false,
+                                                currentStep = null,
+                                                step15bStatus = StepRunStatus.PASS,
+                                                step15bNote = "M3 MIC ${wpa2Res.m3MicStatus}",
+                                                wpa2M3MicStatus = wpa2Res.m3MicStatus,
+                                                failedStep = null,
+                                                failedStepName = null,
+                                                failedSummary5Lines = null,
+                                                completed = true,
+                                                allPassed = true,
+                                            ),
+                                        )
+                                    }
+                                }
+
+                                is Mt7601uWpa2Authenticator.Wpa2HandshakeOutcome.FirmwareNotRunning -> {
+                                    val regHex = wpa2Outcome.comReg0Value?.let { Mt7601uProtocol.formatU32Hex(it) } ?: "N/A"
+                                    val msg = "Firmware is not running (MT_MCU_COM_REG0=$regHex != 1)."
+                                    _uiState.update {
+                                        it.copy(
+                                            isRunningWpa2Handshake = false,
+                                            wpa2HandshakeStatusNote = msg,
+                                            firmwareState = it.firmwareState.copy(
+                                                firmwareRunning = false,
+                                                lastComReg0Value = wpa2Outcome.comReg0Value,
+                                            ),
+                                        )
+                                    }
+                                    failSwitch("COM_REG0 != 1", msg)
+                                    failRunAll(15, "WPA2 Handshake (M1-M3)", "COM_REG0=$regHex")
+                                    return@launch
+                                }
+
+                                is Mt7601uWpa2Authenticator.Wpa2HandshakeOutcome.FailFastError -> {
+                                    val critMsg = if (wpa2Outcome.restoreFailed) {
+                                        val macStr = wpa2Outcome.macSysCtrlFinal?.let { Mt7601uProtocol.formatU32Hex(it) } ?: "unknown"
+                                        "CRITICAL: MT_MAC_SYS_CTRL restore check failed ($macStr != 0x00000000). ${wpa2Outcome.detail}"
+                                    } else {
+                                        "${wpa2Outcome.stage}: ${wpa2Outcome.detail}"
+                                    }
+                                    _uiState.update { st ->
+                                        val partial = wpa2Outcome.partialResult
+                                        st.copy(
+                                            isRunningWpa2Handshake = false,
+                                            wpa2HandshakeRestoreFailed = wpa2Outcome.restoreFailed,
+                                            mt7601uWpa2HandshakeResult = partial ?: st.mt7601uWpa2HandshakeResult,
+                                            wpa2HandshakeStatusNote = critMsg,
+                                            runAllState = st.runAllState.copy(
+                                                wpa2M3MicStatus = partial?.m3MicStatus ?: st.runAllState.wpa2M3MicStatus,
+                                            ),
+                                        )
+                                    }
+                                    failSwitch(
+                                        message = if (wpa2Outcome.restoreFailed) "CRITICAL: MAC_SYS_CTRL != 0x00000000" else wpa2Outcome.message,
+                                        detail = critMsg,
+                                    )
+                                    failRunAll(15, "WPA2 Handshake (M1-M3)", critMsg)
+                                    return@launch
+                                }
+                            }
+                        }
+
                         val finalMac = _uiState.value.runAllState.macAddress ?: "N/A"
                         val finalMode = _uiState.value.runAllState.bbpModeUsed ?: "serial"
                         val bbpWritten = _uiState.value.runAllState.bbpRegsWritten ?: 0
@@ -6245,10 +6589,10 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         val bbpR0Byte = _uiState.value.runAllState.bbpR0Byte ?: authResult.bbpVersionByte
                         appendBothDirect(
                             LogLevel.SUCCESS,
-                            "RUN ALL COMPLETE: Steps 1-14 PASS | MAC=$finalMac | BBP R0=0x%02X ($finalMode) | BBP=${bbpWritten}w (${bbpDiff} diff) | RF=${rfWritten}w (${rfDiff} diff) | Cal=$calDone/${Mt7601uCalibrator.TOTAL_ACTIVE_ITEMS} | RXDC=e:${pollsE}p,k:${pollsK}p | Passive=${passiveNets}n/${passiveFrames}f | Active=${activeResps}u (${activeProbes}tx/${activeRx}r) | AuthAssoc=auth=${authResult.authStatusCode},assoc=${authResult.assocStatusCode},AID=${authResult.assocAid}".format(
+                            "RUN ALL COMPLETE: Steps 1-14 PASS | MAC=$finalMac | BBP R0=0x%02X ($finalMode) | BBP=${bbpWritten}w (${bbpDiff} diff) | RF=${rfWritten}w (${rfDiff} diff) | Cal=$calDone/${Mt7601uCalibrator.TOTAL_ACTIVE_ITEMS} | RXDC=e:${pollsE}p,k:${pollsK}p | Passive=${passiveNets}n/${passiveFrames}f | Active=${activeResps}u (${activeProbes}tx/${activeRx}r) | AuthAssoc=auth=${authResult.authStatusCode},assoc=${authResult.assocStatusCode},AID=${authResult.assocAid} | Step15b=$wpa2FinalTag".format(
                                 bbpR0Byte,
                             ),
-                            "MAC_SYS_CTRL=${Mt7601uProtocol.formatU32Hex(authResult.macSysCtrlFinal)} · Open Auth+Assoc completed (${authResult.elapsedMs}ms); chip disabled cleanly.",
+                            "MAC_SYS_CTRL=${Mt7601uProtocol.formatU32Hex(authResult.macSysCtrlFinal)} · RUN ALL finished cleanly; chip disabled.",
                         )
                     }
 
@@ -6306,6 +6650,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         isRunningPassiveScan = false,
                         isRunningActiveScan = false,
                         isRunningOpenAuthAssoc = false,
+                        isRunningWpa2Handshake = false,
                         rxdcCalStatusNote = "Cancelled during RUN ALL (MAC_SYS_CTRL restored to 0x00000000).",
                         runAllState = it.runAllState.copy(isRunning = false),
                     )

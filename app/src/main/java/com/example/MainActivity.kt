@@ -61,6 +61,8 @@ class MainActivity : ComponentActivity() {
                     onRunOpenAuthAssoc = viewModel::runOpenAuthAssoc,
                     onUpdateTargetSsid = viewModel::updateTargetSsid,
                     onRunWpa2CryptoSelfTest = viewModel::runWpa2CryptoSelfTest,
+                    onRunWpa2Handshake = viewModel::runWpa2Handshake,
+                    onUpdateWpa2Passphrase = viewModel::updateWpa2Passphrase,
                     onClearLogs = viewModel::clearLogs,
                     onBuildCopySummaryLogs = viewModel::buildCopySummaryLogs,
                     onBuildEssentialLogs = viewModel::buildEssentialLogs,

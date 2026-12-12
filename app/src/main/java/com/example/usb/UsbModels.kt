@@ -411,6 +411,41 @@ data class Mt7601uOpenAuthAssocResult(
     val seenAps: List<Mt7601uSeenAp> = emptyList(),
 )
 
+data class Mt7601uWpa2HandshakeResult(
+    val targetSsid: String,
+    val apFound: Boolean,
+    val apBssid: String?,
+    val apChannel: Int?,
+    val apRssiDbm: Int?,
+    val apCapInfo: Int?,
+    val rsnCheckPassed: Boolean,
+    val rsnSummary: String?,
+    val authTries: Int,
+    val authStatusCode: Int?,
+    val assocTries: Int,
+    val assocStatusCode: Int?,
+    val assocAid: Int?,
+    val m1Received: Boolean,
+    val m1Summary: String?,
+    val m2Tries: Int,
+    val m2Sent: Boolean,
+    val m2Acked: Boolean,
+    val m3Received: Boolean,
+    val m3Summary: String?,
+    val m3MicStatus: String, // "OK", "FAIL", or "N/A"
+    val deauthSent: Boolean,
+    val txStatEntries: List<Mt7601uTxStatEntry>,
+    val unexpectedResponseHex64: String?,
+    val unexpectedResponseLabel: String?,
+    val macSysCtrlFinal: Int,
+    val elapsedMs: Long,
+    val bbpVersionByte: Int,
+    val summaryHeadline: String,
+    val failed: Boolean = false,
+    val failureReason: String? = null,
+    val seenAps: List<Mt7601uSeenAp> = emptyList(),
+)
+
 sealed interface SwitchPhase {
     data object Idle : SwitchPhase
     data object RequestingPermission : SwitchPhase
@@ -483,6 +518,11 @@ sealed interface SwitchPhase {
         val device: UsbDeviceSummary,
         val result: Mt7601uOpenAuthAssocResult,
     ) : SwitchPhase
+    data class RunningWpa2Handshake(val device: UsbDeviceSummary) : SwitchPhase
+    data class Wpa2HandshakeCompleted(
+        val device: UsbDeviceSummary,
+        val result: Mt7601uWpa2HandshakeResult,
+    ) : SwitchPhase
     data class Failed(val message: String, val detail: String? = null) : SwitchPhase
 }
 
@@ -498,6 +538,8 @@ data class RunAllState(
     val isRunning: Boolean = false,
     val currentStep: Int? = null,
     val stepStatuses: List<StepRunStatus> = List(14) { StepRunStatus.PENDING },
+    val step15bStatus: StepRunStatus? = null,
+    val step15bNote: String? = null,
     val failedStep: Int? = null,
     val failedStepName: String? = null,
     val failedSummary5Lines: String? = null,
@@ -525,6 +567,7 @@ data class RunAllState(
     val openAuthStatusCode: Int? = null,
     val openAssocStatusCode: Int? = null,
     val openAssocAid: Int? = null,
+    val wpa2M3MicStatus: String? = null,
 )
 
 data class UsbSwitcherUiState(
@@ -572,6 +615,11 @@ data class UsbSwitcherUiState(
     val openAuthAssocStatusNote: String? = null,
     val openAuthAssocRestoreFailed: Boolean = false,
     val wpa2CryptoSelfTestResult: Wpa2CryptoSelfTestResult? = null,
+    val wpa2Passphrase: String = "",
+    val mt7601uWpa2HandshakeResult: Mt7601uWpa2HandshakeResult? = null,
+    val isRunningWpa2Handshake: Boolean = false,
+    val wpa2HandshakeStatusNote: String? = null,
+    val wpa2HandshakeRestoreFailed: Boolean = false,
     val runAllState: RunAllState = RunAllState(),
     val lastDetachedVidPid: String? = null,
     val lastAttachedVidPid: String? = null,
