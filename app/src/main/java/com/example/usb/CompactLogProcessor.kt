@@ -29,12 +29,14 @@ object StepLogFormatter {
         runAllState: RunAllState,
         maxLines: Int = 80,
         passiveScanResult: Mt7601uPassiveScanResult? = null,
+        activeScanResult: Mt7601uActiveScanResult? = null,
     ): String {
         if (logs.isEmpty() && runAllState.failedSummary5Lines.isNullOrBlank()) return ""
 
         val runStartIdx = logs.indexOfLast {
             it.level == LogLevel.STEP && (
                 it.title.startsWith("RUN ALL started") ||
+                    it.title.startsWith("Step 13:") ||
                     it.title.startsWith("Step 12:") ||
                     it.title.startsWith("Step 11:") ||
                     it.title.startsWith("Step 10:") ||
@@ -116,6 +118,32 @@ object StepLogFormatter {
             } else if (passiveScanResult.totalFrames > 0 && !passiveScanResult.firstFrameHex64.isNullOrBlank()) {
                 if (outLines.size < maxLines) {
                     outLines += "Frames=${passiveScanResult.totalFrames}, Beacons=0 | Hex64: ${passiveScanResult.firstFrameHex64}"
+                }
+            }
+        }
+
+        val isStep13Context = activeScanResult != null && (
+            latestSummaryEntry?.title?.contains("STEP 13 SUMMARY") == true ||
+                runAllState.allPassed ||
+                runAllState.failedStep == 13
+            )
+        if (isStep13Context && activeScanResult != null) {
+            if (activeScanResult.responders.isNotEmpty()) {
+                if (outLines.size < maxLines) {
+                    val label = if (activeScanResult.failed) {
+                        "Responders found before failure (${activeScanResult.responders.size}):"
+                    } else {
+                        "Responders (${activeScanResult.responders.size}):"
+                    }
+                    outLines += label
+                }
+                for (resp in activeScanResult.responders) {
+                    if (outLines.size >= maxLines) break
+                    outLines += "  ${resp.formattedLine()}"
+                }
+            } else if (activeScanResult.totalFrames > 0 && !activeScanResult.firstFrameHex64.isNullOrBlank()) {
+                if (outLines.size < maxLines) {
+                    outLines += "Probes=${activeScanResult.probesSentTotal}, Frames=${activeScanResult.totalFrames}, ProbeResp=0 | Hex64: ${activeScanResult.firstFrameHex64}"
                 }
             }
         }

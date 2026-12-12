@@ -35,7 +35,8 @@
     <string name="action_cal_init">Calibration</string>
     <string name="action_rxdc_cal">RXDC Cal (Step 11)</string>
     <string name="action_passive_scan">Passive Scan (Step 12)</string>
+    <string name="action_active_scan">Active Scan (Step 13)</string>
     <string name="action_copy_summary">Copy Summary</string>
-    <string name="action_run_all">RUN ALL (Steps 1–12)</string>
+    <string name="action_run_all">RUN ALL (Steps 1–13)</string>
     <string name="action_import_firmware_file">Import firmware from file</string>
 </resources>

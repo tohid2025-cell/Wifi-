@@ -162,6 +162,7 @@ fun UsbSwitcherScreen(
     onRunCalibration: () -> Unit,
     onRunRxdcCalibration: () -> Unit,
     onRunPassiveScan: () -> Unit,
+    onRunActiveScan: () -> Unit,
     onClearLogs: () -> Unit,
     onBuildCopySummaryLogs: () -> String,
     onBuildEssentialLogs: () -> String,
@@ -388,6 +389,7 @@ fun UsbSwitcherScreen(
                             onRunCalibration = onRunCalibration,
                             onRunRxdcCalibration = onRunRxdcCalibration,
                             onRunPassiveScan = onRunPassiveScan,
+                            onRunActiveScan = onRunActiveScan,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
                     }
@@ -462,6 +464,7 @@ fun UsbSwitcherScreen(
                             onRunCalibration = onRunCalibration,
                             onRunRxdcCalibration = onRunRxdcCalibration,
                             onRunPassiveScan = onRunPassiveScan,
+                            onRunActiveScan = onRunActiveScan,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
                     }
@@ -527,6 +530,7 @@ private fun ControlPaneContent(
     onRunCalibration: () -> Unit,
     onRunRxdcCalibration: () -> Unit,
     onRunPassiveScan: () -> Unit,
+    onRunActiveScan: () -> Unit,
     onDownloadUpdate: () -> Unit,
 ) {
     val isUsbBusy = state.runAllState.isRunning ||
@@ -543,6 +547,7 @@ private fun ControlPaneContent(
         state.phase is SwitchPhase.Calibrating ||
         state.phase is SwitchPhase.RunningRxdcCal ||
         state.phase is SwitchPhase.ScanningPassive ||
+        state.phase is SwitchPhase.ScanningActive ||
         state.isReadingEeprom ||
         state.isTestingMcu ||
         state.isInitializingMac ||
@@ -552,6 +557,7 @@ private fun ControlPaneContent(
         state.isCalibrating ||
         state.isRunningRxdcCal ||
         state.isRunningPassiveScan ||
+        state.isRunningActiveScan ||
         state.firmwareState.isDownloading ||
         state.firmwareState.isUploading
 
@@ -670,6 +676,12 @@ private fun ControlPaneContent(
         state = state,
         isBusy = isUsbBusy || state.firmwareState.isUploading,
         onRunPassiveScan = onRunPassiveScan,
+    )
+
+    Mt7601uActiveScanCard(
+        state = state,
+        isBusy = isUsbBusy || state.firmwareState.isUploading,
+        onRunActiveScan = onRunActiveScan,
     )
 
     AnimatedVisibility(visible = state.showAlternateComposer && state.targetWifiDevice == null) {
@@ -2471,7 +2483,7 @@ private fun RunAllControlAndSummaryCard(
                     )
                     Spacer(Modifier.width(10.dp))
                     Text(
-                        text = "Running Step ${runAllState.currentStep ?: 1}/12...",
+                        text = "Running Step ${runAllState.currentStep ?: 1}/13...",
                         style = MaterialTheme.typography.labelLarge,
                     )
                 } else {
@@ -2489,7 +2501,7 @@ private fun RunAllControlAndSummaryCard(
             }
 
             Text(
-                text = "Offline RUN ALL · Skip vendor_reset ON · FW chunk 4096 B · RX-only passive scan in Step 12 (NO TX)",
+                text = "Offline RUN ALL · Skip vendor_reset ON · FW chunk 4096 B · Step 12 RX-only, Step 13 active probe (1/ch)",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -2508,6 +2520,7 @@ private fun RunAllControlAndSummaryCard(
                     "10:Cal",
                     "11:RXDC",
                     "12:Scan",
+                    "13:Active",
                 )
 
                 Surface(
@@ -2529,12 +2542,12 @@ private fun RunAllControlAndSummaryCard(
                         ) {
                             Text(
                                 text = when {
-                                    runAllState.allPassed -> "Final Summary: Steps 1–12 PASS"
+                                    runAllState.allPassed -> "Final Summary: Steps 1–13 PASS"
                                     runAllState.failedStep == 0 ->
                                         "Stopped: ${runAllState.failedStepName ?: "Firmware not cached"}"
                                     runAllState.failedStep != null ->
                                         "Stopped at Step ${runAllState.failedStep}: ${runAllState.failedStepName ?: "FAIL"}"
-                                    else -> "Running Step ${runAllState.currentStep ?: 1} of 12..."
+                                    else -> "Running Step ${runAllState.currentStep ?: 1} of 13..."
                                 },
                                 style = MaterialTheme.typography.titleSmall,
                                 color = when {
@@ -2546,7 +2559,7 @@ private fun RunAllControlAndSummaryCard(
                             if (runAllState.allPassed) {
                                 Icon(
                                     imageVector = Icons.Rounded.CheckCircle,
-                                    contentDescription = "All 12 steps passed",
+                                    contentDescription = "All 13 steps passed",
                                     tint = MaterialTheme.colorScheme.tertiary,
                                     modifier = Modifier.size(18.dp),
                                 )
@@ -2627,8 +2640,13 @@ private fun RunAllControlAndSummaryCard(
                                 val frames = runAllState.passiveScanFramesTotal ?: 0
                                 "   ·   Scan: ${nets}n/${frames}f"
                             } ?: ""
+                            val activeDisplay = runAllState.activeScanRespondersFound?.let { resps ->
+                                val probes = runAllState.activeScanProbesSent ?: 0
+                                val rx = runAllState.activeScanResponsesReceived ?: 0
+                                "   ·   Active: ${resps}u (${probes}tx/${rx}r)"
+                            } ?: ""
                             Text(
-                                text = "MAC: $macDisplay   ·   BBP R0: $bbpDisplay$bbpInitDisplay$rfInitDisplay$calDisplay$rxdcDisplay$scanDisplay",
+                                text = "MAC: $macDisplay   ·   BBP R0: $bbpDisplay$bbpInitDisplay$rfInitDisplay$calDisplay$rxdcDisplay$scanDisplay$activeDisplay",
                                 style = MaterialTheme.typography.labelMedium.copy(
                                     fontFamily = JetBrainsMonoFontFamily,
                                 ),

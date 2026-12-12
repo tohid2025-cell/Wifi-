@@ -200,6 +200,9 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                                 mt7601uPassiveScanResult = if (summary.isWifiTarget) null else it.mt7601uPassiveScanResult,
                                 passiveScanStatusNote = if (summary.isWifiTarget) null else it.passiveScanStatusNote,
                                 passiveScanRestoreFailed = if (summary.isWifiTarget) false else it.passiveScanRestoreFailed,
+                                mt7601uActiveScanResult = if (summary.isWifiTarget) null else it.mt7601uActiveScanResult,
+                                activeScanStatusNote = if (summary.isWifiTarget) null else it.activeScanStatusNote,
+                                activeScanRestoreFailed = if (summary.isWifiTarget) false else it.activeScanRestoreFailed,
                                 firmwareState = if (summary.isWifiTarget) {
                                     it.firmwareState.copy(firmwareRunning = null, lastComReg0Value = null)
                                 } else {
@@ -272,6 +275,9 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                                 mt7601uPassiveScanResult = if (isWifiDetached) null else it.mt7601uPassiveScanResult,
                                 passiveScanStatusNote = if (isWifiDetached) null else it.passiveScanStatusNote,
                                 passiveScanRestoreFailed = if (isWifiDetached) false else it.passiveScanRestoreFailed,
+                                mt7601uActiveScanResult = if (isWifiDetached) null else it.mt7601uActiveScanResult,
+                                activeScanStatusNote = if (isWifiDetached) null else it.activeScanStatusNote,
+                                activeScanRestoreFailed = if (isWifiDetached) false else it.activeScanRestoreFailed,
                                 firmwareState = if (isWifiDetached) {
                                     it.firmwareState.copy(firmwareRunning = null, lastComReg0Value = null)
                                 } else {
@@ -313,7 +319,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         appendLog(
             LogLevel.INFO,
             "USB Switcher v${BuildConfig.VERSION_NAME} initialized (no root)",
-            "Step 1: 148F:2878->148F:7601 | Step 2: Registers | Step 3: Firmware load | Step 4: EEPROM / MAC | Step 5: MCU command | Step 6: MAC init | Step 7: BBP + WCID | Step 8: BBP init | Step 9: RF init | Step 10: Calibration | Step 11: RXDC Cal | Step 12: Passive scan (RX-only)",
+            "Step 1: 148F:2878->148F:7601 | Step 2: Registers | Step 3: Firmware load | Step 4: EEPROM / MAC | Step 5: MCU command | Step 6: MAC init | Step 7: BBP + WCID | Step 8: BBP init | Step 9: RF init | Step 10: Calibration | Step 11: RXDC Cal | Step 12: Passive scan (RX-only) | Step 13: Active scan (1 probe/ch)",
         )
         if (!_uiState.value.isUsbHostSupported) {
             appendLog(
@@ -400,7 +406,9 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         current.phase is SwitchPhase.RunningRxdcCal ||
                         current.phase is SwitchPhase.RxdcCalibrated ||
                         current.phase is SwitchPhase.ScanningPassive ||
-                        current.phase is SwitchPhase.PassiveScanCompleted
+                        current.phase is SwitchPhase.PassiveScanCompleted ||
+                        current.phase is SwitchPhase.ScanningActive ||
+                        current.phase is SwitchPhase.ActiveScanCompleted
                     ) -> current.phase
                 wifiTarget != null -> SwitchPhase.SwitchedToWifi(wifiTarget)
                 current.phase is SwitchPhase.SwitchedToWifi ||
@@ -414,7 +422,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     current.phase is SwitchPhase.RfInitialized ||
                     current.phase is SwitchPhase.Calibrated ||
                     current.phase is SwitchPhase.RxdcCalibrated ||
-                    current.phase is SwitchPhase.PassiveScanCompleted -> SwitchPhase.Idle
+                    current.phase is SwitchPhase.PassiveScanCompleted ||
+                    current.phase is SwitchPhase.ActiveScanCompleted -> SwitchPhase.Idle
                 else -> current.phase
             }
             current.copy(
@@ -434,6 +443,9 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 mt7601uPassiveScanResult = if (wifiTarget == null) null else current.mt7601uPassiveScanResult,
                 passiveScanStatusNote = if (wifiTarget == null) null else current.passiveScanStatusNote,
                 passiveScanRestoreFailed = if (wifiTarget == null) false else current.passiveScanRestoreFailed,
+                mt7601uActiveScanResult = if (wifiTarget == null) null else current.mt7601uActiveScanResult,
+                activeScanStatusNote = if (wifiTarget == null) null else current.activeScanStatusNote,
+                activeScanRestoreFailed = if (wifiTarget == null) false else current.activeScanRestoreFailed,
                 phase = updatedPhase,
             )
         }
@@ -1680,7 +1692,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
     fun runRxdcCalibration() {
         val currentState = _uiState.value
-        if (currentState.isRunningPassiveScan ||
+        if (currentState.isRunningActiveScan ||
+            currentState.isRunningPassiveScan ||
             currentState.isRunningRxdcCal ||
             currentState.isCalibrating ||
             currentState.isInitializingRf ||
@@ -1838,7 +1851,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
     fun runPassiveScan() {
         val currentState = _uiState.value
-        if (currentState.isRunningPassiveScan ||
+        if (currentState.isRunningActiveScan ||
+            currentState.isRunningPassiveScan ||
             currentState.isRunningRxdcCal ||
             currentState.isCalibrating ||
             currentState.isInitializingRf ||
@@ -1986,6 +2000,164 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     it.copy(
                         isRunningPassiveScan = false,
                         passiveScanStatusNote = "Step 12 cancelled (MAC_SYS_CTRL restored to 0x00000000).",
+                    )
+                }
+                throw ce
+            }
+        }
+    }
+
+    fun runActiveScan() {
+        val currentState = _uiState.value
+        if (currentState.isRunningActiveScan ||
+            currentState.isRunningPassiveScan ||
+            currentState.isRunningRxdcCal ||
+            currentState.isCalibrating ||
+            currentState.isInitializingRf ||
+            currentState.isInitializingBbp ||
+            currentState.isCheckingBbpWcid ||
+            currentState.isInitializingMac ||
+            currentState.isTestingMcu ||
+            currentState.isReadingEeprom ||
+            currentState.firmwareState.isUploading ||
+            currentState.runAllState.isRunning
+        ) {
+            appendLog(LogLevel.WARN, "Another USB operation is already running.")
+            return
+        }
+
+        if (currentState.firmwareState.lastComReg0Value != 1) {
+            val msg = "Firmware is not running (COM_REG0 != 1). Please run Step 3 (Upload firmware) first."
+            appendLog(LogLevel.WARN, "Step 13 blocked: COM_REG0 != 1", msg)
+            _uiState.update { it.copy(activeScanStatusNote = msg) }
+            failSwitch("Run Step 3 first", msg)
+            appendStepSummary(
+                step = 13,
+                passed = false,
+                keyLine2 = "Channels=1,6,11 | ProbesSent=0 | Responses=0",
+                keyLine3 = "Responders=0 | Firmware not running",
+                statusLine4 = "MAC_SYS_CTRL=N/A | EP_TX=N/A | BBP_R0=N/A",
+                errorCode = "COM_REG0_NOT_1",
+            )
+            return
+        }
+
+        val manager = usbManager
+        if (manager == null) {
+            failSwitch("UsbManager unavailable", null)
+            appendStepSummary(13, false, "Channels=1,6,11 | ProbesSent=0 | Responses=0", "UsbManager unavailable", "MAC_SYS_CTRL=N/A | EP_TX=N/A | BBP_R0=N/A", "NO_USB_MANAGER")
+            return
+        }
+
+        val device = findTargetWifiUsbDevice()
+        if (device == null) {
+            failSwitch(
+                "148F:7601 not connected",
+                "Plug in or switch the dongle first, then run Steps 3-11 before Step 13.",
+            )
+            appendStepSummary(13, false, "Channels=1,6,11 | ProbesSent=0 | Responses=0", "148F:7601 not connected", "MAC_SYS_CTRL=N/A | EP_TX=N/A | BBP_R0=N/A", "DEVICE_NOT_FOUND")
+            return
+        }
+
+        if (!manager.hasPermission(device)) {
+            appendLog(LogLevel.STEP, "Requesting USB permission for 148F:7601 before Step 13...")
+            requestDevicePermission(device) {
+                runActiveScan()
+            }
+            return
+        }
+
+        val summary = device.toSummary(true)
+        _uiState.update {
+            it.copy(
+                isRunningActiveScan = true,
+                activeScanRestoreFailed = false,
+                activeScanStatusNote = "Running Step 13 active scan (1 probe/ch on 1, 6, 11; 3 frames max)...",
+                phase = SwitchPhase.ScanningActive(summary),
+            )
+        }
+        appendBothDirect(
+            LogLevel.STEP,
+            "Step 13: Active Scan (1 Probe Req/ch 1, 6, 11 -> 3 total max; out_eps[4]; EP 0x84 RX)",
+            null,
+        )
+
+        val eepromBytes = currentState.mt7601uEepromResult?.rawBytes
+        viewModelScope.launch {
+            try {
+                when (
+                    val outcome = Mt7601uActiveScanner.runActiveScan(
+                        manager = manager,
+                        device = device,
+                        eepromBytes = eepromBytes,
+                        log = ::appendCompactDirect,
+                        fullLog = ::appendFullOnly,
+                        onMacRestoreCriticalError = { critMsg ->
+                            _uiState.update { st ->
+                                st.copy(
+                                    activeScanRestoreFailed = true,
+                                    activeScanStatusNote = critMsg,
+                                )
+                            }
+                            failSwitch("CRITICAL: MAC_SYS_CTRL != 0x00000000", critMsg)
+                        },
+                    )
+                ) {
+                    is Mt7601uActiveScanner.ActiveScanOutcome.Completed -> {
+                        val result = outcome.result
+                        _uiState.update {
+                            it.copy(
+                                isRunningActiveScan = false,
+                                activeScanRestoreFailed = false,
+                                mt7601uActiveScanResult = result,
+                                activeScanStatusNote = "${result.summaryHeadline} · MAC_SYS_CTRL=${Mt7601uProtocol.formatU32Hex(result.macSysCtrlFinal)} · ${result.elapsedMs}ms",
+                                phase = SwitchPhase.ActiveScanCompleted(summary, result),
+                            )
+                        }
+                    }
+
+                    is Mt7601uActiveScanner.ActiveScanOutcome.FirmwareNotRunning -> {
+                        val regHex = outcome.comReg0Value?.let { Mt7601uProtocol.formatU32Hex(it) } ?: "N/A"
+                        val msg = "Firmware is not running (MT_MCU_COM_REG0=$regHex != 1). Run Step 3 first."
+                        _uiState.update {
+                            it.copy(
+                                isRunningActiveScan = false,
+                                activeScanStatusNote = msg,
+                                firmwareState = it.firmwareState.copy(
+                                    firmwareRunning = false,
+                                    lastComReg0Value = outcome.comReg0Value,
+                                ),
+                            )
+                        }
+                        failSwitch("Run Step 3 first (COM_REG0 != 1)", msg)
+                    }
+
+                    is Mt7601uActiveScanner.ActiveScanOutcome.FailFastError -> {
+                        val critMsg = if (outcome.restoreFailed) {
+                            val macStr = outcome.macSysCtrlFinal?.let { Mt7601uProtocol.formatU32Hex(it) } ?: "unknown"
+                            "CRITICAL: MT_MAC_SYS_CTRL restore check failed ($macStr != 0x00000000). ${outcome.detail}"
+                        } else {
+                            "${outcome.stage}: ${outcome.detail}"
+                        }
+                        _uiState.update {
+                            it.copy(
+                                isRunningActiveScan = false,
+                                activeScanRestoreFailed = outcome.restoreFailed,
+                                mt7601uActiveScanResult = outcome.partialResult ?: it.mt7601uActiveScanResult,
+                                activeScanStatusNote = critMsg,
+                            )
+                        }
+                        failSwitch(
+                            message = if (outcome.restoreFailed) "CRITICAL: MAC_SYS_CTRL != 0x00000000" else outcome.message,
+                            detail = critMsg,
+                        )
+                    }
+                }
+            } catch (ce: CancellationException) {
+                _uiState.update {
+                    it.copy(
+                        isRunningActiveScan = false,
+                        activeScanStatusNote = "Step 13 cancelled (MAC_SYS_CTRL restored to 0x00000000).",
                     )
                 }
                 throw ce
@@ -3700,6 +3872,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             logs = snapshot.logs,
             runAllState = snapshot.runAllState,
             passiveScanResult = snapshot.mt7601uPassiveScanResult,
+            activeScanResult = snapshot.mt7601uActiveScanResult,
         )
     }
 
@@ -4286,11 +4459,12 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
-    // ==================== RUN ALL (STEPS 1-12 ORCHESTRATOR) ====================
+    // ==================== RUN ALL (STEPS 1-13 ORCHESTRATOR) ====================
 
     fun runAllSteps() {
         val current = _uiState.value
         if (current.runAllState.isRunning ||
+            current.isRunningActiveScan ||
             current.isRunningPassiveScan ||
             current.isRunningRxdcCal ||
             current.isCalibrating ||
@@ -4336,7 +4510,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     runAllState = RunAllState(
                         isRunning = false,
                         currentStep = null,
-                        stepStatuses = List(12) { StepRunStatus.PENDING },
+                        stepStatuses = List(13) { StepRunStatus.PENDING },
                         failedStep = 0,
                         failedStepName = "Firmware not cached",
                         failedSummary5Lines = missingMsg,
@@ -4362,17 +4536,18 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 ),
                 rxdcCalRestoreFailed = false,
                 passiveScanRestoreFailed = false,
+                activeScanRestoreFailed = false,
                 runAllState = RunAllState(
                     isRunning = true,
                     currentStep = 1,
-                    stepStatuses = List(12) { StepRunStatus.PENDING },
+                    stepStatuses = List(13) { StepRunStatus.PENDING },
                 ),
             )
         }
 
         appendBothDirect(
             LogLevel.STEP,
-            "RUN ALL started (offline): Steps 1-12 (skip_vendor_reset=ON, chunk=4096B)",
+            "RUN ALL started (offline): Steps 1-13 (skip_vendor_reset=ON, chunk=4096B)",
             "Using cached mt7601u.bin (${preflightCache.image.totalSize} B) | Auto-handles 148F:2878 -> 148F:7601.",
         )
 
@@ -4428,7 +4603,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 _uiState.update { st ->
                     val list = st.runAllState.stepStatuses.toMutableList()
                     list[step - 1] = StepRunStatus.FAIL
-                    for (idx in step until 12) {
+                    for (idx in step until 13) {
                         list[idx] = StepRunStatus.SKIPPED
                     }
                     st.copy(
@@ -4441,6 +4616,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         isCalibrating = false,
                         isRunningRxdcCal = false,
                         isRunningPassiveScan = false,
+                        isRunningActiveScan = false,
                         firmwareState = st.firmwareState.copy(
                             isDownloading = false,
                             isUploading = false,
@@ -5609,36 +5785,12 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                                 passiveScanStatusNote = "${scanResult.summaryHeadline} · MAC_SYS_CTRL=${Mt7601uProtocol.formatU32Hex(scanResult.macSysCtrlFinal)} · ${scanResult.elapsedMs}ms",
                                 phase = SwitchPhase.PassiveScanCompleted(summary12, scanResult),
                                 runAllState = st.runAllState.copy(
-                                    isRunning = false,
-                                    currentStep = null,
                                     stepStatuses = list,
-                                    failedStep = null,
-                                    failedStepName = null,
-                                    failedSummary5Lines = null,
-                                    completed = true,
-                                    allPassed = true,
                                     passiveScanNetworksFound = scanResult.networks.size,
                                     passiveScanFramesTotal = scanResult.totalFrames,
                                 ),
                             )
                         }
-                        val finalMac = _uiState.value.runAllState.macAddress ?: "N/A"
-                        val finalMode = _uiState.value.runAllState.bbpModeUsed ?: "serial"
-                        val bbpWritten = _uiState.value.runAllState.bbpRegsWritten ?: 0
-                        val bbpDiff = _uiState.value.runAllState.bbpMismatchesCount ?: 0
-                        val rfWritten = _uiState.value.runAllState.rfRegsWritten ?: 0
-                        val rfDiff = _uiState.value.runAllState.rfMismatchesCount ?: 0
-                        val calDone = _uiState.value.runAllState.calItemsDone ?: Mt7601uCalibrator.TOTAL_ACTIVE_ITEMS
-                        val pollsE = _uiState.value.runAllState.rxdcPollsE ?: 0
-                        val pollsK = _uiState.value.runAllState.rxdcPollsK ?: 0
-                        val bbpR0Byte = _uiState.value.runAllState.bbpR0Byte ?: scanResult.bbpVersionByte
-                        appendBothDirect(
-                            LogLevel.SUCCESS,
-                            "RUN ALL COMPLETE: Steps 1-12 PASS | MAC=$finalMac | BBP R0=0x%02X ($finalMode) | BBP=${bbpWritten}w (${bbpDiff} diff) | RF=${rfWritten}w (${rfDiff} diff) | Cal=$calDone/${Mt7601uCalibrator.TOTAL_ACTIVE_ITEMS} | RXDC=e:${pollsE}p,k:${pollsK}p | Scan=${scanResult.networks.size} net(s), ${scanResult.totalFrames} frame(s)".format(
-                                bbpR0Byte,
-                            ),
-                            "MAC_SYS_CTRL=${Mt7601uProtocol.formatU32Hex(scanResult.macSysCtrlFinal)} · RX-only passive scan completed (${scanResult.elapsedMs}ms); chip disabled cleanly.",
-                        )
                     }
 
                     is Mt7601uPassiveScanner.PassiveScanOutcome.FirmwareNotRunning -> {
@@ -5688,11 +5840,151 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         return@launch
                     }
                 }
+
+                // ---------- STEP 13: ACTIVE SCAN (1 PROBE/CH) ----------
+                updateStepStatus(13, StepRunStatus.RUNNING)
+                val device13 = findTargetWifiUsbDevice()
+                if (device13 == null) {
+                    failSwitch("148F:7601 disconnected", "USB device detached before Step 13")
+                    failRunAll(13, "Active Scan", "DEVICE_NOT_FOUND")
+                    return@launch
+                }
+                if (!ensureDevicePermission(manager, device13, "148F:7601 Step 13")) {
+                    failSwitch("USB permission denied", "Permission required for 148F:7601")
+                    failRunAll(13, "Active Scan", "PERMISSION_DENIED")
+                    return@launch
+                }
+
+                val summary13 = device13.toSummary(true)
+                _uiState.update {
+                    it.copy(
+                        isRunningActiveScan = true,
+                        activeScanRestoreFailed = false,
+                        activeScanStatusNote = "Running Step 13 active scan (1 probe/ch on 1, 6, 11; 3 frames max)...",
+                        phase = SwitchPhase.ScanningActive(summary13),
+                    )
+                }
+
+                when (
+                    val activeOutcome = Mt7601uActiveScanner.runActiveScan(
+                        manager = manager,
+                        device = device13,
+                        eepromBytes = _uiState.value.mt7601uEepromResult?.rawBytes,
+                        log = ::appendCompactDirect,
+                        fullLog = ::appendFullOnly,
+                        onMacRestoreCriticalError = { critMsg ->
+                            _uiState.update { st ->
+                                st.copy(
+                                    activeScanRestoreFailed = true,
+                                    activeScanStatusNote = critMsg,
+                                )
+                            }
+                            failSwitch("CRITICAL: MAC_SYS_CTRL != 0x00000000", critMsg)
+                        },
+                    )
+                ) {
+                    is Mt7601uActiveScanner.ActiveScanOutcome.Completed -> {
+                        val activeResult = activeOutcome.result
+                        _uiState.update { st ->
+                            val list = st.runAllState.stepStatuses.toMutableList()
+                            list[12] = StepRunStatus.PASS
+                            st.copy(
+                                isRunningActiveScan = false,
+                                activeScanRestoreFailed = false,
+                                mt7601uActiveScanResult = activeResult,
+                                activeScanStatusNote = "${activeResult.summaryHeadline} · MAC_SYS_CTRL=${Mt7601uProtocol.formatU32Hex(activeResult.macSysCtrlFinal)} · ${activeResult.elapsedMs}ms",
+                                phase = SwitchPhase.ActiveScanCompleted(summary13, activeResult),
+                                runAllState = st.runAllState.copy(
+                                    isRunning = false,
+                                    currentStep = null,
+                                    stepStatuses = list,
+                                    failedStep = null,
+                                    failedStepName = null,
+                                    failedSummary5Lines = null,
+                                    completed = true,
+                                    allPassed = true,
+                                    activeScanRespondersFound = activeResult.responders.size,
+                                    activeScanProbesSent = activeResult.probesSentTotal,
+                                    activeScanResponsesReceived = activeResult.totalResponses,
+                                ),
+                            )
+                        }
+                        val finalMac = _uiState.value.runAllState.macAddress ?: "N/A"
+                        val finalMode = _uiState.value.runAllState.bbpModeUsed ?: "serial"
+                        val bbpWritten = _uiState.value.runAllState.bbpRegsWritten ?: 0
+                        val bbpDiff = _uiState.value.runAllState.bbpMismatchesCount ?: 0
+                        val rfWritten = _uiState.value.runAllState.rfRegsWritten ?: 0
+                        val rfDiff = _uiState.value.runAllState.rfMismatchesCount ?: 0
+                        val calDone = _uiState.value.runAllState.calItemsDone ?: Mt7601uCalibrator.TOTAL_ACTIVE_ITEMS
+                        val pollsE = _uiState.value.runAllState.rxdcPollsE ?: 0
+                        val pollsK = _uiState.value.runAllState.rxdcPollsK ?: 0
+                        val passiveNets = _uiState.value.runAllState.passiveScanNetworksFound ?: 0
+                        val passiveFrames = _uiState.value.runAllState.passiveScanFramesTotal ?: 0
+                        val bbpR0Byte = _uiState.value.runAllState.bbpR0Byte ?: activeResult.bbpVersionByte
+                        appendBothDirect(
+                            LogLevel.SUCCESS,
+                            "RUN ALL COMPLETE: Steps 1-13 PASS | MAC=$finalMac | BBP R0=0x%02X ($finalMode) | BBP=${bbpWritten}w (${bbpDiff} diff) | RF=${rfWritten}w (${rfDiff} diff) | Cal=$calDone/${Mt7601uCalibrator.TOTAL_ACTIVE_ITEMS} | RXDC=e:${pollsE}p,k:${pollsK}p | Passive=${passiveNets}n/${passiveFrames}f | Active=${activeResult.responders.size}u (${activeResult.probesSentTotal}tx/${activeResult.totalResponses}r)".format(
+                                bbpR0Byte,
+                            ),
+                            "MAC_SYS_CTRL=${Mt7601uProtocol.formatU32Hex(activeResult.macSysCtrlFinal)} · Active scan completed (${activeResult.elapsedMs}ms); chip disabled cleanly.",
+                        )
+                    }
+
+                    is Mt7601uActiveScanner.ActiveScanOutcome.FirmwareNotRunning -> {
+                        val regHex = activeOutcome.comReg0Value?.let { Mt7601uProtocol.formatU32Hex(it) } ?: "N/A"
+                        val msg = "Firmware is not running (MT_MCU_COM_REG0=$regHex != 1)."
+                        _uiState.update {
+                            it.copy(
+                                isRunningActiveScan = false,
+                                activeScanStatusNote = msg,
+                                firmwareState = it.firmwareState.copy(
+                                    firmwareRunning = false,
+                                    lastComReg0Value = activeOutcome.comReg0Value,
+                                ),
+                            )
+                        }
+                        failSwitch("COM_REG0 != 1", msg)
+                        failRunAll(13, "Active Scan", "COM_REG0=$regHex")
+                        return@launch
+                    }
+
+                    is Mt7601uActiveScanner.ActiveScanOutcome.FailFastError -> {
+                        val critMsg = if (activeOutcome.restoreFailed) {
+                            val macStr = activeOutcome.macSysCtrlFinal?.let { Mt7601uProtocol.formatU32Hex(it) } ?: "unknown"
+                            "CRITICAL: MT_MAC_SYS_CTRL restore check failed ($macStr != 0x00000000). ${activeOutcome.detail}"
+                        } else {
+                            "${activeOutcome.stage}: ${activeOutcome.detail}"
+                        }
+                        _uiState.update { st ->
+                            st.copy(
+                                isRunningActiveScan = false,
+                                activeScanRestoreFailed = activeOutcome.restoreFailed,
+                                mt7601uActiveScanResult = activeOutcome.partialResult ?: st.mt7601uActiveScanResult,
+                                activeScanStatusNote = critMsg,
+                                runAllState = st.runAllState.copy(
+                                    activeScanRespondersFound = activeOutcome.partialResult?.responders?.size
+                                        ?: st.runAllState.activeScanRespondersFound,
+                                    activeScanProbesSent = activeOutcome.partialResult?.probesSentTotal
+                                        ?: st.runAllState.activeScanProbesSent,
+                                    activeScanResponsesReceived = activeOutcome.partialResult?.totalResponses
+                                        ?: st.runAllState.activeScanResponsesReceived,
+                                ),
+                            )
+                        }
+                        failSwitch(
+                            message = if (activeOutcome.restoreFailed) "CRITICAL: MAC_SYS_CTRL != 0x00000000" else activeOutcome.message,
+                            detail = critMsg,
+                        )
+                        failRunAll(13, "Active Scan", critMsg)
+                        return@launch
+                    }
+                }
             } catch (ce: CancellationException) {
                 _uiState.update {
                     it.copy(
                         isRunningRxdcCal = false,
                         isRunningPassiveScan = false,
+                        isRunningActiveScan = false,
                         rxdcCalStatusNote = "Cancelled during RUN ALL (MAC_SYS_CTRL restored to 0x00000000).",
                         runAllState = it.runAllState.copy(isRunning = false),
                     )

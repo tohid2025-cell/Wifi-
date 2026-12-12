@@ -57,6 +57,7 @@ class MainActivity : ComponentActivity() {
                     onRunCalibration = viewModel::runCalibration,
                     onRunRxdcCalibration = viewModel::runRxdcCalibration,
                     onRunPassiveScan = viewModel::runPassiveScan,
+                    onRunActiveScan = viewModel::runActiveScan,
                     onClearLogs = viewModel::clearLogs,
                     onBuildCopySummaryLogs = viewModel::buildCopySummaryLogs,
                     onBuildEssentialLogs = viewModel::buildEssentialLogs,

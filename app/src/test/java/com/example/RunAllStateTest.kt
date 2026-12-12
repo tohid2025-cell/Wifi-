@@ -12,14 +12,14 @@ import org.junit.Test
 class RunAllStateTest {
 
     @Test
-    fun `initial RunAllState has 12 pending steps and known-good firmware defaults`() {
+    fun `initial RunAllState has 13 pending steps and known-good firmware defaults`() {
         val state = UsbSwitcherUiState()
         val runAll = state.runAllState
 
         assertFalse(runAll.isRunning)
         assertNull(runAll.currentStep)
-        assertEquals(12, runAll.stepStatuses.size)
-        assertEquals(List(12) { StepRunStatus.PENDING }, runAll.stepStatuses)
+        assertEquals(13, runAll.stepStatuses.size)
+        assertEquals(List(13) { StepRunStatus.PENDING }, runAll.stepStatuses)
         assertFalse(runAll.completed)
         assertFalse(runAll.allPassed)
         assertNull(runAll.failedStep)
@@ -35,6 +35,9 @@ class RunAllStateTest {
         assertNull(runAll.rxdcPollsK)
         assertNull(runAll.passiveScanNetworksFound)
         assertNull(runAll.passiveScanFramesTotal)
+        assertNull(runAll.activeScanRespondersFound)
+        assertNull(runAll.activeScanProbesSent)
+        assertNull(runAll.activeScanResponsesReceived)
 
         assertEquals(true, FirmwareLoaderKnownGood.DEFAULT_SKIP_VENDOR_RESET)
         assertEquals(4096, FirmwareLoaderKnownGood.DEFAULT_CHUNK_PAYLOAD_BYTES)
@@ -58,6 +61,7 @@ class RunAllStateTest {
             StepRunStatus.SKIPPED,
             StepRunStatus.SKIPPED,
             StepRunStatus.SKIPPED,
+            StepRunStatus.SKIPPED,
         )
         val state = RunAllState(
             isRunning = false,
@@ -70,21 +74,21 @@ class RunAllStateTest {
             allPassed = false,
         )
 
-        assertEquals(12, state.stepStatuses.size)
+        assertEquals(13, state.stepStatuses.size)
         assertEquals(StepRunStatus.PASS, state.stepStatuses[0])
         assertEquals(StepRunStatus.PASS, state.stepStatuses[1])
         assertEquals(StepRunStatus.FAIL, state.stepStatuses[2])
         assertEquals(StepRunStatus.SKIPPED, state.stepStatuses[3])
-        assertEquals(StepRunStatus.SKIPPED, state.stepStatuses[11])
+        assertEquals(StepRunStatus.SKIPPED, state.stepStatuses[12])
         assertEquals(3, state.failedStep)
     }
 
     @Test
-    fun `RunAllState completed with 12 steps tracks RXDC and passive scan stats`() {
+    fun `RunAllState completed with 13 steps tracks RXDC, passive scan, and active scan stats`() {
         val state = RunAllState(
             isRunning = false,
             currentStep = null,
-            stepStatuses = List(12) { StepRunStatus.PASS },
+            stepStatuses = List(13) { StepRunStatus.PASS },
             completed = true,
             allPassed = true,
             macAddress = "00:11:22:33:44:55",
@@ -94,13 +98,19 @@ class RunAllStateTest {
             rxdcPollsK = 3,
             passiveScanNetworksFound = 5,
             passiveScanFramesTotal = 18,
+            activeScanRespondersFound = 4,
+            activeScanProbesSent = 3,
+            activeScanResponsesReceived = 7,
         )
 
-        assertEquals(12, state.stepStatuses.size)
+        assertEquals(13, state.stepStatuses.size)
         assertEquals(2, state.rxdcCallsRan)
         assertEquals(4, state.rxdcPollsE)
         assertEquals(3, state.rxdcPollsK)
         assertEquals(5, state.passiveScanNetworksFound)
         assertEquals(18, state.passiveScanFramesTotal)
+        assertEquals(4, state.activeScanRespondersFound)
+        assertEquals(3, state.activeScanProbesSent)
+        assertEquals(7, state.activeScanResponsesReceived)
     }
 }

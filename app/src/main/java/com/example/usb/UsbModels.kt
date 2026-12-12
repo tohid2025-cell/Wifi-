@@ -325,6 +325,45 @@ data class Mt7601uPassiveScanResult(
     val failureReason: String? = null,
 )
 
+data class Mt7601uActiveScanResponder(
+    val ssid: String,
+    val bssid: String,
+    val channel: Int,
+    val rssiDbm: Int,
+    val responseCount: Int = 1,
+) {
+    fun formattedLine(): String =
+        "$ssid | $bssid | ch $channel | $rssiDbm dBm"
+}
+
+data class Mt7601uActiveScanChannelStat(
+    val channel: Int,
+    val probesSent: Int,
+    val probeResponses: Int,
+    val totalFrames: Int,
+    val dwellMs: Long,
+)
+
+data class Mt7601uActiveScanResult(
+    val channelsScanned: List<Int>,
+    val channelStats: List<Mt7601uActiveScanChannelStat>,
+    val txEndpointAddress: Int,
+    val probesSentTotal: Int,
+    val totalFrames: Int,
+    val totalResponses: Int,
+    val responders: List<Mt7601uActiveScanResponder>,
+    val firstFrameHex64: String?,
+    val elapsedMs: Long,
+    val macSysCtrlFinal: Int,
+    val rxFilterValue: Int,
+    val autoRspCfgSaved: Int?,
+    val bbpVersionByte: Int,
+    val chanPowerApplied: String,
+    val summaryHeadline: String,
+    val failed: Boolean = false,
+    val failureReason: String? = null,
+)
+
 sealed interface SwitchPhase {
     data object Idle : SwitchPhase
     data object RequestingPermission : SwitchPhase
@@ -387,6 +426,11 @@ sealed interface SwitchPhase {
         val device: UsbDeviceSummary,
         val result: Mt7601uPassiveScanResult,
     ) : SwitchPhase
+    data class ScanningActive(val device: UsbDeviceSummary) : SwitchPhase
+    data class ActiveScanCompleted(
+        val device: UsbDeviceSummary,
+        val result: Mt7601uActiveScanResult,
+    ) : SwitchPhase
     data class Failed(val message: String, val detail: String? = null) : SwitchPhase
 }
 
@@ -401,7 +445,7 @@ enum class StepRunStatus {
 data class RunAllState(
     val isRunning: Boolean = false,
     val currentStep: Int? = null,
-    val stepStatuses: List<StepRunStatus> = List(12) { StepRunStatus.PENDING },
+    val stepStatuses: List<StepRunStatus> = List(13) { StepRunStatus.PENDING },
     val failedStep: Int? = null,
     val failedStepName: String? = null,
     val failedSummary5Lines: String? = null,
@@ -422,6 +466,9 @@ data class RunAllState(
     val rxdcPollsK: Int? = null,
     val passiveScanNetworksFound: Int? = null,
     val passiveScanFramesTotal: Int? = null,
+    val activeScanRespondersFound: Int? = null,
+    val activeScanProbesSent: Int? = null,
+    val activeScanResponsesReceived: Int? = null,
 )
 
 data class UsbSwitcherUiState(
@@ -459,6 +506,10 @@ data class UsbSwitcherUiState(
     val isRunningPassiveScan: Boolean = false,
     val passiveScanStatusNote: String? = null,
     val passiveScanRestoreFailed: Boolean = false,
+    val mt7601uActiveScanResult: Mt7601uActiveScanResult? = null,
+    val isRunningActiveScan: Boolean = false,
+    val activeScanStatusNote: String? = null,
+    val activeScanRestoreFailed: Boolean = false,
     val runAllState: RunAllState = RunAllState(),
     val lastDetachedVidPid: String? = null,
     val lastAttachedVidPid: String? = null,
