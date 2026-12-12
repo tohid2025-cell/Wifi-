@@ -364,6 +364,42 @@ data class Mt7601uActiveScanResult(
     val failureReason: String? = null,
 )
 
+data class Mt7601uTxStatEntry(
+    val raw: Int,
+    val pktId: Int,
+    val success: Boolean,
+    val ackReq: Boolean,
+    val wcid: Int,
+    val rate: Int,
+) {
+    fun formattedShort(): String =
+        "id=%d ok=%s ack=%s wcid=%d r=0x%04X".format(pktId, if (success) 1 else 0, if (ackReq) 1 else 0, wcid, rate)
+}
+
+data class Mt7601uOpenAuthAssocResult(
+    val targetSsid: String,
+    val apFound: Boolean,
+    val apBssid: String?,
+    val apChannel: Int?,
+    val apRssiDbm: Int?,
+    val apCapInfo: Int?,
+    val authTries: Int,
+    val authStatusCode: Int?,
+    val assocTries: Int,
+    val assocStatusCode: Int?,
+    val assocAid: Int?,
+    val deauthSent: Boolean,
+    val txStatEntries: List<Mt7601uTxStatEntry>,
+    val unexpectedResponseHex64: String?,
+    val unexpectedResponseLabel: String?,
+    val macSysCtrlFinal: Int,
+    val elapsedMs: Long,
+    val bbpVersionByte: Int,
+    val summaryHeadline: String,
+    val failed: Boolean = false,
+    val failureReason: String? = null,
+)
+
 sealed interface SwitchPhase {
     data object Idle : SwitchPhase
     data object RequestingPermission : SwitchPhase
@@ -431,6 +467,11 @@ sealed interface SwitchPhase {
         val device: UsbDeviceSummary,
         val result: Mt7601uActiveScanResult,
     ) : SwitchPhase
+    data class RunningOpenAuthAssoc(val device: UsbDeviceSummary) : SwitchPhase
+    data class OpenAuthAssocCompleted(
+        val device: UsbDeviceSummary,
+        val result: Mt7601uOpenAuthAssocResult,
+    ) : SwitchPhase
     data class Failed(val message: String, val detail: String? = null) : SwitchPhase
 }
 
@@ -445,7 +486,7 @@ enum class StepRunStatus {
 data class RunAllState(
     val isRunning: Boolean = false,
     val currentStep: Int? = null,
-    val stepStatuses: List<StepRunStatus> = List(13) { StepRunStatus.PENDING },
+    val stepStatuses: List<StepRunStatus> = List(14) { StepRunStatus.PENDING },
     val failedStep: Int? = null,
     val failedStepName: String? = null,
     val failedSummary5Lines: String? = null,
@@ -469,6 +510,10 @@ data class RunAllState(
     val activeScanRespondersFound: Int? = null,
     val activeScanProbesSent: Int? = null,
     val activeScanResponsesReceived: Int? = null,
+    val openAuthAssocTargetSummary: String? = null,
+    val openAuthStatusCode: Int? = null,
+    val openAssocStatusCode: Int? = null,
+    val openAssocAid: Int? = null,
 )
 
 data class UsbSwitcherUiState(
@@ -510,6 +555,10 @@ data class UsbSwitcherUiState(
     val isRunningActiveScan: Boolean = false,
     val activeScanStatusNote: String? = null,
     val activeScanRestoreFailed: Boolean = false,
+    val mt7601uOpenAuthAssocResult: Mt7601uOpenAuthAssocResult? = null,
+    val isRunningOpenAuthAssoc: Boolean = false,
+    val openAuthAssocStatusNote: String? = null,
+    val openAuthAssocRestoreFailed: Boolean = false,
     val runAllState: RunAllState = RunAllState(),
     val lastDetachedVidPid: String? = null,
     val lastAttachedVidPid: String? = null,

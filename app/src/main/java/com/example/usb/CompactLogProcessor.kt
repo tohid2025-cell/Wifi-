@@ -30,12 +30,14 @@ object StepLogFormatter {
         maxLines: Int = 80,
         passiveScanResult: Mt7601uPassiveScanResult? = null,
         activeScanResult: Mt7601uActiveScanResult? = null,
+        openAuthAssocResult: Mt7601uOpenAuthAssocResult? = null,
     ): String {
         if (logs.isEmpty() && runAllState.failedSummary5Lines.isNullOrBlank()) return ""
 
         val runStartIdx = logs.indexOfLast {
             it.level == LogLevel.STEP && (
                 it.title.startsWith("RUN ALL started") ||
+                    it.title.startsWith("Step 14:") ||
                     it.title.startsWith("Step 13:") ||
                     it.title.startsWith("Step 12:") ||
                     it.title.startsWith("Step 11:") ||
@@ -145,6 +147,40 @@ object StepLogFormatter {
                 if (outLines.size < maxLines) {
                     outLines += "Probes=${activeScanResult.probesSentTotal}, Frames=${activeScanResult.totalFrames}, ProbeResp=0 | Hex64: ${activeScanResult.firstFrameHex64}"
                 }
+            }
+        }
+
+        val isStep14Context = openAuthAssocResult != null && (
+            latestSummaryEntry?.title?.contains("STEP 14 SUMMARY") == true ||
+                runAllState.allPassed ||
+                runAllState.failedStep == 14
+            )
+        if (isStep14Context && openAuthAssocResult != null) {
+            if (outLines.size < maxLines) {
+                val apDesc = if (openAuthAssocResult.apFound) {
+                    "${openAuthAssocResult.targetSsid} | ${openAuthAssocResult.apBssid ?: "N/A"} | ch ${openAuthAssocResult.apChannel ?: "?"} | ${openAuthAssocResult.apRssiDbm ?: "?"} dBm"
+                } else {
+                    "${openAuthAssocResult.targetSsid} NOT FOUND"
+                }
+                outLines += "AP: $apDesc"
+            }
+            if (outLines.size < maxLines) {
+                val authStr = openAuthAssocResult.authStatusCode?.toString() ?: "N/A"
+                val assocStr = openAuthAssocResult.assocStatusCode?.toString() ?: "N/A"
+                val aidStr = openAuthAssocResult.assocAid?.toString() ?: "N/A"
+                outLines += "Auth status=$authStr (tries=${openAuthAssocResult.authTries}) | Assoc status=$assocStr AID=$aidStr (tries=${openAuthAssocResult.assocTries}) | Deauth=${openAuthAssocResult.deauthSent}"
+            }
+            if (outLines.size < maxLines) {
+                val txStatSummary = if (openAuthAssocResult.txStatEntries.isEmpty()) {
+                    "none"
+                } else {
+                    openAuthAssocResult.txStatEntries.joinToString("; ") { it.formattedShort() }
+                }
+                outLines += "TX_STAT: $txStatSummary"
+            }
+            if (!openAuthAssocResult.unexpectedResponseHex64.isNullOrBlank() && outLines.size < maxLines) {
+                val label = openAuthAssocResult.unexpectedResponseLabel ?: "Unexpected response"
+                outLines += "$label Hex64: ${openAuthAssocResult.unexpectedResponseHex64}"
             }
         }
 

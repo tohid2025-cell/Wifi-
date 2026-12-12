@@ -163,6 +163,7 @@ fun UsbSwitcherScreen(
     onRunRxdcCalibration: () -> Unit,
     onRunPassiveScan: () -> Unit,
     onRunActiveScan: () -> Unit,
+    onRunOpenAuthAssoc: () -> Unit,
     onClearLogs: () -> Unit,
     onBuildCopySummaryLogs: () -> String,
     onBuildEssentialLogs: () -> String,
@@ -390,6 +391,7 @@ fun UsbSwitcherScreen(
                             onRunRxdcCalibration = onRunRxdcCalibration,
                             onRunPassiveScan = onRunPassiveScan,
                             onRunActiveScan = onRunActiveScan,
+                            onRunOpenAuthAssoc = onRunOpenAuthAssoc,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
                     }
@@ -465,6 +467,7 @@ fun UsbSwitcherScreen(
                             onRunRxdcCalibration = onRunRxdcCalibration,
                             onRunPassiveScan = onRunPassiveScan,
                             onRunActiveScan = onRunActiveScan,
+                            onRunOpenAuthAssoc = onRunOpenAuthAssoc,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
                     }
@@ -531,6 +534,7 @@ private fun ControlPaneContent(
     onRunRxdcCalibration: () -> Unit,
     onRunPassiveScan: () -> Unit,
     onRunActiveScan: () -> Unit,
+    onRunOpenAuthAssoc: () -> Unit,
     onDownloadUpdate: () -> Unit,
 ) {
     val isUsbBusy = state.runAllState.isRunning ||
@@ -548,6 +552,7 @@ private fun ControlPaneContent(
         state.phase is SwitchPhase.RunningRxdcCal ||
         state.phase is SwitchPhase.ScanningPassive ||
         state.phase is SwitchPhase.ScanningActive ||
+        state.phase is SwitchPhase.RunningOpenAuthAssoc ||
         state.isReadingEeprom ||
         state.isTestingMcu ||
         state.isInitializingMac ||
@@ -558,6 +563,7 @@ private fun ControlPaneContent(
         state.isRunningRxdcCal ||
         state.isRunningPassiveScan ||
         state.isRunningActiveScan ||
+        state.isRunningOpenAuthAssoc ||
         state.firmwareState.isDownloading ||
         state.firmwareState.isUploading
 
@@ -684,6 +690,12 @@ private fun ControlPaneContent(
         onRunActiveScan = onRunActiveScan,
     )
 
+    Mt7601uOpenAuthAssocCard(
+        state = state,
+        isBusy = isUsbBusy || state.firmwareState.isUploading,
+        onRunOpenAuthAssoc = onRunOpenAuthAssoc,
+    )
+
     AnimatedVisibility(visible = state.showAlternateComposer && state.targetWifiDevice == null) {
         AlternateMessageComposer(
             state = state,
@@ -768,7 +780,9 @@ private fun DeviceStatusCard(state: UsbSwitcherUiState) {
         state.phase is SwitchPhase.InitializingRf ||
         state.phase is SwitchPhase.Calibrating ||
         state.phase is SwitchPhase.RunningRxdcCal ||
-        state.phase is SwitchPhase.ScanningPassive
+        state.phase is SwitchPhase.ScanningPassive ||
+        state.phase is SwitchPhase.ScanningActive ||
+        state.phase is SwitchPhase.RunningOpenAuthAssoc
 
     val accentColor by animateColorAsState(
         targetValue = when {
@@ -810,6 +824,10 @@ private fun DeviceStatusCard(state: UsbSwitcherUiState) {
                     )
                     Text(
                         text = when {
+                            state.phase is SwitchPhase.RunningOpenAuthAssoc -> "Open Auth + Assoc with \"Tawhid\" (Step 14)..."
+                            state.phase is SwitchPhase.OpenAuthAssocCompleted -> state.phase.result.summaryHeadline
+                            state.phase is SwitchPhase.ScanningActive -> "Active Scanning (Step 13, 1 probe/ch)..."
+                            state.phase is SwitchPhase.ActiveScanCompleted -> state.phase.result.summaryHeadline
                             state.phase is SwitchPhase.ScanningPassive -> "Passive Scanning (Step 12, RX-only)..."
                             state.phase is SwitchPhase.PassiveScanCompleted -> state.phase.result.summaryHeadline
                             state.phase is SwitchPhase.RunningRxdcCal -> "Running RXDC Cal (Step 11)..."
@@ -2483,7 +2501,7 @@ private fun RunAllControlAndSummaryCard(
                     )
                     Spacer(Modifier.width(10.dp))
                     Text(
-                        text = "Running Step ${runAllState.currentStep ?: 1}/13...",
+                        text = "Running Step ${runAllState.currentStep ?: 1}/14...",
                         style = MaterialTheme.typography.labelLarge,
                     )
                 } else {
@@ -2501,7 +2519,7 @@ private fun RunAllControlAndSummaryCard(
             }
 
             Text(
-                text = "Offline RUN ALL · Skip vendor_reset ON · FW chunk 4096 B · Step 12 RX-only, Step 13 active probe (1/ch)",
+                text = "Offline RUN ALL · Skip vendor_reset ON · FW chunk 4096 B · Step 12 RX-only, Step 13 active probe (1/ch), Step 14 Open Auth+Assoc",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -2521,6 +2539,7 @@ private fun RunAllControlAndSummaryCard(
                     "11:RXDC",
                     "12:Scan",
                     "13:Active",
+                    "14:Auth",
                 )
 
                 Surface(
@@ -2542,12 +2561,12 @@ private fun RunAllControlAndSummaryCard(
                         ) {
                             Text(
                                 text = when {
-                                    runAllState.allPassed -> "Final Summary: Steps 1–13 PASS"
+                                    runAllState.allPassed -> "Final Summary: Steps 1–14 PASS"
                                     runAllState.failedStep == 0 ->
                                         "Stopped: ${runAllState.failedStepName ?: "Firmware not cached"}"
                                     runAllState.failedStep != null ->
                                         "Stopped at Step ${runAllState.failedStep}: ${runAllState.failedStepName ?: "FAIL"}"
-                                    else -> "Running Step ${runAllState.currentStep ?: 1} of 13..."
+                                    else -> "Running Step ${runAllState.currentStep ?: 1} of 14..."
                                 },
                                 style = MaterialTheme.typography.titleSmall,
                                 color = when {
@@ -2559,7 +2578,7 @@ private fun RunAllControlAndSummaryCard(
                             if (runAllState.allPassed) {
                                 Icon(
                                     imageVector = Icons.Rounded.CheckCircle,
-                                    contentDescription = "All 13 steps passed",
+                                    contentDescription = "All 14 steps passed",
                                     tint = MaterialTheme.colorScheme.tertiary,
                                     modifier = Modifier.size(18.dp),
                                 )
@@ -2645,8 +2664,13 @@ private fun RunAllControlAndSummaryCard(
                                 val rx = runAllState.activeScanResponsesReceived ?: 0
                                 "   ·   Active: ${resps}u (${probes}tx/${rx}r)"
                             } ?: ""
+                            val authAssocDisplay = runAllState.openAssocAid?.let { aid ->
+                                val authSt = runAllState.openAuthStatusCode ?: -1
+                                val assocSt = runAllState.openAssocStatusCode ?: -1
+                                "   ·   AuthAssoc: auth=$authSt,assoc=$assocSt,AID=$aid"
+                            } ?: ""
                             Text(
-                                text = "MAC: $macDisplay   ·   BBP R0: $bbpDisplay$bbpInitDisplay$rfInitDisplay$calDisplay$rxdcDisplay$scanDisplay$activeDisplay",
+                                text = "MAC: $macDisplay   ·   BBP R0: $bbpDisplay$bbpInitDisplay$rfInitDisplay$calDisplay$rxdcDisplay$scanDisplay$activeDisplay$authAssocDisplay",
                                 style = MaterialTheme.typography.labelMedium.copy(
                                     fontFamily = JetBrainsMonoFontFamily,
                                 ),
