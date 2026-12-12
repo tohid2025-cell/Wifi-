@@ -60,6 +60,7 @@ class MainActivity : ComponentActivity() {
                     onRunActiveScan = viewModel::runActiveScan,
                     onRunOpenAuthAssoc = viewModel::runOpenAuthAssoc,
                     onUpdateTargetSsid = viewModel::updateTargetSsid,
+                    onRunWpa2CryptoSelfTest = viewModel::runWpa2CryptoSelfTest,
                     onClearLogs = viewModel::clearLogs,
                     onBuildCopySummaryLogs = viewModel::buildCopySummaryLogs,
                     onBuildEssentialLogs = viewModel::buildEssentialLogs,

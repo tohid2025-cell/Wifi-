@@ -2346,6 +2346,23 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
+    fun runWpa2CryptoSelfTest() {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.Default) {
+                Mt7601uWpa2Crypto.runSelfTest()
+            }
+            _uiState.update { it.copy(wpa2CryptoSelfTestResult = result) }
+            val detail = result.checks.joinToString("\n") { check ->
+                "${if (check.passed) "PASS" else "FAIL"}: ${check.name} (${check.detail})"
+            }
+            appendLog(
+                level = if (result.allPassed) LogLevel.SUCCESS else LogLevel.ERROR,
+                title = "Step 15a WPA2 crypto self-test: ${result.summaryHeadline}",
+                detail = detail,
+            )
+        }
+    }
+
     private fun executeFirmwareUpload(
         manager: UsbManager,
         device: UsbDevice,

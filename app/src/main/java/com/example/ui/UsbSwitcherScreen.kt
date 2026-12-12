@@ -165,6 +165,7 @@ fun UsbSwitcherScreen(
     onRunActiveScan: () -> Unit,
     onRunOpenAuthAssoc: () -> Unit,
     onUpdateTargetSsid: (String) -> Unit,
+    onRunWpa2CryptoSelfTest: () -> Unit,
     onClearLogs: () -> Unit,
     onBuildCopySummaryLogs: () -> String,
     onBuildEssentialLogs: () -> String,
@@ -394,6 +395,7 @@ fun UsbSwitcherScreen(
                             onRunActiveScan = onRunActiveScan,
                             onRunOpenAuthAssoc = onRunOpenAuthAssoc,
                             onUpdateTargetSsid = onUpdateTargetSsid,
+                            onRunWpa2CryptoSelfTest = onRunWpa2CryptoSelfTest,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
                     }
@@ -471,6 +473,7 @@ fun UsbSwitcherScreen(
                             onRunActiveScan = onRunActiveScan,
                             onRunOpenAuthAssoc = onRunOpenAuthAssoc,
                             onUpdateTargetSsid = onUpdateTargetSsid,
+                            onRunWpa2CryptoSelfTest = onRunWpa2CryptoSelfTest,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
                     }
@@ -539,6 +542,7 @@ private fun ControlPaneContent(
     onRunActiveScan: () -> Unit,
     onRunOpenAuthAssoc: () -> Unit,
     onUpdateTargetSsid: (String) -> Unit,
+    onRunWpa2CryptoSelfTest: () -> Unit,
     onDownloadUpdate: () -> Unit,
 ) {
     val isUsbBusy = state.runAllState.isRunning ||
@@ -699,6 +703,11 @@ private fun ControlPaneContent(
         isBusy = isUsbBusy || state.firmwareState.isUploading,
         onRunOpenAuthAssoc = onRunOpenAuthAssoc,
         onUpdateTargetSsid = onUpdateTargetSsid,
+    )
+
+    Mt7601uWpa2CryptoCard(
+        state = state,
+        onRunWpa2CryptoSelfTest = onRunWpa2CryptoSelfTest,
     )
 
     AnimatedVisibility(visible = state.showAlternateComposer && state.targetWifiDevice == null) {

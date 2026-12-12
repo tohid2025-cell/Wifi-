@@ -571,6 +571,7 @@ data class UsbSwitcherUiState(
     val openAuthAssocTargetSsid: String = Mt7601uMgmtFrames.TARGET_SSID,
     val openAuthAssocStatusNote: String? = null,
     val openAuthAssocRestoreFailed: Boolean = false,
+    val wpa2CryptoSelfTestResult: Wpa2CryptoSelfTestResult? = null,
     val runAllState: RunAllState = RunAllState(),
     val lastDetachedVidPid: String? = null,
     val lastAttachedVidPid: String? = null,
