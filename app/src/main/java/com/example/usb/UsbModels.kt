@@ -376,6 +376,16 @@ data class Mt7601uTxStatEntry(
         "id=%d ok=%s ack=%s wcid=%d r=0x%04X".format(pktId, if (success) 1 else 0, if (ackReq) 1 else 0, wcid, rate)
 }
 
+data class Mt7601uSeenAp(
+    val ssid: String,
+    val bssid: String,
+    val channel: Int,
+    val rssiDbm: Int,
+) {
+    fun formattedQuotedLine(): String =
+        "\"$ssid\" | $bssid | ch $channel | $rssiDbm dBm"
+}
+
 data class Mt7601uOpenAuthAssocResult(
     val targetSsid: String,
     val apFound: Boolean,
@@ -398,6 +408,7 @@ data class Mt7601uOpenAuthAssocResult(
     val summaryHeadline: String,
     val failed: Boolean = false,
     val failureReason: String? = null,
+    val seenAps: List<Mt7601uSeenAp> = emptyList(),
 )
 
 sealed interface SwitchPhase {
@@ -557,6 +568,7 @@ data class UsbSwitcherUiState(
     val activeScanRestoreFailed: Boolean = false,
     val mt7601uOpenAuthAssocResult: Mt7601uOpenAuthAssocResult? = null,
     val isRunningOpenAuthAssoc: Boolean = false,
+    val openAuthAssocTargetSsid: String = Mt7601uMgmtFrames.TARGET_SSID,
     val openAuthAssocStatusNote: String? = null,
     val openAuthAssocRestoreFailed: Boolean = false,
     val runAllState: RunAllState = RunAllState(),

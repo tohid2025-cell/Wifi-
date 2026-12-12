@@ -21,6 +21,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -41,6 +42,7 @@ fun Mt7601uOpenAuthAssocCard(
     state: UsbSwitcherUiState,
     isBusy: Boolean,
     onRunOpenAuthAssoc: () -> Unit,
+    onUpdateTargetSsid: (String) -> Unit,
 ) {
     val isFwRunning = state.firmwareState.lastComReg0Value == 1
     val result = state.mt7601uOpenAuthAssocResult
@@ -107,9 +109,23 @@ fun Mt7601uOpenAuthAssocCard(
             }
 
             Text(
-                text = "Scans ch 1, 6, 11 for SSID \"Tawhid\", configures BSSID + WCID 1 + STA timing/rates, sends Open Auth (<=3 tries) and Assoc Req (no HT Caps IE, <=3 tries), sends 1 Deauth (reason 3) on success, and restores all registers + MAC_SYS_CTRL=0 in finally.",
+                text = "Scans ch 1, 6, 11 for Target SSID (trimmed match, strongest RSSI), configures BSSID + WCID 1 + STA timing/rates, sends Open Auth (<=3 tries) and Assoc Req (no HT Caps IE, <=3 tries), sends 1 Deauth (reason 3) on success, and restores all registers + MAC_SYS_CTRL=0 in finally.",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            OutlinedTextField(
+                value = state.openAuthAssocTargetSsid,
+                onValueChange = onUpdateTargetSsid,
+                enabled = !isBusy,
+                singleLine = true,
+                label = { Text(stringResource(R.string.label_target_ssid)) },
+                textStyle = MaterialTheme.typography.labelMedium.copy(
+                    fontFamily = JetBrainsMonoFontFamily,
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("open_auth_assoc_target_ssid_input"),
             )
 
             Button(
@@ -244,7 +260,7 @@ fun Mt7601uOpenAuthAssocCard(
                         val apLine = if (result.apFound) {
                             "AP: ${result.targetSsid} | ${result.apBssid ?: "N/A"} | ch ${result.apChannel ?: "?"} | ${result.apRssiDbm ?: "?"} dBm"
                         } else {
-                            "AP: ${result.targetSsid} NOT FOUND"
+                            "AP: \"${result.targetSsid}\" NOT FOUND"
                         }
                         val macStr = if (result.macSysCtrlFinal == -1) {
                             "N/A"
@@ -262,6 +278,23 @@ fun Mt7601uOpenAuthAssocCard(
                             ),
                             color = MaterialTheme.colorScheme.onSurface,
                         )
+
+                        if (!result.apFound) {
+                            val seenText = if (result.seenAps.isEmpty()) {
+                                "Seen APs (0): none"
+                            } else {
+                                "Seen APs (${result.seenAps.size}):\n" +
+                                    result.seenAps.joinToString("\n") { "  ${it.formattedQuotedLine()}" }
+                            }
+                            Text(
+                                text = seenText,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                ),
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.testTag("open_auth_assoc_seen_aps"),
+                            )
+                        }
 
                         val txStatText = if (result.txStatEntries.isEmpty()) {
                             "TX_STAT: none"

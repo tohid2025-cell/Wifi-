@@ -160,9 +160,20 @@ object StepLogFormatter {
                 val apDesc = if (openAuthAssocResult.apFound) {
                     "${openAuthAssocResult.targetSsid} | ${openAuthAssocResult.apBssid ?: "N/A"} | ch ${openAuthAssocResult.apChannel ?: "?"} | ${openAuthAssocResult.apRssiDbm ?: "?"} dBm"
                 } else {
-                    "${openAuthAssocResult.targetSsid} NOT FOUND"
+                    "\"${openAuthAssocResult.targetSsid}\" NOT FOUND"
                 }
                 outLines += "AP: $apDesc"
+            }
+            if (!openAuthAssocResult.apFound && outLines.size < maxLines) {
+                if (openAuthAssocResult.seenAps.isEmpty()) {
+                    outLines += "Seen APs (0): none"
+                } else {
+                    outLines += "Seen APs (${openAuthAssocResult.seenAps.size}):"
+                    for (ap in openAuthAssocResult.seenAps) {
+                        if (outLines.size >= maxLines) break
+                        outLines += "  ${ap.formattedQuotedLine()}"
+                    }
+                }
             }
             if (outLines.size < maxLines) {
                 val authStr = openAuthAssocResult.authStatusCode?.toString() ?: "N/A"

@@ -37,6 +37,7 @@
     <string name="action_passive_scan">Passive Scan (Step 12)</string>
     <string name="action_active_scan">Active Scan (Step 13)</string>
     <string name="action_open_auth_assoc">Open Auth + Assoc (Step 14)</string>
+    <string name="label_target_ssid">Target SSID</string>
     <string name="action_copy_summary">Copy Summary</string>
     <string name="action_run_all">RUN ALL (Steps 1–14)</string>
     <string name="action_import_firmware_file">Import firmware from file</string>

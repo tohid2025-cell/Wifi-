@@ -2180,8 +2180,14 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
+    fun updateTargetSsid(ssid: String) {
+        _uiState.update { it.copy(openAuthAssocTargetSsid = ssid) }
+    }
+
     fun runOpenAuthAssoc() {
         val currentState = _uiState.value
+        val targetSsid = currentState.openAuthAssocTargetSsid
+        val trimmedTarget = targetSsid.trim()
         if (currentState.isRunningOpenAuthAssoc ||
             currentState.isRunningActiveScan ||
             currentState.isRunningPassiveScan ||
@@ -2208,7 +2214,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             appendStepSummary(
                 step = 14,
                 passed = false,
-                keyLine2 = "Target=${Mt7601uMgmtFrames.TARGET_SSID} | Found=false",
+                keyLine2 = "Target=$trimmedTarget | Found=false",
                 keyLine3 = "Auth=N/A | Assoc=N/A | Firmware not running",
                 statusLine4 = "MAC_SYS_CTRL=N/A | BBP_R0=N/A",
                 errorCode = "COM_REG0_NOT_1",
@@ -2219,7 +2225,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         val manager = usbManager
         if (manager == null) {
             failSwitch("UsbManager unavailable", null)
-            appendStepSummary(14, false, "Target=${Mt7601uMgmtFrames.TARGET_SSID} | Found=false", "UsbManager unavailable", "MAC_SYS_CTRL=N/A | BBP_R0=N/A", "NO_USB_MANAGER")
+            appendStepSummary(14, false, "Target=$trimmedTarget | Found=false", "UsbManager unavailable", "MAC_SYS_CTRL=N/A | BBP_R0=N/A", "NO_USB_MANAGER")
             return
         }
 
@@ -2229,7 +2235,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 "148F:7601 not connected",
                 "Plug in or switch the dongle first, then run Steps 3-11 before Step 14.",
             )
-            appendStepSummary(14, false, "Target=${Mt7601uMgmtFrames.TARGET_SSID} | Found=false", "148F:7601 not connected", "MAC_SYS_CTRL=N/A | BBP_R0=N/A", "DEVICE_NOT_FOUND")
+            appendStepSummary(14, false, "Target=$trimmedTarget | Found=false", "148F:7601 not connected", "MAC_SYS_CTRL=N/A | BBP_R0=N/A", "DEVICE_NOT_FOUND")
             return
         }
 
@@ -2246,13 +2252,13 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             it.copy(
                 isRunningOpenAuthAssoc = true,
                 openAuthAssocRestoreFailed = false,
-                openAuthAssocStatusNote = "Running Step 14 Open Auth + Assoc with \"${Mt7601uMgmtFrames.TARGET_SSID}\" (no HT Caps, <10s)...",
+                openAuthAssocStatusNote = "Running Step 14 Open Auth + Assoc with \"$trimmedTarget\" (no HT Caps, <10s)...",
                 phase = SwitchPhase.RunningOpenAuthAssoc(summary),
             )
         }
         appendBothDirect(
             LogLevel.STEP,
-            "Step 14: Open Auth + Assoc with \"${Mt7601uMgmtFrames.TARGET_SSID}\" (scan ch 1,6,11; max 3 tries/frame; NO HT Caps; Deauth reason 3)",
+            "Step 14: Open Auth + Assoc with \"$trimmedTarget\" (scan ch 1,6,11; max 3 tries/frame; NO HT Caps; Deauth reason 3)",
             null,
         )
 
@@ -2264,6 +2270,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         manager = manager,
                         device = device,
                         eepromBytes = eepromBytes,
+                        targetSsid = targetSsid,
                         log = ::appendCompactDirect,
                         fullLog = ::appendFullOnly,
                         onMacRestoreCriticalError = { critMsg ->
@@ -6147,11 +6154,12 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 }
 
                 val summary14 = device14.toSummary(true)
+                val targetSsid14 = _uiState.value.openAuthAssocTargetSsid
                 _uiState.update {
                     it.copy(
                         isRunningOpenAuthAssoc = true,
                         openAuthAssocRestoreFailed = false,
-                        openAuthAssocStatusNote = "Running Step 14 Open Auth + Assoc with \"${Mt7601uMgmtFrames.TARGET_SSID}\"...",
+                        openAuthAssocStatusNote = "Running Step 14 Open Auth + Assoc with \"${targetSsid14.trim()}\"...",
                         phase = SwitchPhase.RunningOpenAuthAssoc(summary14),
                     )
                 }
@@ -6161,6 +6169,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         manager = manager,
                         device = device14,
                         eepromBytes = _uiState.value.mt7601uEepromResult?.rawBytes,
+                        targetSsid = targetSsid14,
                         log = ::appendCompactDirect,
                         fullLog = ::appendFullOnly,
                         onMacRestoreCriticalError = { critMsg ->

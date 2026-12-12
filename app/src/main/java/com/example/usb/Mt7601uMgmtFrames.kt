@@ -92,7 +92,13 @@ object Mt7601uMgmtFrames {
         val framesInUrb: Int,
         val candidates: List<ApCandidate>,
         val firstFrameSample64: String?,
+        val seenAps: List<ApCandidate> = candidates,
     )
+
+    fun isSsidMatch(beaconSsid: String, targetSsid: String): Boolean {
+        val normalizedTarget = targetSsid.trim()
+        return normalizedTarget.isNotEmpty() && beaconSsid.trim() == normalizedTarget
+    }
 
     data class TxStatDecoded(
         val raw: Int,
@@ -400,6 +406,7 @@ object Mt7601uMgmtFrames {
         var remaining = totalLen
         var frames = 0
         val matches = mutableListOf<ApCandidate>()
+        val seenAps = mutableListOf<ApCandidate>()
         var firstHex64: String? = null
 
         while (remaining >= Mt7601uPassiveScanner.MT_RX_MIN_SEG_LEN) {
@@ -457,7 +464,13 @@ object Mt7601uMgmtFrames {
                         targetSsid = targetSsid,
                         tunedChannel = tunedChannel,
                         rssiDbm = rssi,
-                    )?.let { matches += it }
+                        filterByTargetSsid = false,
+                    )?.let { ap ->
+                        seenAps += ap
+                        if (isSsidMatch(ap.ssid, targetSsid)) {
+                            matches += ap
+                        }
+                    }
                 }
             }
 
@@ -473,6 +486,7 @@ object Mt7601uMgmtFrames {
             framesInUrb = frames,
             candidates = matches,
             firstFrameSample64 = firstHex64,
+            seenAps = seenAps,
         )
     }
 
@@ -485,6 +499,7 @@ object Mt7601uMgmtFrames {
         targetSsid: String = TARGET_SSID,
         tunedChannel: Int,
         rssiDbm: Int,
+        filterByTargetSsid: Boolean = true,
     ): ApCandidate? {
         if (trueLen < 24 || mpduOffset + 24 > buffer.size) return null
         val fc = Mt7601uProtocol.decodeLe16(buffer, mpduOffset)
@@ -554,10 +569,11 @@ object Mt7601uMgmtFrames {
             iePos += ieLen
         }
 
-        if (ssid != targetSsid) return null
+        val resolvedSsid = ssid ?: return null
+        if (filterByTargetSsid && !isSsidMatch(resolvedSsid, targetSsid)) return null
 
         return ApCandidate(
-            ssid = ssid,
+            ssid = resolvedSsid,
             bssidBytes = bssidBytes,
             bssidString = bssidString,
             channel = dsChannel ?: tunedChannel,

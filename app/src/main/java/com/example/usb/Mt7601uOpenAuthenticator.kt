@@ -115,10 +115,12 @@ object Mt7601uOpenAuthenticator {
         manager: UsbManager,
         device: UsbDevice,
         eepromBytes: ByteArray?,
+        targetSsid: String = Mt7601uMgmtFrames.TARGET_SSID,
         log: (LogLevel, String, String?) -> Unit,
         fullLog: (LogLevel, String, String?) -> Unit = log,
         onMacRestoreCriticalError: ((String) -> Unit)? = null,
     ): OpenAuthAssocOutcome = withContext(Dispatchers.IO) {
+        val trimmedTargetSsid = targetSsid.trim()
         val tStartNs = System.nanoTime()
         val deadlineMs = System.currentTimeMillis() + MAX_STEP14_BUDGET_MS
 
@@ -153,6 +155,7 @@ object Mt7601uOpenAuthenticator {
 
         // Step 14 progress state
         var foundAp: Mt7601uMgmtFrames.ApCandidate? = null
+        val seenByKey = LinkedHashMap<String, Mt7601uSeenAp>()
         var authTries = 0
         var authStatusCode: Int? = null
         var assocTries = 0
@@ -182,7 +185,7 @@ object Mt7601uOpenAuthenticator {
 
         fun buildResult(headline: String, failed: Boolean, failureReason: String?): Mt7601uOpenAuthAssocResult {
             return Mt7601uOpenAuthAssocResult(
-                targetSsid = Mt7601uMgmtFrames.TARGET_SSID,
+                targetSsid = trimmedTargetSsid,
                 apFound = foundAp != null,
                 apBssid = foundAp?.bssidString,
                 apChannel = foundAp?.channel,
@@ -203,12 +206,13 @@ object Mt7601uOpenAuthenticator {
                 summaryHeadline = headline,
                 failed = failed,
                 failureReason = failureReason,
+                seenAps = seenByKey.values.sortedByDescending { it.rssiDbm },
             )
         }
 
         fun emitStep14Summary(passed: Boolean, errorCode: String) {
-            val apStr = foundAp?.let { "${it.ssid} (${it.bssidString} ch${it.channel} ${it.rssiDbm}dBm)" }
-                ?: "${Mt7601uMgmtFrames.TARGET_SSID}: NOT FOUND"
+            val apStr = foundAp?.let { "\"${it.ssid}\" (${it.bssidString} ch${it.channel} ${it.rssiDbm}dBm)" }
+                ?: "\"$trimmedTargetSsid\": NOT FOUND (seen=${seenByKey.size})"
             val authStr = authStatusCode?.toString() ?: "N/A"
             val assocStr = assocStatusCode?.toString() ?: "N/A"
             val aidStr = assocAid?.toString() ?: "N/A"
@@ -261,9 +265,19 @@ object Mt7601uOpenAuthenticator {
                 return@withContext OpenAuthAssocOutcome.FailFastError("EP_ORDER", err)
             }
 
+            if (trimmedTargetSsid.isEmpty()) {
+                val err = "Target SSID is empty"
+                emitStep14Summary(false, "EMPTY_TARGET_SSID")
+                return@withContext OpenAuthAssocOutcome.FailFastError(
+                    stage = "TARGET_SSID",
+                    detail = err,
+                    partialResult = buildResult("Auth+Assoc FAIL (EMPTY_TARGET_SSID)", true, err),
+                )
+            }
+
             emitBoth(
                 LogLevel.STEP,
-                "Step 14.1: Open Auth + Assoc -> \"${Mt7601uMgmtFrames.TARGET_SSID}\" (scan ch 1,6,11; no HT Caps; max 3 tries)",
+                "Step 14.1: Open Auth + Assoc -> \"$trimmedTargetSsid\" (scan ch 1,6,11; no HT Caps; max 3 tries)",
                 "EP_TX_VO=0x%02X | EP_RX=0x%02X | Budget=${MAX_STEP14_BUDGET_MS}ms".format(epTxMgmt.address, epRx.address),
             )
 
@@ -385,34 +399,56 @@ object Mt7601uOpenAuthenticator {
                             val parsed = Mt7601uMgmtFrames.parseBeaconOrProbeBufferForTargetAp(
                                 buffer = rxBuffer,
                                 length = ret,
-                                targetSsid = Mt7601uMgmtFrames.TARGET_SSID,
+                                targetSsid = trimmedTargetSsid,
                                 tunedChannel = ch,
                                 lnaGain = eeCalParams.lnaGain,
                                 rssiOffset0 = eeCalParams.rssiOffset0,
                             )
+                            for (ap in parsed.seenAps) {
+                                val key = "${ap.bssidString}|${ap.ssid}|${ap.channel}"
+                                val prev = seenByKey[key]
+                                if (prev == null || ap.rssiDbm > prev.rssiDbm) {
+                                    seenByKey[key] = Mt7601uSeenAp(
+                                        ssid = ap.ssid,
+                                        bssid = ap.bssidString,
+                                        channel = ap.channel,
+                                        rssiDbm = ap.rssiDbm,
+                                    )
+                                }
+                            }
                             if (parsed.candidates.isNotEmpty()) {
                                 matchedCandidates += parsed.candidates
-                                break
                             }
                         } else if (ret < 0) {
                             delay(2L)
                         }
                     }
-                    if (matchedCandidates.isNotEmpty()) break
                 }
 
                 val targetAp = matchedCandidates.maxByOrNull { it.rssiDbm }
                 if (targetAp == null) {
+                    val seenList = seenByKey.values.sortedByDescending { it.rssiDbm }
+                    val seenDetail = if (seenList.isEmpty()) {
+                        "none"
+                    } else {
+                        seenList.joinToString("\n") { it.formattedQuotedLine() }
+                    }
+                    emitBoth(LogLevel.INFO, "Step 14 seen APs (${seenList.size})", seenDetail)
+                    val inlineSeen = if (seenList.isEmpty()) {
+                        "none"
+                    } else {
+                        seenList.joinToString("; ") { it.formattedQuotedLine() }
+                    }
                     throw Step14FailFastException(
                         "AP_NOT_FOUND",
-                        "Target AP SSID \"${Mt7601uMgmtFrames.TARGET_SSID}\" not found on channels ${SCAN_CHANNELS.joinToString(",")}",
+                        "Target AP SSID \"$trimmedTargetSsid\" not found on channels ${SCAN_CHANNELS.joinToString(",")}; seen (${seenList.size}): $inlineSeen",
                         "AP_NOT_FOUND",
                     )
                 }
                 foundAp = targetAp
                 emitBoth(
                     LogLevel.SUCCESS,
-                    "Step 14.2: Found \"${targetAp.ssid}\" BSSID=${targetAp.bssidString} ch=${targetAp.channel} RSSI=${targetAp.rssiDbm}dBm cap=0x%04X".format(targetAp.capInfo),
+                    "Step 14.2: Found \"${targetAp.ssid}\" BSSID=${targetAp.bssidString} ch=${targetAp.channel} RSSI=${targetAp.rssiDbm}dBm cap=0x%04X (matches=${matchedCandidates.size})".format(targetAp.capInfo),
                     "shortPreamble=${targetAp.shortPreamble}, shortSlot=${targetAp.shortSlot}, privacy=${targetAp.privacyEnabled}, basicRates=0x%03X".format(targetAp.basicRatesMask),
                 )
 

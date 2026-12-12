@@ -8,10 +8,12 @@ import com.example.usb.Mt7601uOpenAuthAssocResult
 import com.example.usb.Mt7601uOpenAuthenticator
 import com.example.usb.Mt7601uPassiveScanner
 import com.example.usb.Mt7601uProtocol
+import com.example.usb.Mt7601uSeenAp
 import com.example.usb.Mt7601uTxStatEntry
 import com.example.usb.RunAllState
 import com.example.usb.StepLogFormatter
 import com.example.usb.StepRunStatus
+import com.example.usb.UsbSwitcherUiState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -298,5 +300,109 @@ class Mt7601uOpenAuthenticatorTest {
         assertTrue(summary.contains("Assoc status=0 AID=7"))
         assertTrue(summary.contains("TX_STAT:"))
         assertTrue(summary.contains("B0 00 00 00"))
+    }
+
+    @Test
+    fun `trimmed SSID matching accepts trailing space, stays case-sensitive, and preserves raw SSID`() {
+        assertTrue(Mt7601uMgmtFrames.isSsidMatch("Tawhid ", "Tawhid"))
+        assertTrue(Mt7601uMgmtFrames.isSsidMatch(" Tawhid", " Tawhid "))
+        assertFalse(Mt7601uMgmtFrames.isSsidMatch("tawhid ", "Tawhid"))
+        assertFalse(Mt7601uMgmtFrames.isSsidMatch("OtherNet", "Tawhid"))
+        assertFalse(Mt7601uMgmtFrames.isSsidMatch("Tawhid", "   "))
+        assertEquals("Tawhid", UsbSwitcherUiState().openAuthAssocTargetSsid)
+
+        val ssidBytes = "Tawhid ".toByteArray(Charsets.UTF_8)
+        val body = byteArrayOf(
+            0, 0, 0, 0, 0, 0, 0, 0,
+            0x64, 0x00,
+            0x21, 0x04,
+            0x00, ssidBytes.size.toByte(),
+        ) + ssidBytes + byteArrayOf(
+            0x01, 0x04, 0x82.toByte(), 0x84.toByte(), 0x8B.toByte(), 0x96.toByte(),
+            0x03, 0x01, 0x01,
+        )
+        val hdr = ByteArray(24)
+        hdr[0] = 0x80.toByte()
+        testApBssid.copyInto(hdr, destinationOffset = 10)
+        testApBssid.copyInto(hdr, destinationOffset = 16)
+        val seg1 = wrapRxSegment(hdr + body)
+
+        val otherBssid = byteArrayOf(0x11, 0x22, 0x33, 0x44, 0x55, 0x66)
+        val otherSsid = "Neighbor Net".toByteArray(Charsets.UTF_8)
+        val otherBody = byteArrayOf(
+            0, 0, 0, 0, 0, 0, 0, 0,
+            0x64, 0x00,
+            0x21, 0x04,
+            0x00, otherSsid.size.toByte(),
+        ) + otherSsid + byteArrayOf(
+            0x01, 0x04, 0x82.toByte(), 0x84.toByte(), 0x8B.toByte(), 0x96.toByte(),
+            0x03, 0x01, 0x06,
+        )
+        val hdr2 = ByteArray(24)
+        hdr2[0] = 0x80.toByte()
+        otherBssid.copyInto(hdr2, destinationOffset = 10)
+        otherBssid.copyInto(hdr2, destinationOffset = 16)
+        val seg2 = wrapRxSegment(hdr2 + otherBody)
+
+        val combined = seg1 + seg2
+        val parsed = Mt7601uMgmtFrames.parseBeaconOrProbeBufferForTargetAp(
+            buffer = combined,
+            length = combined.size,
+            targetSsid = " Tawhid  ",
+            tunedChannel = 1,
+            lnaGain = 0,
+            rssiOffset0 = 0,
+        )
+        assertEquals(2, parsed.framesInUrb)
+        assertEquals(2, parsed.seenAps.size)
+        assertEquals(1, parsed.candidates.size)
+        // Raw SSID with trailing space is preserved for Assoc Request IE
+        assertEquals("Tawhid ", parsed.candidates.first().ssid)
+    }
+
+    @Test
+    fun `buildCopySummaryText lists every seen SSID in quotes with BSSID, channel, and RSSI when AP not found`() {
+        val result = Mt7601uOpenAuthAssocResult(
+            targetSsid = "Tawhid",
+            apFound = false,
+            apBssid = null,
+            apChannel = null,
+            apRssiDbm = null,
+            apCapInfo = null,
+            authTries = 0,
+            authStatusCode = null,
+            assocTries = 0,
+            assocStatusCode = null,
+            assocAid = null,
+            deauthSent = false,
+            txStatEntries = emptyList(),
+            unexpectedResponseHex64 = null,
+            unexpectedResponseLabel = null,
+            macSysCtrlFinal = 0x00000000,
+            elapsedMs = 1100L,
+            bbpVersionByte = 0x76,
+            summaryHeadline = "Auth+Assoc FAIL (AP_NOT_FOUND)",
+            failed = true,
+            failureReason = "AP_NOT_FOUND",
+            seenAps = listOf(
+                Mt7601uSeenAp("Tawhid ", "70:4F:57:55:6E:88", 1, -46),
+                Mt7601uSeenAp("Cafe_WiFi", "AA:BB:CC:DD:EE:FF", 6, -68),
+            ),
+        )
+        val summary = StepLogFormatter.buildCopySummaryText(
+            logs = listOf(LogEntry(1L, "12:00:00", LogLevel.ERROR, "=== STEP 14 SUMMARY: FAIL ===", "Error: AP_NOT_FOUND")),
+            runAllState = RunAllState(
+                stepStatuses = List(14) { StepRunStatus.FAIL },
+                failedStep = 14,
+                failedStepName = "Open Auth + Assoc",
+                failedSummary5Lines = "=== STEP 14 SUMMARY: FAIL ===\nError: AP_NOT_FOUND",
+                completed = true,
+                allPassed = false,
+            ),
+            openAuthAssocResult = result,
+        )
+        assertTrue(summary.contains("Seen APs (2):"))
+        assertTrue(summary.contains("\"Tawhid \" | 70:4F:57:55:6E:88 | ch 1 | -46 dBm"))
+        assertTrue(summary.contains("\"Cafe_WiFi\" | AA:BB:CC:DD:EE:FF | ch 6 | -68 dBm"))
     }
 }

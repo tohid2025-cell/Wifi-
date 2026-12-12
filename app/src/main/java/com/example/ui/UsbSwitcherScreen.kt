@@ -164,6 +164,7 @@ fun UsbSwitcherScreen(
     onRunPassiveScan: () -> Unit,
     onRunActiveScan: () -> Unit,
     onRunOpenAuthAssoc: () -> Unit,
+    onUpdateTargetSsid: (String) -> Unit,
     onClearLogs: () -> Unit,
     onBuildCopySummaryLogs: () -> String,
     onBuildEssentialLogs: () -> String,
@@ -392,6 +393,7 @@ fun UsbSwitcherScreen(
                             onRunPassiveScan = onRunPassiveScan,
                             onRunActiveScan = onRunActiveScan,
                             onRunOpenAuthAssoc = onRunOpenAuthAssoc,
+                            onUpdateTargetSsid = onUpdateTargetSsid,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
                     }
@@ -468,6 +470,7 @@ fun UsbSwitcherScreen(
                             onRunPassiveScan = onRunPassiveScan,
                             onRunActiveScan = onRunActiveScan,
                             onRunOpenAuthAssoc = onRunOpenAuthAssoc,
+                            onUpdateTargetSsid = onUpdateTargetSsid,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
                     }
@@ -535,6 +538,7 @@ private fun ControlPaneContent(
     onRunPassiveScan: () -> Unit,
     onRunActiveScan: () -> Unit,
     onRunOpenAuthAssoc: () -> Unit,
+    onUpdateTargetSsid: (String) -> Unit,
     onDownloadUpdate: () -> Unit,
 ) {
     val isUsbBusy = state.runAllState.isRunning ||
@@ -694,6 +698,7 @@ private fun ControlPaneContent(
         state = state,
         isBusy = isUsbBusy || state.firmwareState.isUploading,
         onRunOpenAuthAssoc = onRunOpenAuthAssoc,
+        onUpdateTargetSsid = onUpdateTargetSsid,
     )
 
     AnimatedVisibility(visible = state.showAlternateComposer && state.targetWifiDevice == null) {
