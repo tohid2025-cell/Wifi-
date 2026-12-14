@@ -14,6 +14,7 @@ object Mt7601uWpa2Frames {
     const val WLAN_EID_SSID = 0
     const val WLAN_EID_SUPP_RATES = 1
     const val WLAN_EID_DS_PARAMS = 3
+    const val WLAN_EID_HT_CAP = 45
     const val WLAN_EID_RSN = 48
     const val WLAN_EID_EXT_SUPP_RATES = 50
 
@@ -126,6 +127,7 @@ object Mt7601uWpa2Frames {
         val supportedRates: ByteArray,
         val extendedRates: ByteArray,
         val rsnInfo: RsnInfo?,
+        val apSupportsHt: Boolean = false,
     ) {
         val privacyEnabled: Boolean get() = (capInfo and Mt7601uMgmtFrames.WLAN_CAPABILITY_PRIVACY) != 0
         val shortPreamble: Boolean get() = (capInfo and Mt7601uMgmtFrames.WLAN_CAPABILITY_SHORT_PREAMBLE) != 0
@@ -144,7 +146,8 @@ object Mt7601uWpa2Frames {
                 basicRatesMask == other.basicRatesMask &&
                 supportedRates.contentEquals(other.supportedRates) &&
                 extendedRates.contentEquals(other.extendedRates) &&
-                rsnInfo == other.rsnInfo
+                rsnInfo == other.rsnInfo &&
+                apSupportsHt == other.apSupportsHt
         }
 
         override fun hashCode(): Int {
@@ -159,6 +162,7 @@ object Mt7601uWpa2Frames {
             r = 31 * r + supportedRates.contentHashCode()
             r = 31 * r + extendedRates.contentHashCode()
             r = 31 * r + (rsnInfo?.hashCode() ?: 0)
+            r = 31 * r + apSupportsHt.hashCode()
             return r
         }
     }
@@ -398,13 +402,33 @@ object Mt7601uWpa2Frames {
     }
 
     /**
+     * Builds a 28-byte IEEE 802.11n HT Capabilities IE (Tag 45, 26B body) for 1x1 20 MHz STA
+     * matching reference/linux-mt7601u/init.c (mcs.rx_mask[0] = 0xFF for MCS 0..7).
+     */
+    fun buildStaHtCapabilitiesIe20Mhz(shortGi20: Boolean = false): ByteArray {
+        val ie = ByteArray(28)
+        ie[0] = WLAN_EID_HT_CAP.toByte()
+        ie[1] = 26
+        // HT Cap Info: SMPS disabled (0x000C) | optional SGI-20 (0x0020) | RX STBC 1-stream (0x0100)
+        val htCapInfo = 0x010C or (if (shortGi20) 0x0020 else 0)
+        writeLe16(ie, 2, htCapInfo)
+        // A-MPDU Parameters: Max Rx Factor = 64K (3), Min MPDU Start Spacing = 2 us (4) -> 0x13
+        ie[4] = 0x13
+        // Supported MCS Set (16 bytes at offset 5..20): rx_mask[0] = 0xFF (MCS 0..7)
+        ie[5] = 0xFF.toByte()
+        // tx_params byte at MCS offset 12 (ie[17]): TX MCS set defined (0x01)
+        ie[17] = 0x01
+        return ie
+    }
+
+    /**
      * Builds WPA2-PSK (RSN) Association Request MPDU:
      *   - CapInfo: ESS=1 | Privacy=1 | optional AP short preamble / short slot
      *   - Tag 0: Exact raw SSID bytes (preserves trailing spaces!)
      *   - Tag 1: Supported Rates IE
      *   - Tag 50 (optional): Extended Supported Rates IE
      *   - Tag 48: Canonical 22B RSN IE
-     *   - Explicitly NO HT Capabilities IE (45).
+     *   - Tag 45 (optional): HT Capabilities IE when Phase 2 HT rates toggle is enabled
      */
     fun buildWpa2AssocRequestMpdu(
         apBssid: ByteArray,
@@ -415,10 +439,16 @@ object Mt7601uWpa2Frames {
         supportedRates: ByteArray = byteArrayOf(),
         extendedRates: ByteArray = byteArrayOf(),
         rsnIe: ByteArray,
+        htCapabilitiesIe: ByteArray? = null,
     ): ByteArray {
         require(apBssid.size == 6) { "apBssid must be 6 bytes" }
         require(chipMac.size == 6) { "chipMac must be 6 bytes" }
         require(rsnIe.size >= 2 && rsnIe[0].toInt() == WLAN_EID_RSN) { "Invalid RSN IE" }
+        if (htCapabilitiesIe != null) {
+            require(htCapabilitiesIe.size == 28 && htCapabilitiesIe[0].toInt() == WLAN_EID_HT_CAP) {
+                "Invalid HT Capabilities IE"
+            }
+        }
 
         val ssidBytes = if (ssidRawBytes.size > 32) ssidRawBytes.copyOf(32) else ssidRawBytes
         val suppRates = if (supportedRates.isNotEmpty()) {
@@ -428,8 +458,9 @@ object Mt7601uWpa2Frames {
         }
         val extRates = extendedRates.copyOf(minOf(extendedRates.size, 16))
         val extIeSize = if (extRates.isNotEmpty()) 2 + extRates.size else 0
+        val htIeSize = htCapabilitiesIe?.size ?: 0
 
-        val totalLen = 24 + 4 + (2 + ssidBytes.size) + (2 + suppRates.size) + extIeSize + rsnIe.size
+        val totalLen = 24 + 4 + (2 + ssidBytes.size) + (2 + suppRates.size) + extIeSize + rsnIe.size + htIeSize
         val mpdu = ByteArray(totalLen)
 
         // Frame Control: Mgmt / Association Request (0x0000)
@@ -469,6 +500,10 @@ object Mt7601uWpa2Frames {
         }
 
         rsnIe.copyInto(mpdu, destinationOffset = pos)
+        pos += rsnIe.size
+        if (htCapabilitiesIe != null) {
+            htCapabilitiesIe.copyInto(mpdu, destinationOffset = pos)
+        }
         return mpdu
     }
 
@@ -602,6 +637,7 @@ object Mt7601uWpa2Frames {
         var suppRates = byteArrayOf()
         var extRates = byteArrayOf()
         var rsnInfo: RsnInfo? = null
+        var hasHtCap = false
 
         while (iePos + 2 <= ieEnd) {
             val tag = buffer[iePos].toInt() and 0xFF
@@ -635,6 +671,11 @@ object Mt7601uWpa2Frames {
                         if (ch in 1..14) dsChannel = ch
                     }
                 }
+                WLAN_EID_HT_CAP -> {
+                    if (ieLen >= 26) {
+                        hasHtCap = true
+                    }
+                }
                 WLAN_EID_RSN -> {
                     if (rsnInfo == null) {
                         rsnInfo = parseRsnIeBody(buffer.copyOfRange(iePos, iePos + ieLen))
@@ -665,6 +706,7 @@ object Mt7601uWpa2Frames {
             supportedRates = suppRates,
             extendedRates = extRates,
             rsnInfo = rsnInfo,
+            apSupportsHt = hasHtCap,
         )
     }
 

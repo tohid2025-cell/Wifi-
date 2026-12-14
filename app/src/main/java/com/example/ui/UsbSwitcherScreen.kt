@@ -3,6 +3,7 @@ package com.example.ui
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -13,6 +14,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -76,6 +78,11 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarDefaults
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -92,8 +99,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -117,21 +129,32 @@ import com.example.usb.LogLevel
 import com.example.usb.Mt7601uProbeResult
 import com.example.usb.Mt7601uProtocol
 import com.example.usb.RunAllState
+import com.example.usb.ScannedWifiNetwork
 import com.example.usb.ScsiBotProtocol
+import com.example.usb.SessionConnectionState
 import com.example.usb.StepRunStatus
 import com.example.usb.SwitchMessagePreset
 import com.example.usb.SwitchPhase
 import com.example.usb.UsbDeviceSummary
 import com.example.usb.UsbSwitcherUiState
 import com.example.usb.UsbTargetConstants
+import com.example.usb.VpnBridgeState
 import java.util.Locale
 import kotlinx.coroutines.launch
+
+private enum class AppDestination {
+    SWITCHER,
+    DONGLE_INFO,
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun UsbSwitcherScreen(
     state: UsbSwitcherUiState,
     onRefreshDevices: () -> Unit,
+    onRetryDongleLookup: (String) -> Unit,
+    onDeleteHistoryItem: (String) -> Unit,
+    onClearHistory: () -> Unit,
     onRunAll: () -> Unit,
     onStartStandardSwitch: () -> Unit,
     onInspectMt7601u: () -> Unit,
@@ -168,6 +191,24 @@ fun UsbSwitcherScreen(
     onRunWpa2CryptoSelfTest: () -> Unit,
     onRunWpa2Handshake: () -> Unit,
     onUpdateWpa2Passphrase: (String) -> Unit,
+    onRunWpa2Complete: () -> Unit,
+    onUpdateWpa2RouterIp: (String) -> Unit,
+    onUpdateWpa2ClientIp: (String) -> Unit,
+    onRunDhcpDiscover: () -> Unit,
+    onRunDhcpPing: () -> Unit,
+    onConnectSession: () -> Unit,
+    onDisconnectSession: () -> Unit,
+    onStartVpn: () -> Unit,
+    onStopVpn: () -> Unit,
+    onSetSavePassphraseEncrypted: (Boolean) -> Unit,
+    onScanWifi: () -> Unit,
+    onSelectScannedNetwork: (ScannedWifiNetwork) -> Unit,
+    onOpenPasswordPrompt: () -> Unit,
+    onDismissPasswordPrompt: () -> Unit,
+    onSubmitPasswordPrompt: (String, String, Boolean, Boolean) -> Unit,
+    onQuickConnectAll: () -> Unit,
+    onQuickDisconnectAll: () -> Unit,
+    onReportQuickConnectFailure: (String) -> Unit,
     onClearLogs: () -> Unit,
     onBuildCopySummaryLogs: () -> String,
     onBuildEssentialLogs: () -> String,
@@ -241,6 +282,28 @@ fun UsbSwitcherScreen(
         }
     }
 
+    var activeDestination by rememberSaveable { mutableStateOf(AppDestination.SWITCHER) }
+    var showHiddenDebugSpeed by rememberSaveable { mutableStateOf(false) }
+    var titleTapCount by remember { mutableIntStateOf(0) }
+    var lastTitleTapMs by remember { mutableLongStateOf(0L) }
+    val titleTapInteraction = remember { MutableInteractionSource() }
+
+    BackHandler(enabled = !showHiddenDebugSpeed && activeDestination == AppDestination.DONGLE_INFO) {
+        activeDestination = AppDestination.SWITCHER
+    }
+
+    val copyUsbIdWithNotice: (String) -> Unit = { usbId ->
+        clipboard.setText(AnnotatedString(usbId))
+        scope.launch {
+            snackbarHostState.showSnackbar("Copied USB ID: $usbId")
+        }
+    }
+
+    if (showHiddenDebugSpeed) {
+        DebugSpeedScreen(
+            onClose = { showHiddenDebugSpeed = false },
+        )
+    } else {
     if (state.updateState.showUpdateDialog) {
         GitHubUpdateDialog(
             updateState = state.updateState,
@@ -251,17 +314,79 @@ fun UsbSwitcherScreen(
         )
     }
 
-    Scaffold(
-        modifier = Modifier.fillMaxSize(),
-        contentWindowInsets = WindowInsets.safeDrawing,
-        containerColor = MaterialTheme.colorScheme.background,
-        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val isWide = maxWidth >= 760.dp
+
+        Scaffold(
+            modifier = Modifier.fillMaxSize(),
+            contentWindowInsets = WindowInsets.safeDrawing,
+            containerColor = MaterialTheme.colorScheme.background,
+            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+            bottomBar = {
+                if (!isWide) {
+                    NavigationBar(
+                        windowInsets = NavigationBarDefaults.windowInsets,
+                    ) {
+                        NavigationBarItem(
+                            selected = activeDestination == AppDestination.SWITCHER,
+                            onClick = { activeDestination = AppDestination.SWITCHER },
+                            icon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Wifi,
+                                    contentDescription = stringResource(R.string.nav_switcher_vpn),
+                                )
+                            },
+                            label = { Text(stringResource(R.string.nav_switcher_vpn)) },
+                            modifier = Modifier.testTag("nav_switcher_tab"),
+                        )
+                        NavigationBarItem(
+                            selected = activeDestination == AppDestination.DONGLE_INFO,
+                            onClick = {
+                                activeDestination = AppDestination.DONGLE_INFO
+                                onRefreshDevices()
+                            },
+                            icon = {
+                                BadgedBox(
+                                    badge = {
+                                        if (state.connectedDevices.isNotEmpty()) {
+                                            Badge {
+                                                Text("${state.connectedDevices.size}")
+                                            }
+                                        }
+                                    },
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Memory,
+                                        contentDescription = stringResource(R.string.nav_dongle_info),
+                                    )
+                                }
+                            },
+                            label = { Text(stringResource(R.string.nav_dongle_info)) },
+                            modifier = Modifier.testTag("nav_dongle_info_tab"),
+                        )
+                    }
+                }
+            },
         topBar = {
             TopAppBar(
                 title = {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier
+                            .clickable(
+                                interactionSource = titleTapInteraction,
+                                indication = null,
+                            ) {
+                                val now = System.currentTimeMillis()
+                                titleTapCount = if (now - lastTitleTapMs > 1200L) 1 else titleTapCount + 1
+                                lastTitleTapMs = now
+                                if (titleTapCount >= 5) {
+                                    titleTapCount = 0
+                                    showHiddenDebugSpeed = true
+                                }
+                            }
+                            .testTag("top_bar_title_area"),
                     ) {
                         Surface(
                             shape = RoundedCornerShape(10.dp),
@@ -341,20 +466,73 @@ fun UsbSwitcherScreen(
             )
         },
     ) { innerPadding ->
-        BoxWithConstraints(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
-        ) {
-            val isWide = maxWidth >= 760.dp
-
             if (isWide) {
                 Row(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        .padding(innerPadding),
                 ) {
+                    NavigationRail {
+                        NavigationRailItem(
+                            selected = activeDestination == AppDestination.SWITCHER,
+                            onClick = { activeDestination = AppDestination.SWITCHER },
+                            icon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Wifi,
+                                    contentDescription = stringResource(R.string.nav_switcher_vpn),
+                                )
+                            },
+                            label = { Text(stringResource(R.string.nav_switcher_vpn)) },
+                            modifier = Modifier.testTag("rail_switcher_tab"),
+                        )
+                        NavigationRailItem(
+                            selected = activeDestination == AppDestination.DONGLE_INFO,
+                            onClick = {
+                                activeDestination = AppDestination.DONGLE_INFO
+                                onRefreshDevices()
+                            },
+                            icon = {
+                                BadgedBox(
+                                    badge = {
+                                        if (state.connectedDevices.isNotEmpty()) {
+                                            Badge {
+                                                Text("${state.connectedDevices.size}")
+                                            }
+                                        }
+                                    },
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Memory,
+                                        contentDescription = stringResource(R.string.nav_dongle_info),
+                                    )
+                                }
+                            },
+                            label = { Text(stringResource(R.string.nav_dongle_info)) },
+                            modifier = Modifier.testTag("rail_dongle_info_tab"),
+                        )
+                    }
+
+                    if (activeDestination == AppDestination.DONGLE_INFO) {
+                        DongleInfoScreen(
+                            state = state,
+                            onRefreshDevices = onRefreshDevices,
+                            onRetryOnlineLookup = onRetryDongleLookup,
+                            onCopyVidPid = copyUsbIdWithNotice,
+                            onCopyReport = copyToClipboardWithNotice,
+                            onDeleteHistoryItem = onDeleteHistoryItem,
+                            onClearHistory = onClearHistory,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
+                        )
+                    } else {
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        ) {
                     Column(
                         modifier = Modifier
                             .weight(0.46f)
@@ -400,6 +578,24 @@ fun UsbSwitcherScreen(
                             onRunWpa2CryptoSelfTest = onRunWpa2CryptoSelfTest,
                             onRunWpa2Handshake = onRunWpa2Handshake,
                             onUpdateWpa2Passphrase = onUpdateWpa2Passphrase,
+                            onRunWpa2Complete = onRunWpa2Complete,
+                            onUpdateWpa2RouterIp = onUpdateWpa2RouterIp,
+                            onUpdateWpa2ClientIp = onUpdateWpa2ClientIp,
+                            onRunDhcpDiscover = onRunDhcpDiscover,
+                            onRunDhcpPing = onRunDhcpPing,
+                            onConnectSession = onConnectSession,
+                            onDisconnectSession = onDisconnectSession,
+                            onStartVpn = onStartVpn,
+                            onStopVpn = onStopVpn,
+                            onSetSavePassphraseEncrypted = onSetSavePassphraseEncrypted,
+                            onScanWifi = onScanWifi,
+                            onSelectScannedNetwork = onSelectScannedNetwork,
+                            onOpenPasswordPrompt = onOpenPasswordPrompt,
+                            onDismissPasswordPrompt = onDismissPasswordPrompt,
+                            onSubmitPasswordPrompt = onSubmitPasswordPrompt,
+                            onQuickConnectAll = onQuickConnectAll,
+                            onQuickDisconnectAll = onQuickDisconnectAll,
+                            onReportQuickConnectFailure = onReportQuickConnectFailure,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
                     }
@@ -425,16 +621,36 @@ fun UsbSwitcherScreen(
                             .weight(0.54f)
                             .fillMaxHeight(),
                     )
+                        }
+                    }
                 }
+            } else if (activeDestination == AppDestination.DONGLE_INFO) {
+                DongleInfoScreen(
+                    state = state,
+                    onRefreshDevices = onRefreshDevices,
+                    onRetryOnlineLookup = onRetryDongleLookup,
+                    onCopyVidPid = copyUsbIdWithNotice,
+                    onCopyReport = copyToClipboardWithNotice,
+                    onDeleteHistoryItem = onDeleteHistoryItem,
+                    onClearHistory = onClearHistory,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding),
+                )
             } else {
                 Column(
                     modifier = Modifier
-                        .widthIn(max = 640.dp)
-                        .align(Alignment.TopCenter)
                         .fillMaxSize()
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                        .padding(innerPadding),
                 ) {
+                    Column(
+                        modifier = Modifier
+                            .widthIn(max = 640.dp)
+                            .align(Alignment.CenterHorizontally)
+                            .fillMaxSize()
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -480,6 +696,24 @@ fun UsbSwitcherScreen(
                             onRunWpa2CryptoSelfTest = onRunWpa2CryptoSelfTest,
                             onRunWpa2Handshake = onRunWpa2Handshake,
                             onUpdateWpa2Passphrase = onUpdateWpa2Passphrase,
+                            onRunWpa2Complete = onRunWpa2Complete,
+                            onUpdateWpa2RouterIp = onUpdateWpa2RouterIp,
+                            onUpdateWpa2ClientIp = onUpdateWpa2ClientIp,
+                            onRunDhcpDiscover = onRunDhcpDiscover,
+                            onRunDhcpPing = onRunDhcpPing,
+                            onConnectSession = onConnectSession,
+                            onDisconnectSession = onDisconnectSession,
+                            onStartVpn = onStartVpn,
+                            onStopVpn = onStopVpn,
+                            onSetSavePassphraseEncrypted = onSetSavePassphraseEncrypted,
+                            onScanWifi = onScanWifi,
+                            onSelectScannedNetwork = onSelectScannedNetwork,
+                            onOpenPasswordPrompt = onOpenPasswordPrompt,
+                            onDismissPasswordPrompt = onDismissPasswordPrompt,
+                            onSubmitPasswordPrompt = onSubmitPasswordPrompt,
+                            onQuickConnectAll = onQuickConnectAll,
+                            onQuickDisconnectAll = onQuickDisconnectAll,
+                            onReportQuickConnectFailure = onReportQuickConnectFailure,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
                     }
@@ -506,9 +740,11 @@ fun UsbSwitcherScreen(
                             .weight(1f)
                             .heightIn(min = 200.dp),
                     )
+                    }
                 }
             }
         }
+    }
     }
 }
 
@@ -551,9 +787,27 @@ private fun ControlPaneContent(
     onRunWpa2CryptoSelfTest: () -> Unit,
     onRunWpa2Handshake: () -> Unit,
     onUpdateWpa2Passphrase: (String) -> Unit,
+    onRunWpa2Complete: () -> Unit,
+    onUpdateWpa2RouterIp: (String) -> Unit,
+    onUpdateWpa2ClientIp: (String) -> Unit,
+    onRunDhcpDiscover: () -> Unit,
+    onRunDhcpPing: () -> Unit,
+    onConnectSession: () -> Unit,
+    onDisconnectSession: () -> Unit,
+    onStartVpn: () -> Unit,
+    onStopVpn: () -> Unit,
+    onSetSavePassphraseEncrypted: (Boolean) -> Unit,
+    onScanWifi: () -> Unit,
+    onSelectScannedNetwork: (ScannedWifiNetwork) -> Unit,
+    onOpenPasswordPrompt: () -> Unit,
+    onDismissPasswordPrompt: () -> Unit,
+    onSubmitPasswordPrompt: (String, String, Boolean, Boolean) -> Unit,
+    onQuickConnectAll: () -> Unit,
+    onQuickDisconnectAll: () -> Unit,
+    onReportQuickConnectFailure: (String) -> Unit,
     onDownloadUpdate: () -> Unit,
 ) {
-    val isUsbBusy = state.runAllState.isRunning ||
+    val isBaseOtherUsbBusy = state.runAllState.isRunning ||
         state.phase is SwitchPhase.UploadingFirmware ||
         state.phase is SwitchPhase.InspectingMt7601u ||
         state.phase is SwitchPhase.RequestingPermission ||
@@ -570,6 +824,9 @@ private fun ControlPaneContent(
         state.phase is SwitchPhase.ScanningActive ||
         state.phase is SwitchPhase.RunningOpenAuthAssoc ||
         state.phase is SwitchPhase.RunningWpa2Handshake ||
+        state.phase is SwitchPhase.RunningWpa2Complete ||
+        state.phase is SwitchPhase.RunningDhcpDiscover ||
+        state.phase is SwitchPhase.RunningDhcpPing ||
         state.isReadingEeprom ||
         state.isTestingMcu ||
         state.isInitializingMac ||
@@ -582,8 +839,18 @@ private fun ControlPaneContent(
         state.isRunningActiveScan ||
         state.isRunningOpenAuthAssoc ||
         state.isRunningWpa2Handshake ||
+        state.isRunningWpa2Complete ||
+        state.isRunningDhcpDiscover ||
+        state.isRunningDhcpPing ||
         state.firmwareState.isDownloading ||
         state.firmwareState.isUploading
+
+    val isOtherUsbBusy = isBaseOtherUsbBusy || state.isQuickScanOrConnectRunning
+
+    val isUsbBusy = isOtherUsbBusy ||
+        state.sessionSnapshot.state != SessionConnectionState.IDLE ||
+        state.phase is SwitchPhase.SessionConnecting ||
+        state.phase is SwitchPhase.SessionConnected
 
     if (state.updateState.updateAvailable) {
         UpdateAvailableBanner(
@@ -606,6 +873,22 @@ private fun ControlPaneContent(
             )
         }
     }
+
+    Mt7601uQuickConnectCard(
+        state = state,
+        isOtherUsbBusy = isBaseOtherUsbBusy,
+        onScanWifi = onScanWifi,
+        onSelectNetwork = onSelectScannedNetwork,
+        onOpenPasswordPrompt = onOpenPasswordPrompt,
+        onDismissPasswordPrompt = onDismissPasswordPrompt,
+        onSubmitPasswordPrompt = onSubmitPasswordPrompt,
+        onUpdateTargetSsid = onUpdateTargetSsid,
+        onUpdateWpa2Passphrase = onUpdateWpa2Passphrase,
+        onSetSavePassphraseEncrypted = onSetSavePassphraseEncrypted,
+        onConnectAll = onQuickConnectAll,
+        onDisconnectAll = onQuickDisconnectAll,
+        onReportFailure = onReportQuickConnectFailure,
+    )
 
     RunAllControlAndSummaryCard(
         runAllState = state.runAllState,
@@ -728,6 +1011,48 @@ private fun ControlPaneContent(
         onUpdateWpa2Passphrase = onUpdateWpa2Passphrase,
     )
 
+    Mt7601uWpa2CompleteCard(
+        state = state,
+        isBusy = isUsbBusy || state.firmwareState.isUploading,
+        onRunWpa2Complete = onRunWpa2Complete,
+        onUpdateTargetSsid = onUpdateTargetSsid,
+        onUpdateWpa2Passphrase = onUpdateWpa2Passphrase,
+        onUpdateWpa2RouterIp = onUpdateWpa2RouterIp,
+        onUpdateWpa2ClientIp = onUpdateWpa2ClientIp,
+    )
+
+    Mt7601uDhcpCard(
+        state = state,
+        isBusy = isUsbBusy || state.firmwareState.isUploading,
+        onRunDhcpDiscover = onRunDhcpDiscover,
+        onUpdateTargetSsid = onUpdateTargetSsid,
+        onUpdateWpa2Passphrase = onUpdateWpa2Passphrase,
+    )
+
+    Mt7601uDhcpPingCard(
+        state = state,
+        isBusy = isUsbBusy || state.firmwareState.isUploading,
+        onRunDhcpPing = onRunDhcpPing,
+        onUpdateTargetSsid = onUpdateTargetSsid,
+        onUpdateWpa2Passphrase = onUpdateWpa2Passphrase,
+    )
+
+    Mt7601uSessionCard(
+        state = state,
+        isOtherUsbBusy = isOtherUsbBusy,
+        onConnectSession = onConnectSession,
+        onDisconnectSession = onDisconnectSession,
+        onUpdateTargetSsid = onUpdateTargetSsid,
+        onUpdateWpa2Passphrase = onUpdateWpa2Passphrase,
+        onSetSavePassphraseEncrypted = onSetSavePassphraseEncrypted,
+    )
+
+    Mt7601uVpnCard(
+        state = state,
+        onStartVpn = onStartVpn,
+        onStopVpn = onStopVpn,
+    )
+
     AnimatedVisibility(visible = state.showAlternateComposer && state.targetWifiDevice == null) {
         AlternateMessageComposer(
             state = state,
@@ -814,11 +1139,22 @@ private fun DeviceStatusCard(state: UsbSwitcherUiState) {
         state.phase is SwitchPhase.RunningRxdcCal ||
         state.phase is SwitchPhase.ScanningPassive ||
         state.phase is SwitchPhase.ScanningActive ||
-        state.phase is SwitchPhase.RunningOpenAuthAssoc
+        state.phase is SwitchPhase.RunningOpenAuthAssoc ||
+        state.phase is SwitchPhase.RunningWpa2Handshake ||
+        state.phase is SwitchPhase.RunningWpa2Complete ||
+        state.phase is SwitchPhase.RunningDhcpDiscover ||
+        state.phase is SwitchPhase.RunningDhcpPing ||
+        state.phase is SwitchPhase.SessionConnecting ||
+        state.sessionSnapshot.state == SessionConnectionState.CONNECTING ||
+        state.sessionSnapshot.state == SessionConnectionState.RECONNECTING ||
+        state.sessionSnapshot.state == SessionConnectionState.DISCONNECTING ||
+        state.vpnSnapshot.state == VpnBridgeState.STARTING ||
+        state.vpnSnapshot.state == VpnBridgeState.STOPPING
 
     val accentColor by animateColorAsState(
         targetValue = when {
-            state.phase is SwitchPhase.Failed -> MaterialTheme.colorScheme.error
+            state.phase is SwitchPhase.Failed || state.vpnSnapshot.state == VpnBridgeState.FAIL_CLOSED ->
+                MaterialTheme.colorScheme.error
             wifiDevice != null -> MaterialTheme.colorScheme.tertiary
             massDevice != null -> MaterialTheme.colorScheme.secondary
             else -> MaterialTheme.colorScheme.outline
@@ -856,6 +1192,27 @@ private fun DeviceStatusCard(state: UsbSwitcherUiState) {
                     )
                     Text(
                         text = when {
+                            state.vpnSnapshot.state == VpnBridgeState.STOPPING ->
+                                "Stopping Step 17b VPN & Session..."
+                            state.vpnSnapshot.state == VpnBridgeState.FAIL_CLOSED ->
+                                "VPN Fail-Closed (17a Down · Dropping TX)"
+                            state.vpnSnapshot.state == VpnBridgeState.ACTIVE ->
+                                "VPN Active (${state.vpnSnapshot.tunAddress ?: "TUN"} · TX=${state.vpnSnapshot.txPackets}p RX=${state.vpnSnapshot.rxPackets}p)"
+                            state.vpnSnapshot.state == VpnBridgeState.STARTING ->
+                                "Starting Step 17b VPN..."
+                            state.phase is SwitchPhase.VpnCompleted -> state.phase.result.summaryHeadline
+                            state.sessionSnapshot.state == SessionConnectionState.DISCONNECTING ->
+                                "Disconnecting Step 17a Session..."
+                            state.sessionSnapshot.state == SessionConnectionState.CONNECTED ->
+                                "Session Connected (${state.sessionSnapshot.leasedIp ?: "DHCP"}, ${state.sessionSnapshot.currentTxRateMbps ?: 54} Mbps)"
+                            state.sessionSnapshot.state == SessionConnectionState.CONNECTING ||
+                                state.sessionSnapshot.state == SessionConnectionState.RECONNECTING ->
+                                "Connecting Step 17a Session..."
+                            state.phase is SwitchPhase.SessionCompleted -> state.phase.result.summaryHeadline
+                            state.phase is SwitchPhase.RunningDhcpPing -> "Running DHCP Lease + Ping (Step 16b+16c)..."
+                            state.phase is SwitchPhase.DhcpPingCompleted -> state.phase.result.summaryHeadline
+                            state.phase is SwitchPhase.RunningDhcpDiscover -> "Running DHCP Discover / Offer (Step 16a)..."
+                            state.phase is SwitchPhase.DhcpDiscoverCompleted -> state.phase.result.summaryHeadline
                             state.phase is SwitchPhase.RunningOpenAuthAssoc -> "Open Auth + Assoc with \"Tawhid\" (Step 14)..."
                             state.phase is SwitchPhase.OpenAuthAssocCompleted -> state.phase.result.summaryHeadline
                             state.phase is SwitchPhase.ScanningActive -> "Active Scanning (Step 13, 1 probe/ch)..."
@@ -2532,7 +2889,13 @@ private fun RunAllControlAndSummaryCard(
                         color = MaterialTheme.colorScheme.onPrimary,
                     )
                     Spacer(Modifier.width(10.dp))
-                    val stepText = if (runAllState.currentStep == 15) "15b" else "${runAllState.currentStep ?: 1}/14"
+                    val stepText = when (runAllState.currentStep) {
+                        15 -> "15b"
+                        16 -> "15c"
+                        17 -> "16a"
+                        18 -> "16b+16c"
+                        else -> "${runAllState.currentStep ?: 1}/14"
+                    }
                     Text(
                         text = "Running Step $stepText...",
                         style = MaterialTheme.typography.labelLarge,
@@ -2552,7 +2915,7 @@ private fun RunAllControlAndSummaryCard(
             }
 
             Text(
-                text = "Offline RUN ALL · Skip vendor_reset ON · FW chunk 4096 B · Step 12 RX-only, Step 13 active probe (1/ch), Step 14 Open Auth+Assoc, Step 15b WPA2 (if passphrase entered)",
+                text = "Offline RUN ALL · Skip vendor_reset ON · FW chunk 4096 B · Step 12 RX-only, Step 13 active probe (1/ch), Step 14 Open Auth+Assoc, Steps 15b/15c/16a/16b+16c WPA2 + ARP + DHCP + Ping (if passphrase entered)",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -2594,16 +2957,32 @@ private fun RunAllControlAndSummaryCard(
                         ) {
                             Text(
                                 text = when {
-                                    runAllState.allPassed && runAllState.step15bStatus == StepRunStatus.PASS ->
-                                        "Final Summary: Steps 1–14 + 15b PASS"
-                                    runAllState.allPassed -> "Final Summary: Steps 1–14 PASS"
+                                    runAllState.allPassed -> {
+                                        val extra = buildList {
+                                            if (runAllState.step15bStatus == StepRunStatus.PASS) add("15b")
+                                            if (runAllState.step15cStatus == StepRunStatus.PASS) add("15c")
+                                            if (runAllState.step16aStatus == StepRunStatus.PASS) add("16a")
+                                            if (runAllState.step16bcStatus == StepRunStatus.PASS) add("16b+16c")
+                                        }
+                                        val suffix = if (extra.isEmpty()) "" else " + ${extra.joinToString(" + ")}"
+                                        "Final Summary: Steps 1–14$suffix PASS"
+                                    }
                                     runAllState.failedStep == 0 ->
                                         "Stopped: ${runAllState.failedStepName ?: "Firmware not cached"}"
                                     runAllState.failedStep == 15 ->
                                         "Stopped at Step 15b: ${runAllState.failedStepName ?: "FAIL"}"
+                                    runAllState.failedStep == 16 ->
+                                        "Stopped at Step 15c: ${runAllState.failedStepName ?: "FAIL"}"
+                                    runAllState.failedStep == 17 ->
+                                        "Stopped at Step 16a: ${runAllState.failedStepName ?: "FAIL"}"
+                                    runAllState.failedStep == 18 ->
+                                        "Stopped at Step 16b+16c: ${runAllState.failedStepName ?: "FAIL"}"
                                     runAllState.failedStep != null ->
                                         "Stopped at Step ${runAllState.failedStep}: ${runAllState.failedStepName ?: "FAIL"}"
                                     runAllState.currentStep == 15 -> "Running Step 15b (WPA2)..."
+                                    runAllState.currentStep == 16 -> "Running Step 15c (WPA2 + ARP)..."
+                                    runAllState.currentStep == 17 -> "Running Step 16a (DHCP)..."
+                                    runAllState.currentStep == 18 -> "Running Step 16b+16c (DHCP Lease + Ping)..."
                                     else -> "Running Step ${runAllState.currentStep ?: 1} of 14..."
                                 },
                                 style = MaterialTheme.typography.titleSmall,
@@ -2703,6 +3082,108 @@ private fun RunAllControlAndSummaryCard(
                                         contentColor = fg,
                                     )
                                 }
+                                runAllState.step15cStatus?.let { s15c ->
+                                    val (bg, fg, statusText) = when (s15c) {
+                                        StepRunStatus.PASS -> Triple(
+                                            MaterialTheme.colorScheme.tertiaryContainer,
+                                            MaterialTheme.colorScheme.onTertiaryContainer,
+                                            "PASS",
+                                        )
+                                        StepRunStatus.FAIL -> Triple(
+                                            MaterialTheme.colorScheme.errorContainer,
+                                            MaterialTheme.colorScheme.onErrorContainer,
+                                            "FAIL",
+                                        )
+                                        StepRunStatus.RUNNING -> Triple(
+                                            MaterialTheme.colorScheme.primaryContainer,
+                                            MaterialTheme.colorScheme.onPrimaryContainer,
+                                            "RUN",
+                                        )
+                                        StepRunStatus.SKIPPED -> Triple(
+                                            MaterialTheme.colorScheme.background,
+                                            MaterialTheme.colorScheme.onSurfaceVariant,
+                                            "SKIP",
+                                        )
+                                        StepRunStatus.PENDING -> Triple(
+                                            MaterialTheme.colorScheme.background.copy(alpha = 0.6f),
+                                            MaterialTheme.colorScheme.onSurfaceVariant,
+                                            "WAIT",
+                                        )
+                                    }
+                                    EventBadge(
+                                        label = "15c:ARP $statusText",
+                                        containerColor = bg,
+                                        contentColor = fg,
+                                    )
+                                }
+                                runAllState.step16aStatus?.let { s16a ->
+                                    val (bg, fg, statusText) = when (s16a) {
+                                        StepRunStatus.PASS -> Triple(
+                                            MaterialTheme.colorScheme.tertiaryContainer,
+                                            MaterialTheme.colorScheme.onTertiaryContainer,
+                                            "PASS",
+                                        )
+                                        StepRunStatus.FAIL -> Triple(
+                                            MaterialTheme.colorScheme.errorContainer,
+                                            MaterialTheme.colorScheme.onErrorContainer,
+                                            "FAIL",
+                                        )
+                                        StepRunStatus.RUNNING -> Triple(
+                                            MaterialTheme.colorScheme.primaryContainer,
+                                            MaterialTheme.colorScheme.onPrimaryContainer,
+                                            "RUN",
+                                        )
+                                        StepRunStatus.SKIPPED -> Triple(
+                                            MaterialTheme.colorScheme.background,
+                                            MaterialTheme.colorScheme.onSurfaceVariant,
+                                            "SKIP",
+                                        )
+                                        StepRunStatus.PENDING -> Triple(
+                                            MaterialTheme.colorScheme.background.copy(alpha = 0.6f),
+                                            MaterialTheme.colorScheme.onSurfaceVariant,
+                                            "WAIT",
+                                        )
+                                    }
+                                    EventBadge(
+                                        label = "16a:DHCP $statusText",
+                                        containerColor = bg,
+                                        contentColor = fg,
+                                    )
+                                }
+                                runAllState.step16bcStatus?.let { s16bc ->
+                                    val (bg, fg, statusText) = when (s16bc) {
+                                        StepRunStatus.PASS -> Triple(
+                                            MaterialTheme.colorScheme.tertiaryContainer,
+                                            MaterialTheme.colorScheme.onTertiaryContainer,
+                                            "PASS",
+                                        )
+                                        StepRunStatus.FAIL -> Triple(
+                                            MaterialTheme.colorScheme.errorContainer,
+                                            MaterialTheme.colorScheme.onErrorContainer,
+                                            "FAIL",
+                                        )
+                                        StepRunStatus.RUNNING -> Triple(
+                                            MaterialTheme.colorScheme.primaryContainer,
+                                            MaterialTheme.colorScheme.onPrimaryContainer,
+                                            "RUN",
+                                        )
+                                        StepRunStatus.SKIPPED -> Triple(
+                                            MaterialTheme.colorScheme.background,
+                                            MaterialTheme.colorScheme.onSurfaceVariant,
+                                            "SKIP",
+                                        )
+                                        StepRunStatus.PENDING -> Triple(
+                                            MaterialTheme.colorScheme.background.copy(alpha = 0.6f),
+                                            MaterialTheme.colorScheme.onSurfaceVariant,
+                                            "WAIT",
+                                        )
+                                    }
+                                    EventBadge(
+                                        label = "16b+16c:Ping $statusText",
+                                        containerColor = bg,
+                                        contentColor = fg,
+                                    )
+                                }
                             }
 
                             val macDisplay = runAllState.macAddress ?: "N/A"
@@ -2748,8 +3229,29 @@ private fun RunAllControlAndSummaryCard(
                             } else {
                                 ""
                             }
+                            val wpa2CompleteDisplay = runAllState.wpa2CompleteSummary?.let { s ->
+                                "   ·   Step 15c: $s"
+                            } ?: if (runAllState.step15cStatus == StepRunStatus.SKIPPED) {
+                                "   ·   Step 15c: SKIP"
+                            } else {
+                                ""
+                            }
+                            val dhcpDisplay = runAllState.dhcpSummary?.let { s ->
+                                "   ·   Step 16a: $s"
+                            } ?: if (runAllState.step16aStatus == StepRunStatus.SKIPPED) {
+                                "   ·   Step 16a: SKIP"
+                            } else {
+                                ""
+                            }
+                            val dhcpPingDisplay = runAllState.dhcpPingSummary?.let { s ->
+                                "   ·   Step 16b+16c: $s"
+                            } ?: if (runAllState.step16bcStatus == StepRunStatus.SKIPPED) {
+                                "   ·   Step 16b+16c: SKIP"
+                            } else {
+                                ""
+                            }
                             Text(
-                                text = "MAC: $macDisplay   ·   BBP R0: $bbpDisplay$bbpInitDisplay$rfInitDisplay$calDisplay$rxdcDisplay$scanDisplay$activeDisplay$authAssocDisplay$wpa2Display",
+                                text = "MAC: $macDisplay   ·   BBP R0: $bbpDisplay$bbpInitDisplay$rfInitDisplay$calDisplay$rxdcDisplay$scanDisplay$activeDisplay$authAssocDisplay$wpa2Display$wpa2CompleteDisplay$dhcpDisplay$dhcpPingDisplay",
                                 style = MaterialTheme.typography.labelMedium.copy(
                                     fontFamily = JetBrainsMonoFontFamily,
                                 ),

@@ -1,0 +1,219 @@
+package com.example
+
+import com.example.usb.Mt7601uProtocol
+import com.example.usb.Mt7601uSessionFrames
+import com.example.usb.Mt7601uTxStatEntry
+import com.example.usb.Mt7601uVpnPackets
+import com.example.usb.Mt7601uWpa2Frames
+import com.example.usb.SpeedDebugController
+import com.example.usb.SpeedDebugSettings
+import org.junit.After
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+class SpeedDebugPhase2Test {
+
+    @Before
+    fun setUp() {
+        SpeedDebugController.resetSettingsToDefaults()
+        SpeedDebugController.resetCounters()
+    }
+
+    @After
+    fun tearDown() {
+        SpeedDebugController.resetSettingsToDefaults()
+        SpeedDebugController.resetCounters()
+    }
+
+    @Test
+    fun speedDebugSettings_allTogglesDefaultOffAndMtuDefaultsTo1400() {
+        val defaults = SpeedDebugSettings()
+        assertFalse(defaults.parallelRxUrbs)
+        assertFalse(defaults.txBatchQueue)
+        assertFalse(defaults.vpnFastLoop)
+        assertFalse(defaults.mtu1500)
+        assertFalse(defaults.htRatesEnabled)
+        assertEquals(1400, defaults.activeMtu)
+
+        SpeedDebugController.setMtu1500(true)
+        assertEquals(1500, SpeedDebugController.currentSettings().activeMtu)
+        SpeedDebugController.resetSettingsToDefaults()
+        assertEquals(1400, SpeedDebugController.currentSettings().activeMtu)
+    }
+
+    @Test
+    fun speedDebugController_accountsMbpsPeakRetriesErrorsDropsAndReset() {
+        SpeedDebugController.updatePhyAndRate("HT MCS 7 (20MHz)", 65)
+        SpeedDebugController.recordTxBytes(125_000L) // 1,000,000 bits
+        SpeedDebugController.recordRxBytes(250_000L) // 2,000,000 bits
+        SpeedDebugController.recordTxRetries(3)
+        SpeedDebugController.recordRxErrors(2)
+        SpeedDebugController.recordDrops(4)
+
+        val snap = SpeedDebugController.tickMbpsWindow(nowMs = 1_000L, summaryNote = "test")
+        assertEquals(1.0, snap.txMbps, 0.01)
+        assertEquals(2.0, snap.rxMbps, 0.01)
+        assertEquals(1.0, snap.peakTxMbps, 0.01)
+        assertEquals(2.0, snap.peakRxMbps, 0.01)
+        assertEquals(3L, snap.txRetries)
+        assertEquals(2L, snap.rxErrors)
+        assertEquals(4L, snap.drops)
+        assertEquals("HT MCS 7 (20MHz)", snap.activePhyLabel)
+        assertEquals(65, snap.activeRateMbps)
+
+        SpeedDebugController.resetCounters()
+        val afterReset = SpeedDebugController.telemetry.value
+        assertEquals(0.0, afterReset.txMbps, 0.0001)
+        assertEquals(0.0, afterReset.rxMbps, 0.0001)
+        assertEquals(0L, afterReset.txRetries)
+        assertEquals(0L, afterReset.rxErrors)
+        assertEquals(0L, afterReset.drops)
+    }
+
+    @Test
+    fun htCapabilitiesIe_andAssocRequest_includeTag45OnlyWhenProvided() {
+        val htIe = Mt7601uWpa2Frames.buildStaHtCapabilitiesIe20Mhz()
+        assertEquals(28, htIe.size)
+        assertEquals(Mt7601uWpa2Frames.WLAN_EID_HT_CAP, htIe[0].toInt() and 0xFF)
+        assertEquals(26, htIe[1].toInt() and 0xFF)
+        assertEquals(0xFF, htIe[5].toInt() and 0xFF) // rx_mask[0] = MCS 0..7
+
+        val bssid = byteArrayOf(0x70, 0x4F, 0x57, 0x55, 0x6E, 0x88.toByte())
+        val sta = byteArrayOf(0x02, 0x11, 0x22, 0x33, 0x44, 0x55)
+        val rsn = Mt7601uWpa2Frames.buildStaRsnIe()
+
+        val withoutHt = Mt7601uWpa2Frames.buildWpa2AssocRequestMpdu(
+            apBssid = bssid,
+            chipMac = sta,
+            apCapInfo = 0x0411,
+            ssidRawBytes = "TestAP".toByteArray(),
+            rsnIe = rsn,
+            htCapabilitiesIe = null,
+        )
+        val withHt = Mt7601uWpa2Frames.buildWpa2AssocRequestMpdu(
+            apBssid = bssid,
+            chipMac = sta,
+            apCapInfo = 0x0411,
+            ssidRawBytes = "TestAP".toByteArray(),
+            rsnIe = rsn,
+            htCapabilitiesIe = htIe,
+        )
+        assertEquals(withoutHt.size + 28, withHt.size)
+        assertArrayEquals(htIe, withHt.copyOfRange(withoutHt.size, withHt.size))
+    }
+
+    @Test
+    fun adaptiveSessionRateController_defaultsToOfdmAndFallsBackFromHtMcs0() {
+        val ofdmDefault = Mt7601uSessionFrames.AdaptiveSessionRateController(htEnabled = false)
+        assertFalse(ofdmDefault.isUsingHt())
+        assertEquals("OFDM", ofdmDefault.currentPhyLabel())
+        assertEquals(54, ofdmDefault.currentMbps())
+        assertEquals(0x4007, ofdmDefault.currentRateCtl())
+
+        val ht = Mt7601uSessionFrames.AdaptiveSessionRateController(htEnabled = true)
+        assertTrue(ht.isUsingHt())
+        assertEquals(65, ht.currentMbps())
+        assertEquals(0x8007, ht.currentRateCtl())
+
+        // Fail twice at each MCS 7 -> 6 -> ... -> 0 -> automatic OFDM fallback
+        for (expectedMcs in 6 downTo 0) {
+            ht.onTxStat(Mt7601uTxStatEntry(0, 1, success = false, ackReq = true, wcid = 1, rate = ht.currentRateCtl()))
+            val msg = ht.onTxStat(Mt7601uTxStatEntry(0, 2, success = false, ackReq = true, wcid = 1, rate = ht.currentRateCtl()))
+            assertNotNull(msg)
+            assertTrue(ht.isUsingHt())
+            assertEquals(0x8000 or expectedMcs, ht.currentRateCtl())
+        }
+
+        // Two more failures at MCS 0 -> switches back to OFDM
+        ht.onTxStat(Mt7601uTxStatEntry(0, 3, success = false, ackReq = true, wcid = 1, rate = ht.currentRateCtl()))
+        val fallbackMsg = ht.onTxStat(Mt7601uTxStatEntry(0, 4, success = false, ackReq = true, wcid = 1, rate = ht.currentRateCtl()))
+        assertNotNull(fallbackMsg)
+        assertFalse(ht.isUsingHt())
+        assertEquals("OFDM", ht.currentPhyLabel())
+        assertEquals(54, ht.currentMbps())
+    }
+
+    @Test
+    fun parseBeaconMpdu_detectsApSupportsHtWhenTag45Present() {
+        val bssid = byteArrayOf(0x70, 0x4F, 0x57, 0x55, 0x6E, 0x88.toByte())
+        val htIe = Mt7601uWpa2Frames.buildStaHtCapabilitiesIe20Mhz()
+        val rsnIe = Mt7601uWpa2Frames.buildStaRsnIe()
+        val ssid = "HT_Router".toByteArray()
+
+        val mpdu = ByteArray(24 + 12 + 2 + ssid.size + rsnIe.size + htIe.size)
+        // Frame Control: Mgmt Beacon (0x0080)
+        mpdu[0] = 0x80.toByte()
+        mpdu[1] = 0x00
+        bssid.copyInto(mpdu, destinationOffset = 10)
+        bssid.copyInto(mpdu, destinationOffset = 16)
+        // CapInfo at body + 10 -> ESS | Privacy (0x0011)
+        mpdu[24 + 10] = 0x11
+        mpdu[24 + 11] = 0x00
+        var pos = 24 + 12
+        mpdu[pos++] = Mt7601uWpa2Frames.WLAN_EID_SSID.toByte()
+        mpdu[pos++] = ssid.size.toByte()
+        ssid.copyInto(mpdu, destinationOffset = pos)
+        pos += ssid.size
+        rsnIe.copyInto(mpdu, destinationOffset = pos)
+        pos += rsnIe.size
+        htIe.copyInto(mpdu, destinationOffset = pos)
+
+        val parsed = Mt7601uWpa2Frames.parseBeaconOrProbeMpdu(
+            buffer = mpdu,
+            mpduOffset = 0,
+            mpduAvail = mpdu.size,
+            trueLen = mpdu.size,
+            hasL2Pad = false,
+            tunedChannel = 6,
+            rssiDbm = -45,
+        )
+        assertNotNull(parsed)
+        assertTrue(parsed!!.apSupportsHt)
+        assertEquals("HT_Router", parsed.ssid)
+    }
+
+    @Test
+    fun vpnPackets_fastLoopHelpersAndBufferPoolWorkCorrectly() {
+        assertEquals(1500, Mt7601uVpnPackets.TUN_MTU_1500)
+
+        val pool = Mt7601uVpnPackets.PacketBufferPool(capacity = 4, bufferSize = 2048)
+        val b1 = pool.acquire(1500)
+        val b2 = pool.acquire(1500)
+        assertTrue(b1.size >= 2048 && b2.size >= 2048)
+        assertTrue(b1 !== b2)
+        pool.release(b1)
+        val recycled = pool.acquire(1500)
+        assertTrue(b1 === recycled)
+
+        val ipv4 = ByteArray(28)
+        ipv4[0] = 0x45
+        ipv4[2] = 0x00
+        ipv4[3] = 28
+        // src 192.168.1.50
+        ipv4[12] = 192.toByte(); ipv4[13] = 168.toByte(); ipv4[14] = 1; ipv4[15] = 50
+        // dst 8.8.8.8
+        ipv4[16] = 8; ipv4[17] = 8; ipv4[18] = 8; ipv4[19] = 8
+
+        assertEquals(28, Mt7601uVpnPackets.inspectTunPacketMeta(ipv4, 28))
+
+        val routerMac = byteArrayOf(0x70, 0x4F, 0x57, 0x55, 0x6E, 0x88.toByte())
+        val resolved = Mt7601uVpnPackets.resolveIpv4DestMacFromPacket(
+            packet = ipv4,
+            ourIpBytes = byteArrayOf(192.toByte(), 168.toByte(), 1, 50),
+            subnetMaskBytes = byteArrayOf(-1, -1, -1, 0),
+            routerIpBytes = byteArrayOf(192.toByte(), 168.toByte(), 1, 1),
+            routerMacBytes = routerMac,
+            arpCacheLookup = { null },
+        )
+        assertTrue(resolved is Mt7601uVpnPackets.DestMacResolution.Resolved)
+        assertArrayEquals(routerMac, (resolved as Mt7601uVpnPackets.DestMacResolution.Resolved).macBytes)
+
+        val ipv6 = ByteArray(40).apply { this[0] = 0x60 }
+        assertEquals(Mt7601uVpnPackets.META_DROP_IPV6, Mt7601uVpnPackets.inspectTunPacketMeta(ipv6, 40))
+    }
+}

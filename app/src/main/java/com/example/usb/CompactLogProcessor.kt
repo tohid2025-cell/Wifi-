@@ -7,7 +7,7 @@ package com.example.usb
  */
 object StepLogFormatter {
 
-    private val STEP_SUMMARY_TITLE_REGEX = Regex("""^=== STEP \d+ SUMMARY:""")
+    private val STEP_SUMMARY_TITLE_REGEX = Regex("""^=== STEP \d+[a-z0-9+]* SUMMARY:""")
 
     fun formatFiveLineStepSummary(
         step: Int,
@@ -32,12 +32,22 @@ object StepLogFormatter {
         activeScanResult: Mt7601uActiveScanResult? = null,
         openAuthAssocResult: Mt7601uOpenAuthAssocResult? = null,
         wpa2HandshakeResult: Mt7601uWpa2HandshakeResult? = null,
+        wpa2CompleteResult: Mt7601uWpa2CompleteResult? = null,
+        dhcpResult: Mt7601uDhcpResult? = null,
+        dhcpPingResult: Mt7601uDhcpPingResult? = null,
+        sessionResult: Mt7601uSessionResult? = null,
+        vpnResult: Mt7601uVpnResult? = null,
     ): String {
-        if (logs.isEmpty() && runAllState.failedSummary5Lines.isNullOrBlank()) return ""
+        if (logs.isEmpty() && runAllState.failedSummary5Lines.isNullOrBlank() && sessionResult == null && vpnResult == null) return ""
 
         val runStartIdx = logs.indexOfLast {
             it.level == LogLevel.STEP && (
                 it.title.startsWith("RUN ALL started") ||
+                    it.title.startsWith("Step 17b:") ||
+                    it.title.startsWith("Step 17a:") ||
+                    it.title.startsWith("Step 16b+16c:") ||
+                    it.title.startsWith("Step 16a:") ||
+                    it.title.startsWith("Step 15c:") ||
                     it.title.startsWith("Step 15b:") ||
                     it.title.startsWith("Step 14:") ||
                     it.title.startsWith("Step 13:") ||
@@ -82,9 +92,39 @@ object StepLogFormatter {
                 }
                 " 15b:$short"
             }.orEmpty()
+            val s15cPart = runAllState.step15cStatus?.let { s ->
+                val short = when (s) {
+                    StepRunStatus.PASS -> "PASS"
+                    StepRunStatus.FAIL -> "FAIL"
+                    StepRunStatus.RUNNING -> "RUN"
+                    StepRunStatus.SKIPPED -> "SKIP"
+                    StepRunStatus.PENDING -> "WAIT"
+                }
+                " 15c:$short"
+            }.orEmpty()
+            val s16aPart = runAllState.step16aStatus?.let { s ->
+                val short = when (s) {
+                    StepRunStatus.PASS -> "PASS"
+                    StepRunStatus.FAIL -> "FAIL"
+                    StepRunStatus.RUNNING -> "RUN"
+                    StepRunStatus.SKIPPED -> "SKIP"
+                    StepRunStatus.PENDING -> "WAIT"
+                }
+                " 16a:$short"
+            }.orEmpty()
+            val s16bcPart = runAllState.step16bcStatus?.let { s ->
+                val short = when (s) {
+                    StepRunStatus.PASS -> "PASS"
+                    StepRunStatus.FAIL -> "FAIL"
+                    StepRunStatus.RUNNING -> "RUN"
+                    StepRunStatus.SKIPPED -> "SKIP"
+                    StepRunStatus.PENDING -> "WAIT"
+                }
+                " 16b+16c:$short"
+            }.orEmpty()
             val macStr = runAllState.macAddress ?: "N/A"
             val r0Str = runAllState.bbpR0Byte?.let { "0x%02X".format(it) } ?: "N/A"
-            outLines += "Final: $stepSummary$s15bPart | MAC=$macStr | BBP R0=$r0Str"
+            outLines += "Final: $stepSummary$s15bPart$s15cPart$s16aPart$s16bcPart | MAC=$macStr | BBP R0=$r0Str"
         }
 
         val latestSummaryEntry = currentRunLogs.lastOrNull { STEP_SUMMARY_TITLE_REGEX.containsMatchIn(it.title) }
@@ -257,6 +297,310 @@ object StepLogFormatter {
             }
         } else if (runAllState.step15bStatus == StepRunStatus.SKIPPED && !runAllState.step15bNote.isNullOrBlank() && outLines.size < maxLines) {
             outLines += runAllState.step15bNote
+        }
+
+        val isStep15cContext = wpa2CompleteResult != null && (
+            latestSummaryEntry?.title?.contains("STEP 15c SUMMARY") == true ||
+                runAllState.step15cStatus == StepRunStatus.PASS ||
+                runAllState.step15cStatus == StepRunStatus.FAIL ||
+                runAllState.failedStep == 16
+            )
+        if (isStep15cContext && wpa2CompleteResult != null) {
+            if (outLines.size < maxLines) {
+                val apDesc = if (wpa2CompleteResult.apFound) {
+                    "${wpa2CompleteResult.targetSsid} | ${wpa2CompleteResult.apBssid ?: "N/A"} | ch ${wpa2CompleteResult.apChannel ?: "?"} | ${wpa2CompleteResult.apRssiDbm ?: "?"} dBm"
+                } else {
+                    "\"${wpa2CompleteResult.targetSsid}\" NOT FOUND"
+                }
+                outLines += "15c AP: $apDesc"
+            }
+            if (!wpa2CompleteResult.apFound && outLines.size < maxLines) {
+                if (wpa2CompleteResult.seenAps.isEmpty()) {
+                    outLines += "Seen APs (0): none"
+                } else {
+                    outLines += "Seen APs (${wpa2CompleteResult.seenAps.size}):"
+                    for (ap in wpa2CompleteResult.seenAps) {
+                        if (outLines.size >= maxLines) break
+                        outLines += "  ${ap.formattedQuotedLine()}"
+                    }
+                }
+            }
+            if (outLines.size < maxLines) {
+                val gtkDesc = if (wpa2CompleteResult.gtkInstalled) {
+                    "yes(id=${wpa2CompleteResult.gtkKeyId ?: "?"},${wpa2CompleteResult.gtkCipherLabel ?: "?"})"
+                } else {
+                    "no"
+                }
+                outLines += "15c M4=${if (wpa2CompleteResult.m4Sent) "yes" else "no"}(ack=${wpa2CompleteResult.m4Acked}) | PTK=${if (wpa2CompleteResult.ptkInstalled) "yes" else "no"} | GTK=$gtkDesc | GroupM1=${if (wpa2CompleteResult.groupM1Received) "yes" else "no"}/M2=${if (wpa2CompleteResult.groupM2Sent) "yes" else "no"}"
+            }
+            if (outLines.size < maxLines) {
+                val outcomeCategory = wpa2CompleteResult.arpOutcomeCategory.ifBlank {
+                    if (wpa2CompleteResult.arpReplied) "decrypted reply OK" else "no RX data frames at all"
+                }
+                outLines += "15c Outcome: $outcomeCategory"
+            }
+            if (outLines.size < maxLines) {
+                outLines += "15c KeyReadBack: WCID_ATTR(1)=[${wpa2CompleteResult.wcidAttr1ReadBack ?: "N/A"}] | SKEY_MODE(0)=[${wpa2CompleteResult.skeyModeReadBack ?: "N/A"}]"
+            }
+            if (outLines.size < maxLines) {
+                val arpDesc = if (wpa2CompleteResult.arpReplied) {
+                    "YES (${wpa2CompleteResult.arpReplyType ?: "DECRYPT=1"})"
+                } else {
+                    "not proven"
+                }
+                outLines += "15c ARP(${wpa2CompleteResult.clientIp} -> ${wpa2CompleteResult.routerIp}): sent=${wpa2CompleteResult.arpSentCount}/3 | reply=$arpDesc | totalRx=${wpa2CompleteResult.arpPhaseTotalRxFrames} data=${wpa2CompleteResult.arpPhaseDataFrames} prot=${wpa2CompleteResult.arpPhaseProtectedDataFrames} | KeysWiped=${wpa2CompleteResult.keysWiped} | Deauth=${wpa2CompleteResult.deauthSent}"
+            }
+            if (!wpa2CompleteResult.firstArpTxDump.isNullOrBlank() && outLines.size < maxLines) {
+                outLines += "15c TX#1: ${wpa2CompleteResult.firstArpTxDump}"
+            }
+            if (outLines.size < maxLines) {
+                if (wpa2CompleteResult.rxFlagLogs.isEmpty()) {
+                    outLines += "15c RX flags: none"
+                } else {
+                    outLines += "15c RX flags (${wpa2CompleteResult.rxFlagLogs.size}):"
+                    for (rxLine in wpa2CompleteResult.rxFlagLogs) {
+                        if (outLines.size >= maxLines) break
+                        outLines += "  $rxLine"
+                    }
+                }
+            }
+            if (wpa2CompleteResult.arpDataHeaderHexList.isNotEmpty() && outLines.size < maxLines) {
+                outLines += "15c RX Data HDR24 (${wpa2CompleteResult.arpDataHeaderHexList.size}):"
+                for (hdrLine in wpa2CompleteResult.arpDataHeaderHexList) {
+                    if (outLines.size >= maxLines) break
+                    outLines += "  $hdrLine"
+                }
+            }
+            if (outLines.size < maxLines) {
+                val txStatSummary = if (wpa2CompleteResult.txStatEntries.isEmpty()) {
+                    "none"
+                } else {
+                    wpa2CompleteResult.txStatEntries.joinToString("; ") { it.formattedShort() }
+                }
+                outLines += "15c TX_STAT: $txStatSummary"
+            }
+        } else if (runAllState.step15cStatus == StepRunStatus.SKIPPED && !runAllState.step15cNote.isNullOrBlank() && outLines.size < maxLines) {
+            outLines += runAllState.step15cNote
+        }
+
+        val isStep16aContext = dhcpResult != null && (
+            latestSummaryEntry?.title?.contains("STEP 16a SUMMARY") == true ||
+                runAllState.step16aStatus == StepRunStatus.PASS ||
+                runAllState.step16aStatus == StepRunStatus.FAIL ||
+                runAllState.failedStep == 17
+            )
+        if (isStep16aContext && dhcpResult != null) {
+            if (outLines.size < maxLines) {
+                val apDesc = if (dhcpResult.apFound) {
+                    "${dhcpResult.targetSsid} | ${dhcpResult.apBssid ?: "N/A"} | ch ${dhcpResult.apChannel ?: "?"} | ${dhcpResult.apRssiDbm ?: "?"} dBm"
+                } else {
+                    "\"${dhcpResult.targetSsid}\" NOT FOUND"
+                }
+                outLines += "16a AP: $apDesc"
+            }
+            if (!dhcpResult.apFound && outLines.size < maxLines) {
+                if (dhcpResult.seenAps.isEmpty()) {
+                    outLines += "Seen APs (0): none"
+                } else {
+                    outLines += "Seen APs (${dhcpResult.seenAps.size}):"
+                    for (ap in dhcpResult.seenAps) {
+                        if (outLines.size >= maxLines) break
+                        outLines += "  ${ap.formattedQuotedLine()}"
+                    }
+                }
+            }
+            if (outLines.size < maxLines) {
+                outLines += "16a Outcome: ${dhcpResult.outcomeCategory}"
+            }
+            if (outLines.size < maxLines) {
+                outLines += "16a DHCP: discover=${dhcpResult.discoverSentCount}/${Mt7601uDhcpClient.MAX_DISCOVER_TRIES} | xid=${dhcpResult.xidHex} | offer=${dhcpResult.offerReceived} (${dhcpResult.offerTransportType ?: "none"})"
+            }
+            if (outLines.size < maxLines) {
+                outLines += "16a Offered: ip=${dhcpResult.offeredIp ?: "N/A"} | serverId=${dhcpResult.serverId ?: "N/A"} | mask=${dhcpResult.subnetMask ?: "N/A"} | router=${dhcpResult.routerIp ?: "N/A"} | dns=${dhcpResult.dnsServers ?: "N/A"} | lease=${dhcpResult.leaseTimeSec?.let { "${it}s" } ?: "N/A"}"
+            }
+            if (outLines.size < maxLines) {
+                outLines += "16a RX: total=${dhcpResult.totalRxFrames} data=${dhcpResult.dataFrames} prot=${dhcpResult.protectedDataFrames} DECRYPT=${dhcpResult.decryptCount} ICVERR=${dhcpResult.icvErrCount} MICERR=${dhcpResult.micErrCount} | KeysWiped=${dhcpResult.keysWiped} | Deauth=${dhcpResult.deauthSent}"
+            }
+            if (outLines.size < maxLines) {
+                if (dhcpResult.rxFlagLogs.isEmpty()) {
+                    outLines += "16a RX flags: none"
+                } else {
+                    outLines += "16a RX flags (${dhcpResult.rxFlagLogs.size}):"
+                    for (rxLine in dhcpResult.rxFlagLogs) {
+                        if (outLines.size >= maxLines) break
+                        outLines += "  $rxLine"
+                    }
+                }
+            }
+            if (outLines.size < maxLines) {
+                val txStatSummary = if (dhcpResult.txStatEntries.isEmpty()) {
+                    "none"
+                } else {
+                    dhcpResult.txStatEntries.joinToString("; ") { it.formattedShort() }
+                }
+                outLines += "16a TX_STAT: $txStatSummary"
+            }
+        } else if (runAllState.step16aStatus == StepRunStatus.SKIPPED && !runAllState.step16aNote.isNullOrBlank() && outLines.size < maxLines) {
+            outLines += runAllState.step16aNote
+        }
+
+        val isStep16bcContext = dhcpPingResult != null && (
+            latestSummaryEntry?.title?.contains("STEP 16b+16c SUMMARY") == true ||
+                runAllState.step16bcStatus == StepRunStatus.PASS ||
+                runAllState.step16bcStatus == StepRunStatus.FAIL ||
+                runAllState.failedStep == 18
+            )
+        if (isStep16bcContext && dhcpPingResult != null) {
+            if (outLines.size < maxLines) {
+                val apDesc = if (dhcpPingResult.apFound) {
+                    "${dhcpPingResult.targetSsid} | ${dhcpPingResult.apBssid ?: "N/A"} | ch ${dhcpPingResult.apChannel ?: "?"} | ${dhcpPingResult.apRssiDbm ?: "?"} dBm"
+                } else {
+                    "\"${dhcpPingResult.targetSsid}\" NOT FOUND"
+                }
+                outLines += "16b+16c AP: $apDesc"
+            }
+            if (!dhcpPingResult.apFound && outLines.size < maxLines) {
+                if (dhcpPingResult.seenAps.isEmpty()) {
+                    outLines += "Seen APs (0): none"
+                } else {
+                    outLines += "Seen APs (${dhcpPingResult.seenAps.size}):"
+                    for (ap in dhcpPingResult.seenAps) {
+                        if (outLines.size >= maxLines) break
+                        outLines += "  ${ap.formattedQuotedLine()}"
+                    }
+                }
+            }
+            if (outLines.size < maxLines) {
+                val ackStr = when {
+                    dhcpPingResult.dhcpAcked -> "yes"
+                    dhcpPingResult.dhcpNakReceived -> "no (NAK${dhcpPingResult.nakMessage?.let { ": $it" } ?: ""})"
+                    else -> "no"
+                }
+                outLines += "16b+16c DHCP ACK: $ackStr (req=${dhcpPingResult.requestSentCount}/${Mt7601uDhcpPingClient.MAX_REQUEST_TRIES}, discover=${dhcpPingResult.discoverSentCount}/${Mt7601uDhcpPingClient.MAX_DISCOVER_TRIES}, xid=${dhcpPingResult.xidHex})"
+            }
+            if (outLines.size < maxLines) {
+                outLines += "16b+16c Lease: ip=${dhcpPingResult.leasedIp ?: "N/A"} | mask=${dhcpPingResult.subnetMask ?: "N/A"} | router=${dhcpPingResult.routerIp ?: "N/A"} | dns=${dhcpPingResult.dnsServers ?: "none"} | lease=${dhcpPingResult.leaseTimeSec?.let { "${it}s" } ?: "N/A"}"
+            }
+            if (outLines.size < maxLines) {
+                val rttStr = if (dhcpPingResult.routerPingRttsMs.isEmpty()) {
+                    "none"
+                } else {
+                    dhcpPingResult.routerPingRttsMs.joinToString(", ") { "${"%.1f".format(java.util.Locale.US, it)}ms" }
+                }
+                outLines += "16b+16c Router MAC=${dhcpPingResult.routerMac ?: "N/A"} (ARP sent=${dhcpPingResult.routerArpSentCount}) | Router Ping=${dhcpPingResult.routerPingReplies}/${dhcpPingResult.routerPingSent} (RTT=$rttStr)"
+            }
+            if (outLines.size < maxLines) {
+                val pubDetail = if (dhcpPingResult.publicPingRttsMs.isEmpty()) {
+                    dhcpPingResult.publicPingStatusNote ?: "no reply (router may have no internet)"
+                } else {
+                    dhcpPingResult.publicPingRttsMs.joinToString(", ") { "${"%.1f".format(java.util.Locale.US, it)}ms" }
+                }
+                outLines += "16b+16c Public Ping (8.8.8.8)=${dhcpPingResult.publicPingReplies}/${dhcpPingResult.publicPingSent} ($pubDetail)"
+            }
+            if (outLines.size < maxLines) {
+                outLines += "16b+16c TX=${dhcpPingResult.txDataFramesSent}/${dhcpPingResult.maxTxDataFramesCap} | Release=${dhcpPingResult.dhcpReleaseSent} | KeysWiped=${dhcpPingResult.keysWiped} | Deauth=${dhcpPingResult.deauthSent}"
+            }
+            if (outLines.size < maxLines) {
+                outLines += "16b+16c RX: total=${dhcpPingResult.totalRxFrames} data=${dhcpPingResult.dataFrames} prot=${dhcpPingResult.protectedDataFrames} DECRYPT=${dhcpPingResult.decryptCount} ICVERR=${dhcpPingResult.icvErrCount} MICERR=${dhcpPingResult.micErrCount}"
+            }
+            if (outLines.size < maxLines) {
+                if (dhcpPingResult.rxFlagLogs.isEmpty()) {
+                    outLines += "16b+16c RX flags: none"
+                } else {
+                    outLines += "16b+16c RX flags (${dhcpPingResult.rxFlagLogs.size}):"
+                    for (rxLine in dhcpPingResult.rxFlagLogs) {
+                        if (outLines.size >= maxLines) break
+                        outLines += "  $rxLine"
+                    }
+                }
+            }
+            if (outLines.size < maxLines) {
+                val txStatSummary = if (dhcpPingResult.txStatEntries.isEmpty()) {
+                    "none"
+                } else {
+                    dhcpPingResult.txStatEntries.joinToString("; ") { it.formattedShort() }
+                }
+                outLines += "16b+16c TX_STAT: $txStatSummary"
+            }
+        } else if (runAllState.step16bcStatus == StepRunStatus.SKIPPED && !runAllState.step16bcNote.isNullOrBlank() && outLines.size < maxLines) {
+            outLines += runAllState.step16bcNote
+        }
+
+        val isStep17aContext = sessionResult != null && (
+            latestSummaryEntry?.title?.contains("STEP 17a SUMMARY") == true ||
+                currentRunLogs.any { it.title.startsWith("Step 17a:") } ||
+                latestSummaryEntry == null
+            )
+        if (isStep17aContext && sessionResult != null) {
+            val macCtrlHex = "0x%08X".format(sessionResult.macSysCtrlFinal)
+            val routerRttStr = if (sessionResult.routerPingRttsMs.isEmpty()) {
+                "none"
+            } else {
+                val minMs = sessionResult.routerPingRttsMs.minOrNull() ?: 0.0
+                val avgMs = sessionResult.routerPingRttsMs.average()
+                val maxMs = sessionResult.routerPingRttsMs.maxOrNull() ?: 0.0
+                "min/avg/max=${"%.1f".format(java.util.Locale.US, minMs)}/${"%.1f".format(java.util.Locale.US, avgMs)}/${"%.1f".format(java.util.Locale.US, maxMs)}ms"
+            }
+            val publicRttStr = if (sessionResult.publicPingRttsMs.isEmpty()) {
+                sessionResult.publicPingNote ?: "no reply"
+            } else {
+                val minMs = sessionResult.publicPingRttsMs.minOrNull() ?: 0.0
+                val avgMs = sessionResult.publicPingRttsMs.average()
+                val maxMs = sessionResult.publicPingRttsMs.maxOrNull() ?: 0.0
+                "min/avg/max=${"%.1f".format(java.util.Locale.US, minMs)}/${"%.1f".format(java.util.Locale.US, avgMs)}/${"%.1f".format(java.util.Locale.US, maxMs)}ms"
+            }
+            val routerLossPct = if (sessionResult.routerPingSent > 0) {
+                ((sessionResult.routerPingSent - sessionResult.routerPingReplies) * 100) / sessionResult.routerPingSent
+            } else {
+                100
+            }
+            val publicLossPct = if (sessionResult.publicPingSent > 0) {
+                ((sessionResult.publicPingSent - sessionResult.publicPingReplies) * 100) / sessionResult.publicPingSent
+            } else {
+                100
+            }
+            val reportLines = listOf(
+                "17a AP: ${sessionResult.targetSsid} | BSSID=${sessionResult.apBssid ?: "N/A"} | ch=${sessionResult.apChannel ?: "?"} | IP=${sessionResult.leasedIp ?: "N/A"} | Router=${sessionResult.routerIp ?: "N/A"} (${sessionResult.routerMac ?: "N/A"})",
+                "17a Link 60s stayed up: ${if (sessionResult.linkStayedUp60s) "yes" else "no"} (${sessionResult.uptimeSec}s uptime, total=${sessionResult.elapsedMs / 1000L}s, reconnects=${sessionResult.reconnectCount}, reason=${sessionResult.disconnectedReason})",
+                "17a TX rate: final=${sessionResult.currentTxRateMbps} Mbps | ${sessionResult.txRateSummary}",
+                "17a 1000B Router Ping: ${sessionResult.routerPingReplies}/${sessionResult.routerPingSent} (loss=$routerLossPct%, $routerRttStr)",
+                "17a 1000B 8.8.8.8 Ping: ${sessionResult.publicPingReplies}/${sessionResult.publicPingSent} (loss=$publicLossPct%, $publicRttStr)",
+                "17a UDP DNS (${sessionResult.dnsQueryDomain} -> ${sessionResult.dnsServerUsed ?: "none"}): ${sessionResult.dnsQueryResult}",
+                "17a Keepalives sent: ${sessionResult.keepalivesSent} | ARP replies sent: ${sessionResult.arpRepliesSent} | DHCP renewals: ${sessionResult.dhcpRenewalsCompleted}",
+                "17a Group-key rekeys handled: ${sessionResult.groupRekeysHandled} | Group-key frames DECRYPT=1 OK: ${sessionResult.groupFramesDecryptedOk}",
+                "17a RX stats: total=${sessionResult.rxTotalFrames}, drops=${sessionResult.rxDropCount}, errors=${sessionResult.rxErrorCount} (${sessionResult.rxErrorDetails})",
+                "17a Disconnect cleanup: Release=${sessionResult.dhcpReleaseSent} | KeysWiped=${sessionResult.keysWiped} | Deauth=${sessionResult.deauthSent} | MAC_SYS_CTRL=$macCtrlHex verifiedZero=${sessionResult.macSysCtrlVerifiedZero}",
+            )
+            for (line in reportLines) {
+                if (outLines.size >= maxLines) break
+                outLines += line
+            }
+        }
+
+        val isStep17bContext = vpnResult != null && (
+            latestSummaryEntry?.title?.contains("STEP 17b SUMMARY") == true ||
+                currentRunLogs.any { it.title.startsWith("Step 17b:") } ||
+                latestSummaryEntry == null
+            )
+        if (isStep17bContext && vpnResult != null) {
+            val macCtrlHex = if (vpnResult.macSysCtrlFinal == -1) {
+                "N/A"
+            } else {
+                "0x%08X".format(vpnResult.macSysCtrlFinal)
+            }
+            val vpnLines = listOf(
+                "17b VPN started: ${if (vpnResult.vpnStarted) "yes" else "no"} | TUN=${vpnResult.tunAddress ?: "N/A"}/${vpnResult.prefixLength ?: "?"} | MTU=${vpnResult.mtu} | vpnUp=${vpnResult.vpnUptimeSec}s | sessionUp=${vpnResult.sessionUptimeSec}s | stopReason=${vpnResult.stopReason}",
+                "17b Traffic: TX=${vpnResult.txPackets} pkts (${vpnResult.txBytes} B) | RX=${vpnResult.rxPackets} pkts (${vpnResult.rxBytes} B) | ARP probes=${vpnResult.arpRequestsSent}",
+                "17b TX drops: sessionDown=${vpnResult.txDropSessionDown}, ipv6=${vpnResult.txDropIpv6}, other=${vpnResult.txDropOther}, queueFull=${vpnResult.txDropQueueFull}, arpTimeout=${vpnResult.txDropArpTimeout}",
+                "17b RX drops: amsdu=${vpnResult.rxDropAmsdu}, ipv6=${vpnResult.rxDropIpv6}, other=${vpnResult.rxDropOther}, frameErr=${vpnResult.rxDropFrameErrors}",
+                "17b Errors: rx=${vpnResult.rxErrors}, tx=${vpnResult.txErrors}",
+                "17b Android VPN network: connected=${vpnResult.androidVpnConnected}, validated=${vpnResult.androidVpnValidated} (${vpnResult.androidVpnStatus})",
+                "17b Cleanup: tunClosedFirst=${vpnResult.tunClosedFirst} | sessionClean=${vpnResult.sessionCleanDisconnect} | KeysWiped=${vpnResult.keysWiped} | MAC_SYS_CTRL=$macCtrlHex verifiedZero=${vpnResult.macSysCtrlVerifiedZero}",
+            )
+            for (line in vpnLines) {
+                if (outLines.size >= maxLines) break
+                outLines += line
+            }
         }
 
         val warnOrErrorEntries = currentRunLogs.filter { entry ->
