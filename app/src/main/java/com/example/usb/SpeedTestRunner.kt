@@ -114,7 +114,7 @@ object SpeedTestRunner {
         activeJob = null
     }
 
-    private suspend fun kotlinx.coroutines.CoroutineScope.measureHttpDownload(
+    internal suspend fun kotlinx.coroutines.CoroutineScope.measureHttpDownload(
         urlStr: String,
         onProgressMbps: (Double) -> Unit,
     ): Pair<Double, String> {
@@ -168,7 +168,7 @@ object SpeedTestRunner {
         }
     }
 
-    private suspend fun kotlinx.coroutines.CoroutineScope.measureHttpUpload(
+    internal suspend fun kotlinx.coroutines.CoroutineScope.measureHttpUpload(
         urlStr: String,
         onProgressMbps: (Double) -> Unit,
     ): Pair<Double, String> {

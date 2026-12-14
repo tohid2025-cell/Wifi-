@@ -59,6 +59,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.SaveAlt
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Upload
@@ -284,11 +285,12 @@ fun UsbSwitcherScreen(
 
     var activeDestination by rememberSaveable { mutableStateOf(AppDestination.SWITCHER) }
     var showHiddenDebugSpeed by rememberSaveable { mutableStateOf(false) }
+    var showDiagnosticsScreen by rememberSaveable { mutableStateOf(false) }
     var titleTapCount by remember { mutableIntStateOf(0) }
     var lastTitleTapMs by remember { mutableLongStateOf(0L) }
     val titleTapInteraction = remember { MutableInteractionSource() }
 
-    BackHandler(enabled = !showHiddenDebugSpeed && activeDestination == AppDestination.DONGLE_INFO) {
+    BackHandler(enabled = !showHiddenDebugSpeed && !showDiagnosticsScreen && activeDestination == AppDestination.DONGLE_INFO) {
         activeDestination = AppDestination.SWITCHER
     }
 
@@ -299,7 +301,13 @@ fun UsbSwitcherScreen(
         }
     }
 
-    if (showHiddenDebugSpeed) {
+    if (showDiagnosticsScreen) {
+        DiagnosticsScreen(
+            sessionSnapshot = state.sessionSnapshot,
+            vpnSnapshot = state.vpnSnapshot,
+            onClose = { showDiagnosticsScreen = false },
+        )
+    } else if (showHiddenDebugSpeed) {
         DebugSpeedScreen(
             onClose = { showHiddenDebugSpeed = false },
         )
@@ -417,6 +425,17 @@ fun UsbSwitcherScreen(
                     }
                 },
                 actions = {
+                    IconButton(
+                        onClick = { showDiagnosticsScreen = true },
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("speed_diagnosis_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Speed,
+                            contentDescription = stringResource(R.string.action_speed_diagnosis),
+                        )
+                    }
                     IconButton(
                         onClick = { onOpenUpdateDialog(true) },
                         modifier = Modifier

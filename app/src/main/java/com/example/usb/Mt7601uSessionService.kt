@@ -110,6 +110,17 @@ object Mt7601uSessionController {
     fun sendVpnArpProbe(targetIpBytes: ByteArray): Boolean =
         activeEngine?.sendVpnArpProbe(targetIpBytes) ?: false
 
+    suspend fun runDiagnosticsPing(
+        targetIpBytes: ByteArray,
+        count: Int = 5,
+    ): Mt7601uSessionEngine.DiagnosticsPingProbeResult? =
+        activeEngine?.runDiagnosticsPing(targetIpBytes, count)
+
+    suspend fun runDiagnosticsDnsLookup(
+        domain: String = Mt7601uSessionFrames.DEFAULT_DNS_QUERY_DOMAIN,
+    ): Pair<Boolean, String>? =
+        activeEngine?.runDiagnosticsDnsLookup(domain)
+
     fun setSupervisorHoldForeground(hold: Boolean) {
         supervisorHoldForeground = hold
     }

@@ -32,6 +32,20 @@ data class SpeedDebugTelemetry(
     val txRetries: Long = 0L,
     val rxErrors: Long = 0L,
     val drops: Long = 0L,
+    val txQueueFullDrops: Long = 0L,
+    val queueDepthAvg: Double = 0.0,
+    val queueDepthMax: Int = 0,
+    val currentQueueDepth: Int = 0,
+    val usbReadAvgMs: Double = 0.0,
+    val usbReadMaxMs: Double = 0.0,
+    val usbWriteAvgMs: Double = 0.0,
+    val usbWriteMaxMs: Double = 0.0,
+    val packetProcAvgMs: Double = 0.0,
+    val packetProcMaxMs: Double = 0.0,
+    val vpnTunAvgMs: Double = 0.0,
+    val vpnTunMaxMs: Double = 0.0,
+    val deauthOrHandshakeFailed: Boolean = false,
+    val lastAuthFailureDetail: String? = null,
     val activePhyLabel: String = "OFDM",
     val activeRateMbps: Int = 54,
     val speedTestRunning: Boolean = false,
@@ -41,6 +55,75 @@ data class SpeedDebugTelemetry(
     val speedTestSummary: String = "Tap Start Speed Test to measure throughput.",
     val lastOneSecSummary: String = "",
 )
+
+private class LatencyWindowAccumulator {
+    private var count: Long = 0L
+    private var sumNs: Long = 0L
+    private var maxNs: Long = 0L
+
+    @Synchronized
+    fun recordNs(durationNs: Long) {
+        if (durationNs < 0L) return
+        count++
+        sumNs += durationNs
+        if (durationNs > maxNs) maxNs = durationNs
+    }
+
+    @Synchronized
+    fun snapshotAndReset(): Pair<Double, Double> {
+        val avgMs = if (count > 0L) (sumNs.toDouble() / count.toDouble()) / 1_000_000.0 else 0.0
+        val maxMs = maxNs.toDouble() / 1_000_000.0
+        count = 0L
+        sumNs = 0L
+        maxNs = 0L
+        return avgMs to maxMs
+    }
+
+    @Synchronized
+    fun reset() {
+        count = 0L
+        sumNs = 0L
+        maxNs = 0L
+    }
+}
+
+private class QueueDepthWindowAccumulator {
+    private var samples: Long = 0L
+    private var sumDepth: Long = 0L
+    private var windowMaxDepth: Int = 0
+    private var allTimeMaxDepth: Int = 0
+    @Volatile
+    private var latestDepth: Int = 0
+
+    @Synchronized
+    fun record(depth: Int) {
+        val clamped = depth.coerceAtLeast(0)
+        latestDepth = clamped
+        samples++
+        sumDepth += clamped
+        if (clamped > windowMaxDepth) windowMaxDepth = clamped
+        if (clamped > allTimeMaxDepth) allTimeMaxDepth = clamped
+    }
+
+    @Synchronized
+    fun snapshotAndResetWindow(): Triple<Double, Int, Int> {
+        val avg = if (samples > 0L) sumDepth.toDouble() / samples.toDouble() else latestDepth.toDouble()
+        val max = maxOf(windowMaxDepth, allTimeMaxDepth)
+        samples = 0L
+        sumDepth = 0L
+        windowMaxDepth = 0
+        return Triple(avg, max, latestDepth)
+    }
+
+    @Synchronized
+    fun reset() {
+        samples = 0L
+        sumDepth = 0L
+        windowMaxDepth = 0
+        allTimeMaxDepth = 0
+        latestDepth = 0
+    }
+}
 
 object SpeedDebugController {
 
@@ -57,13 +140,26 @@ object SpeedDebugController {
     private val txRetryCount = AtomicLong(0L)
     private val rxErrorCount = AtomicLong(0L)
     private val dropCount = AtomicLong(0L)
+    private val txQueueFullDropCount = AtomicLong(0L)
     private val lastWindowAtMs = AtomicLong(0L)
+
+    private val usbReadLatency = LatencyWindowAccumulator()
+    private val usbWriteLatency = LatencyWindowAccumulator()
+    private val packetProcLatency = LatencyWindowAccumulator()
+    private val vpnTunLatency = LatencyWindowAccumulator()
+    private val queueDepthStats = QueueDepthWindowAccumulator()
 
     @Volatile
     private var currentPhyLabel: String = "OFDM"
 
     @Volatile
     private var currentRateMbps: Int = 54
+
+    @Volatile
+    private var deauthOrHandshakeFailedFlag: Boolean = false
+
+    @Volatile
+    private var lastAuthFailureDetailText: String? = null
 
     fun currentSettings(): SpeedDebugSettings = _settings.value
 
@@ -122,6 +218,54 @@ object SpeedDebugController {
         dropCount.addAndGet(count)
     }
 
+    fun recordTxQueueFullDrops(count: Long = 1L) {
+        if (count <= 0L) return
+        txQueueFullDropCount.addAndGet(count)
+        dropCount.addAndGet(count)
+    }
+
+    fun recordQueueDepth(depth: Int) {
+        queueDepthStats.record(depth)
+    }
+
+    fun recordUsbReadLatencyNs(durationNs: Long) {
+        usbReadLatency.recordNs(durationNs)
+    }
+
+    fun recordUsbWriteLatencyNs(durationNs: Long) {
+        usbWriteLatency.recordNs(durationNs)
+    }
+
+    fun recordPacketProcessingLatencyNs(durationNs: Long) {
+        packetProcLatency.recordNs(durationNs)
+    }
+
+    fun recordVpnTunLatencyNs(durationNs: Long) {
+        vpnTunLatency.recordNs(durationNs)
+    }
+
+    fun reportDeauthOrHandshakeFailure(detail: String?) {
+        deauthOrHandshakeFailedFlag = true
+        lastAuthFailureDetailText = detail
+        _telemetry.update {
+            it.copy(
+                deauthOrHandshakeFailed = true,
+                lastAuthFailureDetail = detail,
+            )
+        }
+    }
+
+    fun clearDeauthOrHandshakeFailure() {
+        deauthOrHandshakeFailedFlag = false
+        lastAuthFailureDetailText = null
+        _telemetry.update {
+            it.copy(
+                deauthOrHandshakeFailed = false,
+                lastAuthFailureDetail = null,
+            )
+        }
+    }
+
     fun updatePhyAndRate(phyLabel: String, rateMbps: Int) {
         currentPhyLabel = phyLabel
         currentRateMbps = rateMbps
@@ -142,6 +286,12 @@ object SpeedDebugController {
         val txMbps = (txWindow * 8.0) / (deltaMs * 1000.0)
         val rxMbps = (rxWindow * 8.0) / (deltaMs * 1000.0)
 
+        val (usbReadAvg, usbReadMax) = usbReadLatency.snapshotAndReset()
+        val (usbWriteAvg, usbWriteMax) = usbWriteLatency.snapshotAndReset()
+        val (pktProcAvg, pktProcMax) = packetProcLatency.snapshotAndReset()
+        val (vpnTunAvg, vpnTunMax) = vpnTunLatency.snapshotAndReset()
+        val (qDepthAvg, qDepthMax, curQDepth) = queueDepthStats.snapshotAndResetWindow()
+
         var updatedSnapshot = _telemetry.value
         _telemetry.update { current ->
             val next = current.copy(
@@ -154,6 +304,20 @@ object SpeedDebugController {
                 txRetries = txRetryCount.get(),
                 rxErrors = rxErrorCount.get(),
                 drops = dropCount.get(),
+                txQueueFullDrops = txQueueFullDropCount.get(),
+                queueDepthAvg = qDepthAvg,
+                queueDepthMax = qDepthMax,
+                currentQueueDepth = curQDepth,
+                usbReadAvgMs = usbReadAvg,
+                usbReadMaxMs = usbReadMax,
+                usbWriteAvgMs = usbWriteAvg,
+                usbWriteMaxMs = usbWriteMax,
+                packetProcAvgMs = pktProcAvg,
+                packetProcMaxMs = pktProcMax,
+                vpnTunAvgMs = vpnTunAvg,
+                vpnTunMaxMs = vpnTunMax,
+                deauthOrHandshakeFailed = deauthOrHandshakeFailedFlag,
+                lastAuthFailureDetail = lastAuthFailureDetailText,
                 activePhyLabel = currentPhyLabel,
                 activeRateMbps = currentRateMbps,
                 lastOneSecSummary = summaryNote ?: current.lastOneSecSummary,
@@ -192,7 +356,15 @@ object SpeedDebugController {
         txRetryCount.set(0L)
         rxErrorCount.set(0L)
         dropCount.set(0L)
+        txQueueFullDropCount.set(0L)
         lastWindowAtMs.set(0L)
+        usbReadLatency.reset()
+        usbWriteLatency.reset()
+        packetProcLatency.reset()
+        vpnTunLatency.reset()
+        queueDepthStats.reset()
+        deauthOrHandshakeFailedFlag = false
+        lastAuthFailureDetailText = null
         _telemetry.update {
             SpeedDebugTelemetry(
                 activePhyLabel = currentPhyLabel,

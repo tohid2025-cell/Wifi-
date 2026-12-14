@@ -632,6 +632,7 @@ data class Mt7601uSessionSnapshot(
     val ssid: String? = null,
     val apBssid: String? = null,
     val channel: Int? = null,
+    val apRssiDbm: Int? = null,
     val leasedIp: String? = null,
     val subnetMask: String? = null,
     val routerIp: String? = null,

@@ -284,6 +284,214 @@ object Mt7601uVpnPackets {
         return mpdu
     }
 
+    enum class TxPacketPriority {
+        TCP_ACK,
+        SMALL_CONTROL,
+        NORMAL,
+    }
+
+    private const val SMALL_PACKET_THRESHOLD_BYTES = 160
+    private const val TCP_ACK_MAX_PAYLOAD_BYTES = 64
+
+    /**
+     * Classifies a raw IPv4 packet for TX prioritization:
+     * - TCP_ACK: IPv4 TCP packet with ACK flag set and small/zero payload (<= 64 B) — highest priority, never dropped for bulk traffic.
+     * - SMALL_CONTROL: ICMP, DNS (UDP port 53), or small control packets <= 160 B.
+     * - NORMAL: Larger bulk data packets.
+     */
+    fun classifyIpv4PacketPriority(
+        packet: ByteArray,
+        offset: Int = 0,
+        len: Int = packet.size - offset,
+    ): TxPacketPriority {
+        if (offset < 0 || len < MIN_IPV4_HDR_LEN || offset + len > packet.size) {
+            return TxPacketPriority.SMALL_CONTROL
+        }
+        val ver = (packet[offset].toInt() ushr 4) and 0x0F
+        if (ver != 4) return TxPacketPriority.SMALL_CONTROL
+        val ihl = (packet[offset].toInt() and 0x0F) * 4
+        if (ihl < MIN_IPV4_HDR_LEN || ihl > len) return TxPacketPriority.SMALL_CONTROL
+
+        val proto = packet[offset + 9].toInt() and 0xFF
+        if (proto == 6 && len >= ihl + 20) { // TCP
+            val tcpOff = offset + ihl
+            val tcpHdrLen = ((packet[tcpOff + 12].toInt() ushr 4) and 0x0F) * 4
+            val flags = packet[tcpOff + 13].toInt() and 0xFF
+            val payloadLen = (len - ihl - tcpHdrLen).coerceAtLeast(0)
+            val isAck = (flags and 0x10) != 0
+            val isSynOrFinOrRst = (flags and 0x07) != 0
+            if ((isAck && payloadLen <= TCP_ACK_MAX_PAYLOAD_BYTES) || (isSynOrFinOrRst && payloadLen <= TCP_ACK_MAX_PAYLOAD_BYTES)) {
+                return TxPacketPriority.TCP_ACK
+            }
+        }
+        if (proto == 1) { // ICMP
+            return TxPacketPriority.SMALL_CONTROL
+        }
+        if (proto == 17 && len >= ihl + 8) { // UDP
+            val udpOff = offset + ihl
+            val srcPort = ((packet[udpOff].toInt() and 0xFF) shl 8) or (packet[udpOff + 1].toInt() and 0xFF)
+            val dstPort = ((packet[udpOff + 2].toInt() and 0xFF) shl 8) or (packet[udpOff + 3].toInt() and 0xFF)
+            if (srcPort == 53 || dstPort == 53) {
+                return TxPacketPriority.SMALL_CONTROL
+            }
+        }
+        return if (len <= SMALL_PACKET_THRESHOLD_BYTES) {
+            TxPacketPriority.SMALL_CONTROL
+        } else {
+            TxPacketPriority.NORMAL
+        }
+    }
+
+    /**
+     * Classifies an 802.11 Data MPDU (24B MAC header + 8B LLC/SNAP + payload).
+     */
+    fun classifyProtectedMpduPriority(mpdu: ByteArray): TxPacketPriority {
+        if (mpdu.size < 32) return TxPacketPriority.SMALL_CONTROL
+        val etherType = ((mpdu[30].toInt() and 0xFF) shl 8) or (mpdu[31].toInt() and 0xFF)
+        if (etherType == 0x0806 || etherType == 0x888E) { // ARP or EAPOL
+            return TxPacketPriority.TCP_ACK
+        }
+        if (etherType == 0x0800) {
+            return classifyIpv4PacketPriority(mpdu, offset = 32, len = mpdu.size - 32)
+        }
+        return if (mpdu.size <= 32 + SMALL_PACKET_THRESHOLD_BYTES) {
+            TxPacketPriority.SMALL_CONTROL
+        } else {
+            TxPacketPriority.NORMAL
+        }
+    }
+
+    /**
+     * Thread-safe priority-aware bounded TX queue (default capacity = 512).
+     *
+     * Drains TCP_ACK -> SMALL_CONTROL -> NORMAL.
+     * On overflow at [capacity]:
+     * - Evicts oldest NORMAL (large) packet first so ACKs/small packets are preserved.
+     * - If NORMAL is empty and incoming is TCP_ACK, evicts oldest SMALL_CONTROL packet.
+     * - NEVER drops an incoming TCP_ACK unless all [capacity] slots are already TCP_ACK.
+     */
+    class PrioritizedTxQueue<T>(
+        val capacity: Int = 512,
+        private val onEvict: ((T) -> Unit)? = null,
+    ) {
+        private val lock = java.util.concurrent.locks.ReentrantLock()
+        private val notEmpty = lock.newCondition()
+        private val ackQueue = ArrayDeque<T>()
+        private val smallQueue = ArrayDeque<T>()
+        private val normalQueue = ArrayDeque<T>()
+
+        fun offer(item: T, priority: TxPacketPriority): OfferOutcome {
+            lock.lock()
+            try {
+                var evictedLarge = false
+                val total = ackQueue.size + smallQueue.size + normalQueue.size
+                if (total >= capacity) {
+                    when {
+                        normalQueue.isNotEmpty() -> {
+                            val dropped = normalQueue.removeFirst()
+                            onEvict?.invoke(dropped)
+                            evictedLarge = true
+                        }
+                        priority == TxPacketPriority.TCP_ACK && smallQueue.isNotEmpty() -> {
+                            val dropped = smallQueue.removeFirst()
+                            onEvict?.invoke(dropped)
+                            evictedLarge = true
+                        }
+                        else -> {
+                            return OfferOutcome(accepted = false, evictedOldest = false, newDepth = total)
+                        }
+                    }
+                }
+                when (priority) {
+                    TxPacketPriority.TCP_ACK -> ackQueue.addLast(item)
+                    TxPacketPriority.SMALL_CONTROL -> smallQueue.addLast(item)
+                    TxPacketPriority.NORMAL -> normalQueue.addLast(item)
+                }
+                val newTotal = ackQueue.size + smallQueue.size + normalQueue.size
+                notEmpty.signal()
+                return OfferOutcome(accepted = true, evictedOldest = evictedLarge, newDepth = newTotal)
+            } finally {
+                lock.unlock()
+            }
+        }
+
+        fun poll(timeoutMs: Long): T? {
+            var remainingNs = java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(0L))
+            lock.lock()
+            try {
+                while (ackQueue.isEmpty() && smallQueue.isEmpty() && normalQueue.isEmpty()) {
+                    if (remainingNs <= 0L) return null
+                    remainingNs = notEmpty.awaitNanos(remainingNs)
+                }
+                return popHighestPriorityLocked()
+            } finally {
+                lock.unlock()
+            }
+        }
+
+        fun pollImmediate(): T? {
+            lock.lock()
+            try {
+                return popHighestPriorityLocked()
+            } finally {
+                lock.unlock()
+            }
+        }
+
+        fun drainUpTo(maxItems: Int, dest: MutableList<T>): Int {
+            lock.lock()
+            try {
+                var count = 0
+                while (count < maxItems) {
+                    val next = popHighestPriorityLocked() ?: break
+                    dest.add(next)
+                    count++
+                }
+                return count
+            } finally {
+                lock.unlock()
+            }
+        }
+
+        fun size(): Int {
+            lock.lock()
+            try {
+                return ackQueue.size + smallQueue.size + normalQueue.size
+            } finally {
+                lock.unlock()
+            }
+        }
+
+        fun clearAndCollect(): List<T> {
+            lock.lock()
+            try {
+                val all = ArrayList<T>(ackQueue.size + smallQueue.size + normalQueue.size)
+                all.addAll(ackQueue)
+                all.addAll(smallQueue)
+                all.addAll(normalQueue)
+                ackQueue.clear()
+                smallQueue.clear()
+                normalQueue.clear()
+                return all
+            } finally {
+                lock.unlock()
+            }
+        }
+
+        private fun popHighestPriorityLocked(): T? = when {
+            ackQueue.isNotEmpty() -> ackQueue.removeFirst()
+            smallQueue.isNotEmpty() -> smallQueue.removeFirst()
+            normalQueue.isNotEmpty() -> normalQueue.removeFirst()
+            else -> null
+        }
+
+        data class OfferOutcome(
+            val accepted: Boolean,
+            val evictedOldest: Boolean,
+            val newDepth: Int,
+        )
+    }
+
     /**
      * Thread-safe on-subnet ARP cache and small bounded queue for packets waiting on ARP resolution.
      */

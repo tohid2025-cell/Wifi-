@@ -84,4 +84,8 @@
     <string name="action_start_speed_test">Start Speed Test</string>
     <string name="action_stop_speed_test">Stop Speed Test</string>
     <string name="action_reset_counters">Reset Counters</string>
+    <string name="title_speed_diagnosis">Speed &amp; Diagnosis</string>
+    <string name="action_speed_diagnosis">Speed &amp; Diagnosis</string>
+    <string name="action_start_test">Start Test</string>
+    <string name="action_stop_test">Stop Test</string>
 </resources>
