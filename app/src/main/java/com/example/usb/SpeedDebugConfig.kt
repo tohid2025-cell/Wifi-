@@ -12,13 +12,15 @@ data class SpeedDebugSettings(
     val vpnFastLoop: Boolean = false,
     val mtu1500: Boolean = false,
     val htRatesEnabled: Boolean = false,
+    val txAggregationEnabled: Boolean = true,
     val speedTestTargetUrl: String = DEFAULT_SPEED_TEST_URL,
 ) {
     val activeMtu: Int
         get() = if (mtu1500) 1500 else 1400
 
     companion object {
-        const val DEFAULT_SPEED_TEST_URL = "http://192.168.1.1/"
+        const val DEFAULT_SPEED_TEST_URL = "https://speed.cloudflare.com/__down?bytes=25000000"
+        const val DEFAULT_SPEED_TEST_UPLOAD_URL = "https://speed.cloudflare.com/__up"
     }
 }
 
@@ -40,6 +42,9 @@ data class SpeedDebugTelemetry(
     val usbReadMaxMs: Double = 0.0,
     val usbWriteAvgMs: Double = 0.0,
     val usbWriteMaxMs: Double = 0.0,
+    val usbWritePerTransferAvgMs: Double = 0.0,
+    val usbWritePerTransferMaxMs: Double = 0.0,
+    val txPacketsPerTransferAvg: Double = 0.0,
     val packetProcAvgMs: Double = 0.0,
     val packetProcMaxMs: Double = 0.0,
     val vpnTunAvgMs: Double = 0.0,
@@ -125,6 +130,43 @@ private class QueueDepthWindowAccumulator {
     }
 }
 
+private class TxTransferWindowAccumulator {
+    private var transferCount: Long = 0L
+    private var totalPackets: Long = 0L
+    private var sumNs: Long = 0L
+    private var maxNs: Long = 0L
+
+    @Synchronized
+    fun record(durationNs: Long, packetCount: Int) {
+        if (durationNs >= 0L) {
+            sumNs += durationNs
+            if (durationNs > maxNs) maxNs = durationNs
+        }
+        transferCount++
+        totalPackets += packetCount.coerceAtLeast(1)
+    }
+
+    @Synchronized
+    fun snapshotAndReset(): Triple<Double, Double, Double> {
+        val avgMs = if (transferCount > 0L) (sumNs.toDouble() / transferCount.toDouble()) / 1_000_000.0 else 0.0
+        val maxMs = maxNs.toDouble() / 1_000_000.0
+        val avgPkts = if (transferCount > 0L) totalPackets.toDouble() / transferCount.toDouble() else 0.0
+        transferCount = 0L
+        totalPackets = 0L
+        sumNs = 0L
+        maxNs = 0L
+        return Triple(avgMs, maxMs, avgPkts)
+    }
+
+    @Synchronized
+    fun reset() {
+        transferCount = 0L
+        totalPackets = 0L
+        sumNs = 0L
+        maxNs = 0L
+    }
+}
+
 object SpeedDebugController {
 
     private val _settings = MutableStateFlow(SpeedDebugSettings())
@@ -145,6 +187,7 @@ object SpeedDebugController {
 
     private val usbReadLatency = LatencyWindowAccumulator()
     private val usbWriteLatency = LatencyWindowAccumulator()
+    private val txTransferStats = TxTransferWindowAccumulator()
     private val packetProcLatency = LatencyWindowAccumulator()
     private val vpnTunLatency = LatencyWindowAccumulator()
     private val queueDepthStats = QueueDepthWindowAccumulator()
@@ -181,6 +224,10 @@ object SpeedDebugController {
 
     fun setHtRatesEnabled(enabled: Boolean) {
         _settings.update { it.copy(htRatesEnabled = enabled) }
+    }
+
+    fun setTxAggregationEnabled(enabled: Boolean) {
+        _settings.update { it.copy(txAggregationEnabled = enabled) }
     }
 
     fun setSpeedTestTargetUrl(url: String) {
@@ -233,7 +280,12 @@ object SpeedDebugController {
     }
 
     fun recordUsbWriteLatencyNs(durationNs: Long) {
+        recordTxTransferMetrics(durationNs, packetCount = 1)
+    }
+
+    fun recordTxTransferMetrics(durationNs: Long, packetCount: Int) {
         usbWriteLatency.recordNs(durationNs)
+        txTransferStats.record(durationNs, packetCount)
     }
 
     fun recordPacketProcessingLatencyNs(durationNs: Long) {
@@ -288,6 +340,7 @@ object SpeedDebugController {
 
         val (usbReadAvg, usbReadMax) = usbReadLatency.snapshotAndReset()
         val (usbWriteAvg, usbWriteMax) = usbWriteLatency.snapshotAndReset()
+        val (usbXferAvg, usbXferMax, pktsPerXferAvg) = txTransferStats.snapshotAndReset()
         val (pktProcAvg, pktProcMax) = packetProcLatency.snapshotAndReset()
         val (vpnTunAvg, vpnTunMax) = vpnTunLatency.snapshotAndReset()
         val (qDepthAvg, qDepthMax, curQDepth) = queueDepthStats.snapshotAndResetWindow()
@@ -312,6 +365,9 @@ object SpeedDebugController {
                 usbReadMaxMs = usbReadMax,
                 usbWriteAvgMs = usbWriteAvg,
                 usbWriteMaxMs = usbWriteMax,
+                usbWritePerTransferAvgMs = usbXferAvg,
+                usbWritePerTransferMaxMs = usbXferMax,
+                txPacketsPerTransferAvg = pktsPerXferAvg,
                 packetProcAvgMs = pktProcAvg,
                 packetProcMaxMs = pktProcMax,
                 vpnTunAvgMs = vpnTunAvg,
@@ -360,6 +416,7 @@ object SpeedDebugController {
         lastWindowAtMs.set(0L)
         usbReadLatency.reset()
         usbWriteLatency.reset()
+        txTransferStats.reset()
         packetProcLatency.reset()
         vpnTunLatency.reset()
         queueDepthStats.reset()

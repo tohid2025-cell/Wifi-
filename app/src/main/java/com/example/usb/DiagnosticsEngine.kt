@@ -163,15 +163,36 @@ object DiagnosticsAnalyzer {
         }
 
         val routerAvg = diag.routerPing.avgMs ?: 0.0
-        if (diag.routerPing.ran && (routerAvg > 10.0 || diag.routerPing.lossPercent > 0.0)) {
-            val rttText = diag.routerPing.avgMs?.let { "${"%.1f".format(Locale.US, it)} ms avg" } ?: "no reply"
-            val lossText = "${"%.0f".format(Locale.US, diag.routerPing.lossPercent)}% loss"
+        val queueDepthHigh = telemetry.queueDepthAvg >= 4.0 || telemetry.queueDepthMax >= 16 || queueDrops > 0L
+        val rssiWeak = session.apRssiDbm != null && session.apRssiDbm < -75
+
+        if (diag.routerPing.ran && routerAvg > 10.0 && queueDepthHigh && !rssiWeak) {
+            val rttText = "${"%.1f".format(Locale.US, routerAvg)} ms avg"
+            val qText = "queue avg=${"%.1f".format(Locale.US, telemetry.queueDepthAvg)}, max=${telemetry.queueDepthMax}"
+            detected += CandidateIssue(
+                priority = 6,
+                id = "bufferbloat",
+                headline = "Router ping is high because the send queue is full (bufferbloat), not weak signal.",
+                explanation = "Router ping averaged $rttText while the send queue was backed up ($qText).",
+                severity = DiagnosisSeverity.WARNING,
+            )
+        }
+
+        if (rssiWeak) {
+            val sigText = "${session.apRssiDbm} dBm"
+            val rttNote = if (diag.routerPing.ran && (routerAvg > 10.0 || diag.routerPing.lossPercent > 0.0)) {
+                val rttText = diag.routerPing.avgMs?.let { "${"%.1f".format(Locale.US, it)} ms avg" } ?: "no reply"
+                val lossText = "${"%.0f".format(Locale.US, diag.routerPing.lossPercent)}% loss"
+                " Router ping showed $lossText ($rttText)."
+            } else {
+                ""
+            }
             detected += CandidateIssue(
                 priority = 6,
                 id = "weak_wifi",
                 headline = "Weak or noisy Wi-Fi link.",
-                explanation = "Router ping showed $lossText ($rttText). Move closer to the router or reduce 2.4 GHz interference.",
-                severity = if (!diag.routerPing.passed || diag.routerPing.lossPercent >= 40.0) {
+                explanation = "Signal strength is weak ($sigText, below -75 dBm).$rttNote Move closer to the router or reduce 2.4 GHz interference.",
+                severity = if (!diag.routerPing.passed || diag.routerPing.lossPercent >= 40.0 || (session.apRssiDbm ?: 0) < -82) {
                     DiagnosisSeverity.CRITICAL
                 } else {
                     DiagnosisSeverity.WARNING
@@ -264,12 +285,13 @@ object DiagnosticsAnalyzer {
         val totalDrops = maxOf(telemetry.drops, vpn.txDropQueueFull + vpn.txDropOther + vpn.txDropArpTimeout + vpn.rxDropOther)
         val rxErr = maxOf(telemetry.rxErrors, vpn.rxErrors, session.rxErrorCount.toLong())
         sb.appendLine(
-            "TX queueFull drops=$queueDrops | TX retries=${telemetry.txRetries} | RX errors=$rxErr | Drops=$totalDrops | Queue depth avg=${formatDecimal(telemetry.queueDepthAvg)} / max=${telemetry.queueDepthMax}",
+            "TX queueFull drops=$queueDrops | TX retries=${telemetry.txRetries} | RX errors=$rxErr | Drops=$totalDrops | Queue depth avg=${formatDecimal(telemetry.queueDepthAvg)} / max=${telemetry.queueDepthMax} | Packets per transfer (avg)=${formatDecimal(telemetry.txPacketsPerTransferAvg)}",
         )
         sb.appendLine()
         sb.appendLine("6. Latency Breakdown (avg / max ms per sec)")
         sb.appendLine("USB read: ${formatMsPair(telemetry.usbReadAvgMs, telemetry.usbReadMaxMs)}")
         sb.appendLine("USB write: ${formatMsPair(telemetry.usbWriteAvgMs, telemetry.usbWriteMaxMs)}")
+        sb.appendLine("USB write time per transfer: ${formatMsPair(telemetry.usbWritePerTransferAvgMs, telemetry.usbWritePerTransferMaxMs)}")
         sb.appendLine("Packet processing: ${formatMsPair(telemetry.packetProcAvgMs, telemetry.packetProcMaxMs)}")
         sb.appendLine("VPN TUN read/write: ${formatMsPair(telemetry.vpnTunAvgMs, telemetry.vpnTunMaxMs)}")
         sb.appendLine()
@@ -389,28 +411,18 @@ object DiagnosticsRunner {
                 recomputeIssues()
                 if (!isActive) return@launch
 
-                // 3. Built-in Download & Upload test
-                val configuredUrl = SpeedDebugController.currentSettings().speedTestTargetUrl.trim()
-                val rawTarget = if (configuredUrl.isEmpty() || configuredUrl == SpeedDebugSettings.DEFAULT_SPEED_TEST_URL) {
-                    "http://$routerIp/"
-                } else {
-                    configuredUrl
-                }
-                val normalizedUrl = if (rawTarget.startsWith("http://", ignoreCase = true) ||
-                    rawTarget.startsWith("https://", ignoreCase = true)
-                ) {
-                    rawTarget
-                } else {
-                    "http://$rawTarget"
-                }
+                // 3. Built-in HTTPS Download & Upload test (no HTTP to router, no cleartext)
+                val (downloadUrl, uploadUrl) = SpeedTestRunner.resolveHttpsSpeedTestUrls(
+                    SpeedDebugController.currentSettings().speedTestTargetUrl,
+                )
 
                 _state.update {
                     it.copy(
-                        phase = "Testing download speed...",
-                        downloadNote = "Running against $normalizedUrl...",
+                        phase = "Testing download speed (HTTPS)...",
+                        downloadNote = "Running against $downloadUrl...",
                     )
                 }
-                val (dlMbps, dlNote) = measureHttpDownload(normalizedUrl) { liveDl ->
+                val (dlMbps, dlNote) = measureHttpDownload(downloadUrl) { liveDl ->
                     if (isActive) {
                         _state.update {
                             it.copy(
@@ -425,11 +437,11 @@ object DiagnosticsRunner {
 
                 _state.update {
                     it.copy(
-                        phase = "Testing upload speed...",
-                        uploadNote = "Running against $normalizedUrl...",
+                        phase = "Testing upload speed (HTTPS)...",
+                        uploadNote = "Running against $uploadUrl...",
                     )
                 }
-                val (ulMbps, ulNote) = measureHttpUpload(normalizedUrl) { liveUl ->
+                val (ulMbps, ulNote) = measureHttpUpload(uploadUrl) { liveUl ->
                     if (isActive) {
                         _state.update {
                             it.copy(

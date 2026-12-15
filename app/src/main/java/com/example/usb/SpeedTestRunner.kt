@@ -23,16 +23,37 @@ object SpeedTestRunner {
     @Volatile
     private var activeJob: Job? = null
 
+    fun resolveHttpsSpeedTestUrls(rawTarget: String): Pair<String, String> {
+        val cleaned = rawTarget.trim()
+        if (cleaned.isEmpty()) {
+            return SpeedDebugSettings.DEFAULT_SPEED_TEST_URL to SpeedDebugSettings.DEFAULT_SPEED_TEST_UPLOAD_URL
+        }
+        val withoutScheme = when {
+            cleaned.startsWith("https://", ignoreCase = true) -> cleaned.substring(8)
+            cleaned.startsWith("http://", ignoreCase = true) -> cleaned.substring(7)
+            else -> cleaned
+        }
+        val hostPart = withoutScheme.substringBefore('/').substringBefore(':').lowercase(Locale.US)
+        val isLocalRouterOrLan = hostPart == "localhost" ||
+            hostPart.startsWith("192.168.") ||
+            hostPart.startsWith("10.") ||
+            hostPart.startsWith("127.") ||
+            Regex("^172\\.(1[6-9]|2\\d|3[0-1])\\..*").matches(hostPart)
+        if (hostPart.isEmpty() || isLocalRouterOrLan) {
+            return SpeedDebugSettings.DEFAULT_SPEED_TEST_URL to SpeedDebugSettings.DEFAULT_SPEED_TEST_UPLOAD_URL
+        }
+        val downloadUrl = "https://$withoutScheme"
+        val uploadUrl = if (hostPart == "speed.cloudflare.com") {
+            SpeedDebugSettings.DEFAULT_SPEED_TEST_UPLOAD_URL
+        } else {
+            downloadUrl
+        }
+        return downloadUrl to uploadUrl
+    }
+
     fun start(targetUrl: String) {
         stop()
-        val cleanUrl = targetUrl.trim().ifEmpty { SpeedDebugSettings.DEFAULT_SPEED_TEST_URL }
-        val normalizedUrl = if (cleanUrl.startsWith("http://", ignoreCase = true) ||
-            cleanUrl.startsWith("https://", ignoreCase = true)
-        ) {
-            cleanUrl
-        } else {
-            "http://$cleanUrl"
-        }
+        val (downloadUrl, uploadUrl) = resolveHttpsSpeedTestUrls(targetUrl)
 
         val job = scope.launch {
             var dlMbps = 0.0
@@ -42,13 +63,13 @@ object SpeedTestRunner {
             try {
                 SpeedDebugController.updateSpeedTestState(
                     running = true,
-                    phase = "Downloading from $normalizedUrl...",
+                    phase = "Downloading via HTTPS...",
                     downloadMbps = 0.0,
                     uploadMbps = 0.0,
-                    summary = "Running download test...",
+                    summary = "Running HTTPS download test ($downloadUrl)...",
                 )
 
-                val dlResult = measureHttpDownload(normalizedUrl) { liveDlMbps ->
+                val dlResult = measureHttpDownload(downloadUrl) { liveDlMbps ->
                     if (isActive) {
                         SpeedDebugController.updateSpeedTestState(
                             running = true,
@@ -64,12 +85,12 @@ object SpeedTestRunner {
 
                 SpeedDebugController.updateSpeedTestState(
                     running = true,
-                    phase = "Uploading to $normalizedUrl...",
+                    phase = "Uploading via HTTPS...",
                     downloadMbps = dlMbps,
-                    summary = "DL: $dlNote | Running upload test...",
+                    summary = "DL: $dlNote | Running HTTPS upload test...",
                 )
 
-                val ulResult = measureHttpUpload(normalizedUrl) { liveUlMbps ->
+                val ulResult = measureHttpUpload(uploadUrl) { liveUlMbps ->
                     if (isActive) {
                         SpeedDebugController.updateSpeedTestState(
                             running = true,
@@ -118,11 +139,12 @@ object SpeedTestRunner {
         urlStr: String,
         onProgressMbps: (Double) -> Unit,
     ): Pair<Double, String> {
+        require(urlStr.startsWith("https://", ignoreCase = true)) { "HTTPS required for speed test" }
         val url = URL(urlStr)
         val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
-            connectTimeout = 4000
-            readTimeout = 4000
+            connectTimeout = 6000
+            readTimeout = 6000
             useCaches = false
             setRequestProperty("Accept-Encoding", "identity")
         }
@@ -130,7 +152,7 @@ object SpeedTestRunner {
             val code = conn.responseCode
             val stream: InputStream? = if (code in 200..399) conn.inputStream else conn.errorStream
             if (stream == null) {
-                return 0.0 to "HTTP $code (empty body)"
+                return 0.0 to "HTTPS $code (empty body)"
             }
             val buf = ByteArray(32768)
             var totalBytes = 0L
@@ -160,7 +182,7 @@ object SpeedTestRunner {
             val totalSec = ((System.nanoTime() - startNs).coerceAtLeast(1_000_000L)) / 1_000_000_000.0
             val mbps = (totalBytes * 8.0) / (totalSec * 1_000_000.0)
             onProgressMbps(mbps)
-            mbps to "${formatMbps(mbps)} Mbps (${totalBytes / 1024} KB, HTTP $code)"
+            mbps to "${formatMbps(mbps)} Mbps (${totalBytes / 1024} KB, HTTPS $code)"
         } catch (e: Exception) {
             0.0 to "failed (${e.message ?: e::class.java.simpleName})"
         } finally {
@@ -172,12 +194,13 @@ object SpeedTestRunner {
         urlStr: String,
         onProgressMbps: (Double) -> Unit,
     ): Pair<Double, String> {
+        require(urlStr.startsWith("https://", ignoreCase = true)) { "HTTPS required for speed test" }
         val url = URL(urlStr)
         val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             doOutput = true
-            connectTimeout = 4000
-            readTimeout = 4000
+            connectTimeout = 6000
+            readTimeout = 6000
             useCaches = false
             setChunkedStreamingMode(32768)
             setRequestProperty("Content-Type", "application/octet-stream")
@@ -208,10 +231,11 @@ object SpeedTestRunner {
                 out.flush()
             }
             val code = runCatching { conn.responseCode }.getOrDefault(-1)
+            runCatching { (if (code in 200..399) conn.inputStream else conn.errorStream)?.close() }
             val totalSec = ((System.nanoTime() - startNs).coerceAtLeast(1_000_000L)) / 1_000_000_000.0
             val mbps = (totalBytes * 8.0) / (totalSec * 1_000_000.0)
             onProgressMbps(mbps)
-            mbps to "${formatMbps(mbps)} Mbps (${totalBytes / 1024} KB, HTTP $code)"
+            mbps to "${formatMbps(mbps)} Mbps (${totalBytes / 1024} KB, HTTPS $code)"
         } catch (e: Exception) {
             0.0 to "failed (${e.message ?: e::class.java.simpleName})"
         } finally {

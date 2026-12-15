@@ -408,18 +408,24 @@ private fun OptimizationTogglesCard(settings: SpeedDebugSettings) {
                         .testTag("debug_speed_reset_toggles_button"),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                 ) {
-                    Text("All OFF")
+                    Text("Defaults")
                 }
             }
 
             Text(
-                text = "Reconnect Step 17a / restart Step 17b VPN after changing MTU or HT association mode.",
+                text = "TX Aggregation is ON by default; turn it off if the link stalls. Reconnect Step 17a / restart Step 17b VPN after changing MTU or HT mode.",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
 
+            ToggleOptionRow(
+                label = stringResource(R.string.toggle_tx_aggregation),
+                checked = settings.txAggregationEnabled,
+                onCheckedChange = SpeedDebugController::setTxAggregationEnabled,
+                testTag = "toggle_tx_aggregation",
+            )
             ToggleOptionRow(
                 label = stringResource(R.string.toggle_parallel_rx_urbs),
                 checked = settings.parallelRxUrbs,

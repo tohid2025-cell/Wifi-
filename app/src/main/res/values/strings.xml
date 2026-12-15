@@ -80,6 +80,7 @@
     <string name="toggle_vpn_fast_loop">VPN Fast Loop (16 KB TUN, pooled buffers, 1 s stats)</string>
     <string name="toggle_mtu_1500">TUN MTU 1500 (OFF = 1400)</string>
     <string name="toggle_ht_rates">HT Rates (802.11n MCS 0–7, 20 MHz + OFDM fallback)</string>
+    <string name="toggle_tx_aggregation">TX Aggregation (8–16 KB multi-frame bursts)</string>
     <string name="label_speed_test_url">Speed Test Target URL</string>
     <string name="action_start_speed_test">Start Speed Test</string>
     <string name="action_stop_speed_test">Stop Speed Test</string>

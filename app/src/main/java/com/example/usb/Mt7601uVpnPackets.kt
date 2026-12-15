@@ -453,6 +453,32 @@ object Mt7601uVpnPackets {
             }
         }
 
+        fun drainWhileFits(
+            maxAdditionalItems: Int,
+            remainingSegmentBudget: Int,
+            segmentSizeOf: (T) -> Int,
+            dest: MutableList<T>,
+        ): Int {
+            if (maxAdditionalItems <= 0 || remainingSegmentBudget <= 0) return 0
+            lock.lock()
+            try {
+                var budget = remainingSegmentBudget
+                var count = 0
+                while (count < maxAdditionalItems) {
+                    val next = peekHighestPriorityLocked() ?: break
+                    val segSize = segmentSizeOf(next)
+                    if (segSize <= 0 || segSize > budget) break
+                    popHighestPriorityLocked()
+                    dest.add(next)
+                    budget -= segSize
+                    count++
+                }
+                return count
+            } finally {
+                lock.unlock()
+            }
+        }
+
         fun size(): Int {
             lock.lock()
             try {
@@ -476,6 +502,13 @@ object Mt7601uVpnPackets {
             } finally {
                 lock.unlock()
             }
+        }
+
+        private fun peekHighestPriorityLocked(): T? = when {
+            ackQueue.isNotEmpty() -> ackQueue.first()
+            smallQueue.isNotEmpty() -> smallQueue.first()
+            normalQueue.isNotEmpty() -> normalQueue.first()
+            else -> null
         }
 
         private fun popHighestPriorityLocked(): T? = when {

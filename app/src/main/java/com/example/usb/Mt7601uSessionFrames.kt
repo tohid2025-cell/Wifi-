@@ -51,8 +51,64 @@ object Mt7601uSessionFrames {
     const val DNS_CLASS_IN = 1
     const val DEFAULT_DNS_QUERY_DOMAIN = "example.com"
 
-    // reference/linux-mt7601u/mac.h:57
+    // reference/linux-mt7601u/mac.h:57 & dma.h:39
     const val MT_RXINFO_AMSDU = 1 shl 11
+    const val MT_TXD_PKT_INFO_NEXT_VLD = 1 shl 16
+    const val DEFAULT_TX_AGGR_MAX_BYTES = 16384
+
+    data class PackedTxBatch(
+        val transferBytes: ByteArray,
+        val packetCount: Int,
+    )
+
+    /**
+     * Packs 1 or more already-framed TX packets ([4B TXINFO][TXWI+pad+MPDU+pad][4B zero])
+     * into a single USB bulk-OUT transfer up to [maxTransferBytes] using MT_TXD_PKT_INFO_NEXT_VLD
+     * (reference/linux-mt7601u/dma.h:39), terminated by a single 4-byte 0x00000000 trailer.
+     */
+    fun packAggregatedTxBatch(
+        packets: List<ByteArray>,
+        maxTransferBytes: Int = DEFAULT_TX_AGGR_MAX_BYTES,
+    ): PackedTxBatch {
+        require(packets.isNotEmpty()) { "packets must not be empty" }
+        val first = packets[0]
+        if (packets.size == 1 || first.size < 28 || (first.size and 0x03) != 0 || first.size >= maxTransferBytes) {
+            return PackedTxBatch(transferBytes = first, packetCount = 1)
+        }
+
+        var segBytesTotal = first.size - 4
+        var count = 1
+        for (i in 1 until packets.size) {
+            val pkt = packets[i]
+            if (pkt.size < 28 || (pkt.size and 0x03) != 0) break
+            val segLen = pkt.size - 4
+            if (segBytesTotal + segLen + 4 > maxTransferBytes) break
+            segBytesTotal += segLen
+            count++
+        }
+
+        if (count == 1) {
+            return PackedTxBatch(transferBytes = first, packetCount = 1)
+        }
+
+        val out = ByteArray(segBytesTotal + 4)
+        var outPos = 0
+        for (i in 0 until count) {
+            val pkt = packets[i]
+            val segLen = pkt.size - 4
+            pkt.copyInto(out, destinationOffset = outPos, startIndex = 0, endIndex = segLen)
+            val txInfo = Mt7601uProtocol.decodeLe32(out, outPos)
+            val updatedTxInfo = if (i < count - 1) {
+                txInfo or MT_TXD_PKT_INFO_NEXT_VLD
+            } else {
+                txInfo and MT_TXD_PKT_INFO_NEXT_VLD.inv()
+            }
+            Mt7601uProtocol.writeLe32(out, outPos, updatedTxInfo)
+            outPos += segLen
+        }
+        // Final 4 bytes remain 0x00000000 (DMA end-of-chain sentinel)
+        return PackedTxBatch(transferBytes = out, packetCount = count)
+    }
     val LLC_SNAP_IPV6 = byteArrayOf(
         0xAA.toByte(),
         0xAA.toByte(),
@@ -682,6 +738,9 @@ object Mt7601uSessionFrames {
 
         while (remaining >= Mt7601uPassiveScanner.MT_RX_MIN_SEG_LEN) {
             val dmaLen = Mt7601uProtocol.decodeLe16(buffer, offset)
+            if (dmaLen == 0 && frames > 0 && isAllZeroSlice(buffer, offset, totalLen)) {
+                break
+            }
             if (dmaLen == 0 ||
                 (dmaLen and 0x03) != 0 ||
                 dmaLen < Mt7601uPassiveScanner.MT_RX_MIN_SEG_LEN ||
@@ -1240,6 +1299,13 @@ object Mt7601uSessionFrames {
                 answersIpv4 = answers,
             ),
         )
+    }
+
+    private fun isAllZeroSlice(buf: ByteArray, start: Int, endExclusive: Int): Boolean {
+        for (i in start until endExclusive) {
+            if (buf[i] != 0.toByte()) return false
+        }
+        return true
     }
 
     private fun isZeroIpv4At(buf: ByteArray, offset: Int): Boolean =

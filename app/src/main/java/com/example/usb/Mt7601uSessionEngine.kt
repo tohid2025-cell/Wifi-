@@ -67,8 +67,8 @@ class Mt7601uSessionEngine(
         const val NO_RX_TIMEOUT_MS = 10_000L
         const val RX_BULK_TIMEOUT_MS = 250
         const val TX_QUEUE_CAPACITY = 512
-        const val TX_URB_IN_FLIGHT_COUNT = 16
-        const val TX_URB_BUFFER_BYTES = 2048
+        const val TX_URB_IN_FLIGHT_COUNT = 8
+        const val TX_URB_BUFFER_BYTES = Mt7601uSessionFrames.DEFAULT_TX_AGGR_MAX_BYTES
         const val PING_COUNT_17A = 10
         const val PING_PAYLOAD_BYTES_17A = 1000
         const val PING_WAIT_MS = 1200L
@@ -302,7 +302,8 @@ class Mt7601uSessionEngine(
         val buffer: ByteBuffer,
         @Volatile var submittedAtNs: Long = 0L,
         @Volatile var expectedBytes: Int = 0,
-        @Volatile var ackDeferred: CompletableDeferred<Boolean>? = null,
+        @Volatile var packetCount: Int = 1,
+        @Volatile var ackDeferreds: List<CompletableDeferred<Boolean>> = emptyList(),
     )
 
     private data class ParsedRxChunk(
@@ -1319,7 +1320,7 @@ class Mt7601uSessionEngine(
             }
 
             val thread = Thread({
-                val batch = ArrayList<TxQueueItem>(16)
+                val batch = ArrayList<TxQueueItem>(32)
                 var lastStatDrainMs = 0L
                 var sentSinceStatDrain = 0
                 while (dataTxRunning && !disconnectRequested.get()) {
@@ -1334,60 +1335,57 @@ class Mt7601uSessionEngine(
                     }
                     batch.clear()
                     batch.add(first)
-                    dataTxQueue.drainUpTo(15, batch)
-                    SpeedDebugController.recordQueueDepth(dataTxQueue.size())
 
-                    for (i in 0 until batch.size) {
-                        val item = batch[i]
+                    val aggEnabled = SpeedDebugController.currentSettings().txAggregationEnabled
+                    if (aggEnabled) {
+                        val firstSegBudget = TX_URB_BUFFER_BYTES - first.pkt.size
+                        if (first.pkt.size >= 28 && (first.pkt.size and 0x03) == 0 && firstSegBudget > 0) {
+                            dataTxQueue.drainWhileFits(
+                                maxAdditionalItems = 31,
+                                remainingSegmentBudget = firstSegBudget,
+                                segmentSizeOf = { pktItem ->
+                                    val sz = pktItem.pkt.size
+                                    if (sz >= 28 && (sz and 0x03) == 0) sz - 4 else Int.MAX_VALUE
+                                },
+                                dest = batch,
+                            )
+                        }
+                        SpeedDebugController.recordQueueDepth(dataTxQueue.size())
                         if (!dataTxRunning || disconnectRequested.get()) {
-                            item.ackDeferred?.complete(false)
+                            for (item in batch) {
+                                item.ackDeferred?.complete(false)
+                            }
                             continue
                         }
-                        var submittedAsync = false
-                        if (useAsyncTxUrbs && item.pkt.size <= TX_URB_BUFFER_BYTES) {
-                            val slot = try {
-                                freeTxUrbs.poll(200L, TimeUnit.MILLISECONDS)
-                            } catch (_: InterruptedException) {
-                                null
-                            }
-                            if (slot != null && dataTxRunning && !disconnectRequested.get()) {
-                                slot.buffer.clear()
-                                slot.buffer.put(item.pkt)
-                                slot.buffer.flip()
-                                slot.expectedBytes = item.pkt.size
-                                slot.ackDeferred = item.ackDeferred
-                                slot.submittedAtNs = System.nanoTime()
-                                if (queueTxUsbRequestCompat(slot.request, slot.buffer, item.pkt.size)) {
-                                    submittedAsync = true
-                                    sentSinceStatDrain++
-                                } else {
-                                    slot.ackDeferred = null
-                                    slot.buffer.clear()
-                                    freeTxUrbs.offer(slot)
-                                }
-                            } else if (slot != null) {
-                                freeTxUrbs.offer(slot)
-                            }
-                        }
-                        if (!submittedAsync) {
-                            val t0 = System.nanoTime()
-                            val ret = stepConn.bulkTransfer(
-                                epTxMgmt,
-                                item.pkt,
-                                item.pkt.size,
-                                Mt7601uWpa2Connector.TX_BULK_TIMEOUT_MS,
+                        val packed = if (batch.size == 1) {
+                            Mt7601uSessionFrames.PackedTxBatch(transferBytes = first.pkt, packetCount = 1)
+                        } else {
+                            Mt7601uSessionFrames.packAggregatedTxBatch(
+                                packets = batch.map { it.pkt },
+                                maxTransferBytes = TX_URB_BUFFER_BYTES,
                             )
-                            val durNs = System.nanoTime() - t0
-                            SpeedDebugController.recordUsbWriteLatencyNs(durNs)
-                            val ok = ret == item.pkt.size
-                            if (ok) {
-                                sentSinceStatDrain++
-                                SpeedDebugController.recordTxBytes(item.pkt.size.toLong())
-                            } else {
-                                vpnTxUsbErrors.incrementAndGet()
-                                SpeedDebugController.recordDrops(1)
+                        }
+                        val deferreds = if (batch.any { it.ackDeferred != null }) {
+                            batch.mapNotNull { it.ackDeferred }
+                        } else {
+                            emptyList()
+                        }
+                        if (submitTxTransfer(packed.transferBytes, packed.packetCount, deferreds, useAsyncTxUrbs)) {
+                            sentSinceStatDrain += packed.packetCount
+                        }
+                    } else {
+                        dataTxQueue.drainUpTo(15, batch)
+                        SpeedDebugController.recordQueueDepth(dataTxQueue.size())
+                        for (i in 0 until batch.size) {
+                            val item = batch[i]
+                            if (!dataTxRunning || disconnectRequested.get()) {
+                                item.ackDeferred?.complete(false)
+                                continue
                             }
-                            item.ackDeferred?.complete(ok)
+                            val deferreds = item.ackDeferred?.let { listOf(it) } ?: emptyList()
+                            if (submitTxTransfer(item.pkt, 1, deferreds, useAsyncTxUrbs)) {
+                                sentSinceStatDrain++
+                            }
                         }
                     }
 
@@ -1407,6 +1405,60 @@ class Mt7601uSessionEngine(
         }
     }
 
+    private fun submitTxTransfer(
+        transferBytes: ByteArray,
+        packetCount: Int,
+        ackDeferreds: List<CompletableDeferred<Boolean>>,
+        useAsyncTxUrbs: Boolean,
+    ): Boolean {
+        if (useAsyncTxUrbs && transferBytes.size <= TX_URB_BUFFER_BYTES) {
+            val slot = try {
+                freeTxUrbs.poll(200L, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                null
+            }
+            if (slot != null && dataTxRunning && !disconnectRequested.get()) {
+                slot.buffer.clear()
+                slot.buffer.put(transferBytes)
+                slot.buffer.flip()
+                slot.expectedBytes = transferBytes.size
+                slot.packetCount = packetCount
+                slot.ackDeferreds = ackDeferreds
+                slot.submittedAtNs = System.nanoTime()
+                if (queueTxUsbRequestCompat(slot.request, slot.buffer, transferBytes.size)) {
+                    return true
+                }
+                slot.ackDeferreds = emptyList()
+                slot.packetCount = 1
+                slot.buffer.clear()
+                freeTxUrbs.offer(slot)
+            } else if (slot != null) {
+                freeTxUrbs.offer(slot)
+            }
+        }
+
+        val t0 = System.nanoTime()
+        val ret = stepConn.bulkTransfer(
+            epTxMgmt,
+            transferBytes,
+            transferBytes.size,
+            Mt7601uWpa2Connector.TX_BULK_TIMEOUT_MS,
+        )
+        val durNs = System.nanoTime() - t0
+        SpeedDebugController.recordTxTransferMetrics(durNs, packetCount)
+        val ok = ret == transferBytes.size
+        if (ok) {
+            SpeedDebugController.recordTxBytes(transferBytes.size.toLong())
+        } else {
+            vpnTxUsbErrors.incrementAndGet()
+            SpeedDebugController.recordDrops(packetCount.toLong())
+        }
+        for (d in ackDeferreds) {
+            d.complete(ok)
+        }
+        return ok
+    }
+
     private fun stopDataTxPipeline() {
         synchronized(txPipelineLock) {
             dataTxRunning = false
@@ -1420,8 +1472,11 @@ class Mt7601uSessionEngine(
             }
             synchronized(txActiveUrbs) {
                 for (slot in txActiveUrbs) {
-                    slot.ackDeferred?.complete(false)
-                    slot.ackDeferred = null
+                    for (d in slot.ackDeferreds) {
+                        d.complete(false)
+                    }
+                    slot.ackDeferreds = emptyList()
+                    slot.packetCount = 1
                     runCatching { slot.request.cancel() }
                 }
             }
@@ -1616,6 +1671,7 @@ class Mt7601uSessionEngine(
                                 if (parseQ.offer(ParsedRxChunk(buf, bytesRead))) {
                                     tag.buffer = nextBuf
                                 } else {
+                                    freePool.offer(nextBuf)
                                     SpeedDebugController.recordDrops(1)
                                     tag.buffer.clear()
                                 }
@@ -1633,21 +1689,26 @@ class Mt7601uSessionEngine(
                         is TxUrbSlot -> {
                             consecutiveRxErrors = 0
                             val durNs = if (tag.submittedAtNs > 0L) nowNs - tag.submittedAtNs else 0L
-                            SpeedDebugController.recordUsbWriteLatencyNs(durNs)
+                            val pktCount = tag.packetCount
+                            val expected = tag.expectedBytes
+                            val deferreds = tag.ackDeferreds
                             val pos = tag.buffer.position()
-                            val ok = pos == tag.expectedBytes || (pos == 0 && tag.buffer.limit() == tag.expectedBytes)
+                            val ok = pos == expected || (pos == 0 && tag.buffer.limit() == expected)
+                            SpeedDebugController.recordTxTransferMetrics(durNs, pktCount)
                             if (ok) {
-                                SpeedDebugController.recordTxBytes(tag.expectedBytes.toLong())
+                                SpeedDebugController.recordTxBytes(expected.toLong())
                             } else {
                                 vpnTxUsbErrors.incrementAndGet()
-                                SpeedDebugController.recordDrops(1)
+                                SpeedDebugController.recordDrops(pktCount.toLong())
                             }
-                            val deferred = tag.ackDeferred
-                            tag.ackDeferred = null
+                            tag.ackDeferreds = emptyList()
+                            tag.packetCount = 1
                             tag.submittedAtNs = 0L
                             tag.buffer.clear()
                             freeTxUrbs.offer(tag)
-                            deferred?.complete(ok)
+                            for (d in deferreds) {
+                                d.complete(ok)
+                            }
                         }
                     }
                 }
@@ -1681,14 +1742,12 @@ class Mt7601uSessionEngine(
 
         ensureDataTxPipelineStarted()
 
-        val settings = SpeedDebugController.currentSettings()
-        if (settings.parallelRxUrbs) {
-            startParallelRxUrbThreads()
-            return
-        }
+        // Always use queued multi-URB async RX by default; fall back to blocking bulkTransfer only if UsbRequest init fails.
+        startParallelRxUrbThreads()
+    }
 
+    private fun startSyncBulkRxFallbackThread(ap: Mt7601uWpa2Frames.Wpa2ApCandidate) {
         val thread = Thread({
-            val ap = currentAp ?: return@Thread
             val buf = ByteArray(rxBuffer.size)
             var consecutiveFastErrors = 0
             var prevSuccessNs = 0L
@@ -1731,7 +1790,7 @@ class Mt7601uSessionEngine(
     private fun startParallelRxUrbThreads() {
         val ap = currentAp ?: return
         val urbCount = 8
-        val urbSize = 16384
+        val urbSize = rxBuffer.size
         val freePool = ArrayBlockingQueue<ByteBuffer>(urbCount * 2)
         repeat(urbCount * 2) {
             freePool.offer(ByteBuffer.wrap(ByteArray(urbSize)))
@@ -1760,11 +1819,10 @@ class Mt7601uSessionEngine(
         }
 
         if (rxActiveUrbs.isEmpty()) {
-            fullLog(LogLevel.WARN, "Parallel RX URB init fell back to synchronous bulkTransfer", null)
-            SpeedDebugController.setParallelRxUrbs(false)
+            fullLog(LogLevel.WARN, "Async RX URB init fell back to synchronous bulkTransfer", null)
             activeRxFreePool = null
             activeRxParseQueue = null
-            startRxThread()
+            startSyncBulkRxFallbackThread(ap)
             return
         }
 

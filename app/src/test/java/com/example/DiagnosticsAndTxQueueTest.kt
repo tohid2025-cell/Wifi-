@@ -5,13 +5,19 @@ import com.example.usb.DiagnosticsAnalyzer
 import com.example.usb.DiagnosticsDnsResult
 import com.example.usb.DiagnosticsPingLine
 import com.example.usb.DiagnosticsUiState
+import com.example.usb.Mt7601uMgmtFrames
+import com.example.usb.Mt7601uPassiveScanner
+import com.example.usb.Mt7601uProtocol
+import com.example.usb.Mt7601uSessionFrames
 import com.example.usb.Mt7601uSessionSnapshot
 import com.example.usb.Mt7601uVpnPackets
 import com.example.usb.Mt7601uVpnSnapshot
+import com.example.usb.Mt7601uWpa2CompleteFrames
 import com.example.usb.PingTargetStatus
 import com.example.usb.SessionConnectionState
 import com.example.usb.SpeedDebugController
 import com.example.usb.SpeedDebugTelemetry
+import com.example.usb.SpeedTestRunner
 import com.example.usb.VpnBridgeState
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -185,6 +191,9 @@ class DiagnosticsAndTxQueueTest {
             usbReadMaxMs = 4.0,
             usbWriteAvgMs = 2.1,
             usbWriteMaxMs = 8.0,
+            usbWritePerTransferAvgMs = 4.2,
+            usbWritePerTransferMaxMs = 9.5,
+            txPacketsPerTransferAvg = 5.4,
             packetProcAvgMs = 6.5,
             packetProcMaxMs = 18.0,
             vpnTunAvgMs = 1.1,
@@ -195,6 +204,7 @@ class DiagnosticsAndTxQueueTest {
             activeRateMbps = 54,
         )
 
+        // At -58 dBm, high router ping + full queue must diagnose bufferbloat, NOT weak_wifi
         val issues = DiagnosticsAnalyzer.analyze(diag, session, vpn, telemetry)
         val ids = issues.map { it.id }
         assertTrue(ids.contains("auth_or_deauth"))
@@ -202,19 +212,33 @@ class DiagnosticsAndTxQueueTest {
         assertTrue(ids.contains("router_no_internet"))
         assertTrue(ids.contains("tx_queue_full"))
         assertTrue(ids.contains("dns_problem"))
-        assertTrue(ids.contains("weak_wifi"))
+        assertTrue(ids.contains("bufferbloat"))
+        assertFalse(ids.contains("weak_wifi"))
         assertTrue(ids.contains("phone_processing_slow"))
         assertTrue(ids.contains("legacy_54m"))
         assertEquals(1, issues.count { it.isBiggestBottleneck })
         assertEquals("auth_or_deauth", issues.first { it.isBiggestBottleneck }.id)
 
+        // When signal drops below -75 dBm, weak_wifi IS diagnosed
+        val weakSignalIssues = DiagnosticsAnalyzer.analyze(
+            diag,
+            session.copy(apRssiDbm = -80),
+            vpn,
+            telemetry,
+        )
+        assertTrue(weakSignalIssues.any { it.id == "weak_wifi" })
+        assertFalse(weakSignalIssues.any { it.id == "bufferbloat" })
+
         val report = DiagnosticsAnalyzer.formatCopyReport(diag, session, vpn, telemetry, issues)
         assertTrue(report.contains("12.40 Mbps"))
         assertTrue(report.contains("3.10 Mbps"))
         assertTrue(report.contains("TX queueFull drops=5"))
+        assertTrue(report.contains("Packets per transfer (avg)=5.4"))
+        assertTrue(report.contains("USB write time per transfer: 4.20 ms avg / 9.50 ms max"))
         assertTrue(report.contains("[BIGGEST BOTTLENECK]"))
         assertTrue(report.contains("Wrong password or router rejected the connection."))
         assertTrue(report.contains("Sending to the dongle is too slow, packets are being dropped."))
+        assertTrue(report.contains("Router ping is high because the send queue is full (bufferbloat), not weak signal."))
 
         // Healthy case
         val healthyDiag = DiagnosticsUiState(
@@ -232,5 +256,148 @@ class DiagnosticsAndTxQueueTest {
         assertEquals(1, healthyIssues.size)
         assertEquals(DiagnosisSeverity.OK, healthyIssues.first().severity)
         assertFalse(healthyIssues.first().isBiggestBottleneck)
+    }
+
+    @Test
+    fun packAggregatedTxBatch_chainsNextVldAndRespectsMaxTransferSize() {
+        val bssid = byteArrayOf(0x70, 0x4F, 0x57, 0x55, 0x6E, 0x88.toByte())
+        val sta = byteArrayOf(0x02, 0x11, 0x22, 0x33, 0x44, 0x55)
+        val dst = byteArrayOf(0x70, 0x4F, 0x57, 0x55, 0x6E, 0x88.toByte())
+
+        val pkts = (1..5).map { idx ->
+            val ipv4 = buildIpv4TcpPacket(totalLen = 1400, tcpFlags = 0x18)
+            val mpdu = Mt7601uVpnPackets.buildProtectedIpv4DataMpdu(bssid, sta, dst, ipv4)
+            Mt7601uWpa2CompleteFrames.buildProtectedTxPacketWithAck(
+                mpdu = mpdu,
+                wcid = 1,
+                pktId = idx,
+                rateCtl = 0x4007,
+            )
+        }
+
+        // Pack 3 packets inside 5000 B cap
+        val packed = Mt7601uSessionFrames.packAggregatedTxBatch(pkts, maxTransferBytes = 5000)
+        assertEquals(3, packed.packetCount)
+        val expectedLen = (pkts[0].size - 4) + (pkts[1].size - 4) + (pkts[2].size - 4) + 4
+        assertEquals(expectedLen, packed.transferBytes.size)
+        assertTrue(packed.transferBytes.size <= 5000)
+
+        // Walk each descriptor in the packed USB transfer and verify NEXT_VLD + length chaining
+        var off = 0
+        for (i in 0 until 3) {
+            val txInfo = Mt7601uProtocol.decodeLe32(packed.transferBytes, off)
+            val dmaBodyLen = txInfo and 0xFFFF
+            val hasNextVld = (txInfo and Mt7601uSessionFrames.MT_TXD_PKT_INFO_NEXT_VLD) != 0
+            assertEquals(i < 2, hasNextVld)
+            assertEquals(pkts[i].size - 8, dmaBodyLen)
+            off += 4 + dmaBodyLen
+        }
+        assertEquals(expectedLen - 4, off)
+        // Final 4 bytes must be the zero terminator
+        assertEquals(0, Mt7601uProtocol.decodeLe32(packed.transferBytes, off))
+    }
+
+    @Test
+    fun prioritizedTxQueue_drainWhileFits_preservesPriorityAndByteCap() {
+        val queue = Mt7601uVpnPackets.PrioritizedTxQueue<ByteArray>(capacity = 512)
+        queue.offer(ByteArray(1400), Mt7601uVpnPackets.TxPacketPriority.NORMAL)
+        queue.offer(ByteArray(1400), Mt7601uVpnPackets.TxPacketPriority.NORMAL)
+        queue.offer(ByteArray(80), Mt7601uVpnPackets.TxPacketPriority.TCP_ACK)
+
+        val drained = mutableListOf<ByteArray>()
+        val count = queue.drainWhileFits(
+            maxAdditionalItems = 10,
+            remainingSegmentBudget = 1600,
+            segmentSizeOf = { it.size },
+            dest = drained,
+        )
+        // Fits TCP_ACK (80 B) + one NORMAL (1400 B) = 1480 <= 1600; second NORMAL stays queued
+        assertEquals(2, count)
+        assertEquals(80, drained[0].size)
+        assertEquals(1400, drained[1].size)
+        assertEquals(1, queue.size())
+    }
+
+    @Test
+    fun parseSessionRxBuffer_parsesMultipleConcatenatedSegmentsInLargeRead() {
+        val chipMac = byteArrayOf(0x02, 0x11, 0x22, 0x33, 0x44, 0x55)
+        val apBssid = byteArrayOf(0x70, 0x4F, 0x57, 0x55, 0x6E, 0x88.toByte())
+        val ipv4 = buildIpv4TcpPacket(totalLen = 40, tcpFlags = 0x10)
+
+        fun buildRxSegment(): ByteArray {
+            // Unencrypted decrypted-marked Data frame (FromDS=1, Protected=1) with LLC/SNAP IPv4
+            val mpdu = ByteArray(24 + 8 + ipv4.size)
+            mpdu[0] = 0x08
+            mpdu[1] = 0x42 // FromDS=1, Protected=1
+            chipMac.copyInto(mpdu, destinationOffset = 4)  // RA=chipMac
+            apBssid.copyInto(mpdu, destinationOffset = 10) // TA=apBssid
+            apBssid.copyInto(mpdu, destinationOffset = 16) // SA=apBssid
+            Mt7601uWpa2CompleteFrames.formatIpv4(byteArrayOf(8, 8, 8, 8), 0) // no-op
+            byteArrayOf(0xAA.toByte(), 0xAA.toByte(), 0x03, 0x00, 0x00, 0x00, 0x08, 0x00)
+                .copyInto(mpdu, destinationOffset = 24)
+            ipv4.copyInto(mpdu, destinationOffset = 32)
+
+            val mpduPadded = (mpdu.size + 3) and 3.inv()
+            val segLen = 4 + Mt7601uPassiveScanner.MT_RXWI_SIZE + mpduPadded + 4
+            val dmaLen = segLen - Mt7601uPassiveScanner.MT_DMA_HDRS
+            val seg = ByteArray(segLen)
+            // DMA len at 0..1
+            Mt7601uProtocol.writeLe32(seg, 0, dmaLen and 0xFFFF)
+            // rxinfo at offset 4: DECRYPT (BIT(16))
+            val rxinfo = Mt7601uWpa2CompleteFrames.MT_RXINFO_DECRYPT
+            Mt7601uProtocol.writeLe32(seg, 4, rxinfo)
+            // rxwi ctl at offset 8: mpdu_len in bits 27:16
+            Mt7601uProtocol.writeLe32(seg, 8, (mpdu.size and 0xFFF) shl 16)
+            mpdu.copyInto(seg, destinationOffset = 4 + Mt7601uPassiveScanner.MT_RXWI_SIZE)
+            // FCE info at segLen - 4 is 0 (DMA_PACKET)
+            return seg
+        }
+
+        val seg = buildRxSegment()
+        val bigUrb = ByteArray(32768)
+        var pos = 0
+        repeat(3) {
+            seg.copyInto(bigUrb, destinationOffset = pos)
+            pos += seg.size
+        }
+        // Append 64-byte all-zero trailing padding
+        val totalLen = pos + 64
+
+        val parsed = Mt7601uSessionFrames.parseSessionRxBuffer(
+            buffer = bigUrb,
+            length = totalLen,
+            chipMac = chipMac,
+            apBssid = apBssid,
+            ourIpBytes = byteArrayOf(192.toByte(), 168.toByte(), 1, 50),
+        )
+        assertEquals(3, parsed.framesInUrb)
+        assertEquals(0, parsed.malformedSegments)
+        assertEquals(3, parsed.tunIpv4Packets.size)
+    }
+
+    @Test
+    fun speedTestRunner_alwaysResolvesHttpsPublicUrls() {
+        val (dlDefault, ulDefault) = SpeedTestRunner.resolveHttpsSpeedTestUrls("")
+        assertEquals("https://speed.cloudflare.com/__down?bytes=25000000", dlDefault)
+        assertEquals("https://speed.cloudflare.com/__up", ulDefault)
+
+        val (dlRouter, ulRouter) = SpeedTestRunner.resolveHttpsSpeedTestUrls("http://192.168.1.1/")
+        assertTrue(dlRouter.startsWith("https://"))
+        assertFalse(dlRouter.contains("192.168.1.1"))
+        assertEquals("https://speed.cloudflare.com/__up", ulRouter)
+
+        val (dlBare, ulBare) = SpeedTestRunner.resolveHttpsSpeedTestUrls("speed.cloudflare.com/__down?bytes=10000000")
+        assertEquals("https://speed.cloudflare.com/__down?bytes=10000000", dlBare)
+        assertEquals("https://speed.cloudflare.com/__up", ulBare)
+    }
+
+    @Test
+    fun speedDebugController_tracksPerTransferLatencyAndPacketsPerTransfer() {
+        SpeedDebugController.recordTxTransferMetrics(durationNs = 4_000_000L, packetCount = 4)
+        SpeedDebugController.recordTxTransferMetrics(durationNs = 8_000_000L, packetCount = 8)
+        val snap = SpeedDebugController.tickMbpsWindow(nowMs = 1_500L)
+        assertEquals(6.0, snap.usbWritePerTransferAvgMs, 0.05)
+        assertEquals(8.0, snap.usbWritePerTransferMaxMs, 0.05)
+        assertEquals(6.0, snap.txPacketsPerTransferAvg, 0.05)
     }
 }

@@ -41,6 +41,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -88,6 +89,7 @@ fun DiagnosticsScreen(
     modifier: Modifier = Modifier,
 ) {
     val diag by DiagnosticsRunner.state.collectAsStateWithLifecycle()
+    val settings by SpeedDebugController.settings.collectAsStateWithLifecycle()
     val telemetry by SpeedDebugController.telemetry.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val clipboard = LocalClipboardManager.current
@@ -248,6 +250,50 @@ fun DiagnosticsScreen(
 
                 item(key = "latency_box") {
                     DiagnosticsLatencyCard(telemetry = telemetry)
+                }
+
+                item(key = "tx_aggr_toggle_box") {
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("diagnostics_tx_aggr_card"),
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.toggle_tx_aggregation),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Text(
+                                    text = "Packs multiple TX frames into one USB bulk-out transfer (turn off if link stalls).",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = settings.txAggregationEnabled,
+                                onCheckedChange = SpeedDebugController::setTxAggregationEnabled,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("diagnostics_tx_aggregation_switch"),
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -750,6 +796,7 @@ private fun DiagnosticsCountersCard(
             KeyValueLine("RX errors", rxErrors.toString())
             KeyValueLine("Drops", totalDrops.toString())
             KeyValueLine("Queue depth (avg / max)", queueDepthText)
+            KeyValueLine("Packets per transfer (avg)", "%.1f".format(Locale.US, telemetry.txPacketsPerTransferAvg))
         }
     }
 }
@@ -775,6 +822,10 @@ private fun DiagnosticsLatencyCard(telemetry: SpeedDebugTelemetry) {
             )
             KeyValueLine("USB read", formatAvgMaxMs(telemetry.usbReadAvgMs, telemetry.usbReadMaxMs))
             KeyValueLine("USB write", formatAvgMaxMs(telemetry.usbWriteAvgMs, telemetry.usbWriteMaxMs))
+            KeyValueLine(
+                "USB write per transfer",
+                formatAvgMaxMs(telemetry.usbWritePerTransferAvgMs, telemetry.usbWritePerTransferMaxMs),
+            )
             KeyValueLine("Packet processing", formatAvgMaxMs(telemetry.packetProcAvgMs, telemetry.packetProcMaxMs))
             KeyValueLine("VPN TUN read/write", formatAvgMaxMs(telemetry.vpnTunAvgMs, telemetry.vpnTunMaxMs))
         }
