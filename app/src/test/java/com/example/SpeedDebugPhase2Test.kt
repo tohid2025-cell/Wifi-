@@ -37,7 +37,7 @@ class SpeedDebugPhase2Test {
         assertFalse(defaults.txBatchQueue)
         assertFalse(defaults.vpnFastLoop)
         assertFalse(defaults.mtu1500)
-        assertFalse(defaults.htRatesEnabled)
+        assertTrue(defaults.htRatesEnabled)
         assertEquals(1400, defaults.activeMtu)
 
         SpeedDebugController.setMtu1500(true)
@@ -76,12 +76,25 @@ class SpeedDebugPhase2Test {
     }
 
     @Test
-    fun htCapabilitiesIe_andAssocRequest_includeTag45OnlyWhenProvided() {
+    fun htCapabilitiesIe_andAssocRequest_includeTag45With20MhzNoAggrMcs0To7() {
         val htIe = Mt7601uWpa2Frames.buildStaHtCapabilitiesIe20Mhz()
         assertEquals(28, htIe.size)
         assertEquals(Mt7601uWpa2Frames.WLAN_EID_HT_CAP, htIe[0].toInt() and 0xFF)
         assertEquals(26, htIe[1].toInt() and 0xFF)
+        val htCapInfo = (htIe[2].toInt() and 0xFF) or ((htIe[3].toInt() and 0xFF) shl 8)
+        assertEquals(0x010C, htCapInfo)
+        assertEquals(0, htCapInfo and 0x0002) // 20 MHz only (SUP_WIDTH_20_40 = 0)
+        assertEquals(0, htCapInfo and 0x0060) // Short GI 20 & 40 off
+        assertEquals(0, htCapInfo and 0x0010) // Greenfield off
+        assertEquals(0x00, htIe[4].toInt() and 0xFF) // no aggregation (A-MPDU params = 0)
         assertEquals(0xFF, htIe[5].toInt() and 0xFF) // rx_mask[0] = MCS 0..7
+        for (i in 6..16) {
+            assertEquals("rx_mask/highest byte $i must be 0 for single stream", 0, htIe[i].toInt() and 0xFF)
+        }
+        assertEquals(0x01, htIe[17].toInt() and 0xFF) // tx_params: TX MCS set defined
+        for (i in 18..20) {
+            assertEquals("reserved MCS byte $i must be 0", 0, htIe[i].toInt() and 0xFF)
+        }
 
         val bssid = byteArrayOf(0x70, 0x4F, 0x57, 0x55, 0x6E, 0x88.toByte())
         val sta = byteArrayOf(0x02, 0x11, 0x22, 0x33, 0x44, 0x55)
@@ -108,34 +121,62 @@ class SpeedDebugPhase2Test {
     }
 
     @Test
-    fun adaptiveSessionRateController_defaultsToOfdmAndFallsBackFromHtMcs0() {
+    fun adaptiveSessionRateController_fallsBackMcs7ToMcs5ToMcs3ToOfdm54() {
         val ofdmDefault = Mt7601uSessionFrames.AdaptiveSessionRateController(htEnabled = false)
         assertFalse(ofdmDefault.isUsingHt())
         assertEquals("OFDM", ofdmDefault.currentPhyLabel())
         assertEquals(54, ofdmDefault.currentMbps())
         assertEquals(0x4007, ofdmDefault.currentRateCtl())
 
+        // Starts at HT mixed mode MCS 7 (0x8007, 65 Mbps)
         val ht = Mt7601uSessionFrames.AdaptiveSessionRateController(htEnabled = true)
         assertTrue(ht.isUsingHt())
+        assertEquals(7, ht.currentHtMcsIndex())
+        assertEquals("HT MCS7", ht.currentPhyLabel())
         assertEquals(65, ht.currentMbps())
         assertEquals(0x8007, ht.currentRateCtl())
 
-        // Fail twice at each MCS 7 -> 6 -> ... -> 0 -> automatic OFDM fallback
-        for (expectedMcs in 6 downTo 0) {
-            ht.onTxStat(Mt7601uTxStatEntry(0, 1, success = false, ackReq = true, wcid = 1, rate = ht.currentRateCtl()))
-            val msg = ht.onTxStat(Mt7601uTxStatEntry(0, 2, success = false, ackReq = true, wcid = 1, rate = ht.currentRateCtl()))
-            assertNotNull(msg)
-            assertTrue(ht.isUsingHt())
-            assertEquals(0x8000 or expectedMcs, ht.currentRateCtl())
-        }
+        // MCS 7 -> MCS 5 after 2 ACK failures
+        ht.onTxStat(Mt7601uTxStatEntry(0, 1, success = false, ackReq = true, wcid = 1, rate = ht.currentRateCtl()))
+        val toMcs5 = ht.onTxStat(Mt7601uTxStatEntry(0, 2, success = false, ackReq = true, wcid = 1, rate = ht.currentRateCtl()))
+        assertNotNull(toMcs5)
+        assertEquals(5, ht.currentHtMcsIndex())
+        assertEquals("HT MCS5", ht.currentPhyLabel())
+        assertEquals(52, ht.currentMbps())
+        assertEquals(0x8005, ht.currentRateCtl())
 
-        // Two more failures at MCS 0 -> switches back to OFDM
-        ht.onTxStat(Mt7601uTxStatEntry(0, 3, success = false, ackReq = true, wcid = 1, rate = ht.currentRateCtl()))
-        val fallbackMsg = ht.onTxStat(Mt7601uTxStatEntry(0, 4, success = false, ackReq = true, wcid = 1, rate = ht.currentRateCtl()))
-        assertNotNull(fallbackMsg)
+        // MCS 5 -> MCS 3 after 2 HW-downgraded HT TX_STAT entries
+        ht.onTxStat(Mt7601uTxStatEntry(0, 3, success = true, ackReq = true, wcid = 1, rate = 0x8003))
+        val toMcs3 = ht.onTxStat(Mt7601uTxStatEntry(0, 4, success = true, ackReq = true, wcid = 1, rate = 0x8003))
+        assertNotNull(toMcs3)
+        assertEquals(3, ht.currentHtMcsIndex())
+        assertEquals("HT MCS3", ht.currentPhyLabel())
+        assertEquals(26, ht.currentMbps())
+        assertEquals(0x8003, ht.currentRateCtl())
+
+        // Step up back to MCS 5 after 8 clean ACKs, then use onRetryCount to test retry fallback all the way to OFDM 54
+        repeat(8) {
+            ht.onTxStat(Mt7601uTxStatEntry(0, 10 + it, success = true, ackReq = true, wcid = 1, rate = ht.currentRateCtl()))
+        }
+        assertEquals(5, ht.currentHtMcsIndex())
+        val retryToMcs3 = ht.onRetryCount(2)
+        assertNotNull(retryToMcs3)
+        assertEquals(3, ht.currentHtMcsIndex())
+
+        val retryToOfdm = ht.onRetryCount(2)
+        assertNotNull(retryToOfdm)
         assertFalse(ht.isUsingHt())
+        assertEquals(null, ht.currentHtMcsIndex())
         assertEquals("OFDM", ht.currentPhyLabel())
         assertEquals(54, ht.currentMbps())
+        assertEquals(0x4007, ht.currentRateCtl())
+
+        // Direct fallback helper (used on AP HT assoc rejection)
+        val htImmediateFallback = Mt7601uSessionFrames.AdaptiveSessionRateController(htEnabled = true)
+        assertNotNull(htImmediateFallback.forceFallbackToOfdm("AP rejected HT assoc"))
+        assertFalse(htImmediateFallback.isUsingHt())
+        assertEquals("OFDM", htImmediateFallback.currentPhyLabel())
+        assertEquals(0x4007, htImmediateFallback.currentRateCtl())
     }
 
     @Test
@@ -174,6 +215,9 @@ class SpeedDebugPhase2Test {
         )
         assertNotNull(parsed)
         assertTrue(parsed!!.apSupportsHt)
+        val htSummary = parsed.apHtSummary
+        assertNotNull(htSummary)
+        assertEquals("20MHz 1x1 no-SGI mcs0=0xFF", htSummary)
         assertEquals("HT_Router", parsed.ssid)
     }
 

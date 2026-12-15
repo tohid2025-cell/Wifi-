@@ -11,7 +11,7 @@ data class SpeedDebugSettings(
     val txBatchQueue: Boolean = false,
     val vpnFastLoop: Boolean = false,
     val mtu1500: Boolean = false,
-    val htRatesEnabled: Boolean = false,
+    val htRatesEnabled: Boolean = true,
     val txAggregationEnabled: Boolean = true,
     val speedTestTargetUrl: String = DEFAULT_SPEED_TEST_URL,
 ) {

@@ -732,7 +732,8 @@ private fun DiagnosticsLinkInfoCard(
 ) {
     val ssidText = session.ssid?.takeIf { it.isNotBlank() } ?: "Not connected"
     val rssiText = session.apRssiDbm?.let { "$it dBm" } ?: "N/A"
-    val rateText = "${session.currentTxRateMbps ?: telemetry.activeRateMbps} Mbps (${telemetry.activePhyLabel})"
+    val modeText = session.currentPhyMode ?: telemetry.activePhyLabel
+    val rateText = "${session.currentTxRateMbps ?: telemetry.activeRateMbps} Mbps ($modeText)"
     val uptimeText = "${maxOf(session.uptimeSec, vpn.uptimeSec)}s"
 
     Card(

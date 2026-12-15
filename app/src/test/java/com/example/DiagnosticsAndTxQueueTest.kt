@@ -483,4 +483,103 @@ class DiagnosticsAndTxQueueTest {
         assertEquals(4, SpeedTestRunner.PARALLEL_CONNECTIONS)
         assertEquals(25_000_000L, SpeedTestRunner.TARGET_TRANSFER_BYTES)
     }
+
+    @Test
+    fun diagnosticsAnalyzer_doesNotDiagnoseBufferbloatWhenQueueAvgIsZero() {
+        val diag = DiagnosticsUiState(
+            routerPing = DiagnosticsPingLine("Router", "192.168.1.1", sent = 5, received = 5, lossPercent = 0.0, minMs = 12.0, avgMs = 18.0, maxMs = 25.0, status = PingTargetStatus.PASS),
+            cloudflarePing = DiagnosticsPingLine("Cloudflare DNS", "1.1.1.1", sent = 5, received = 5, lossPercent = 0.0, minMs = 20.0, avgMs = 25.0, maxMs = 30.0, status = PingTargetStatus.PASS),
+            googlePing = DiagnosticsPingLine("Google DNS", "8.8.8.8", sent = 5, received = 5, lossPercent = 0.0, minMs = 21.0, avgMs = 26.0, maxMs = 31.0, status = PingTargetStatus.PASS),
+            dnsResult = DiagnosticsDnsResult(status = PingTargetStatus.PASS, detail = "resolved"),
+        )
+        val session = Mt7601uSessionSnapshot(
+            state = SessionConnectionState.CONNECTED,
+            ssid = "OfficeWifi",
+            apRssiDbm = -55,
+            currentTxRateMbps = 65,
+            currentPhyMode = "HT MCS7",
+        )
+        val vpn = Mt7601uVpnSnapshot(state = VpnBridgeState.ACTIVE, txPackets = 5_000L, txDropQueueFull = 2L)
+
+        // Even if queueDepthMax >= 16 or txQueueFullDrops > 0, queueDepthAvg == 0.0 must NOT report bufferbloat
+        val zeroAvgIssues = DiagnosticsAnalyzer.analyze(
+            diag = diag,
+            session = session,
+            vpn = vpn,
+            telemetry = SpeedDebugTelemetry(
+                totalTxPackets = 5_000L,
+                txQueueFullDrops = 2L,
+                queueDepthAvg = 0.0,
+                queueDepthMax = 32,
+                activePhyLabel = "HT MCS7",
+                activeRateMbps = 65,
+            ),
+        )
+        assertFalse(zeroAvgIssues.any { it.id == "bufferbloat" })
+
+        // When queueDepthAvg is genuinely high (>= 4.0), bufferbloat IS reported
+        val highAvgIssues = DiagnosticsAnalyzer.analyze(
+            diag = diag,
+            session = session,
+            vpn = vpn,
+            telemetry = SpeedDebugTelemetry(
+                totalTxPackets = 5_000L,
+                txQueueFullDrops = 2L,
+                queueDepthAvg = 6.5,
+                queueDepthMax = 32,
+                activePhyLabel = "HT MCS7",
+                activeRateMbps = 65,
+            ),
+        )
+        assertTrue(highAvgIssues.any { it.id == "bufferbloat" })
+    }
+
+    @Test
+    fun diagnosticsAnalyzer_linkInfoAndLegacyRuleUseSessionCurrentPhyMode() {
+        val diag = DiagnosticsUiState(
+            routerPing = DiagnosticsPingLine("Router", "192.168.1.1", sent = 5, received = 5, lossPercent = 0.0, minMs = 2.0, avgMs = 3.0, maxMs = 4.0, status = PingTargetStatus.PASS),
+            cloudflarePing = DiagnosticsPingLine("Cloudflare DNS", "1.1.1.1", sent = 5, received = 5, lossPercent = 0.0, minMs = 10.0, avgMs = 12.0, maxMs = 15.0, status = PingTargetStatus.PASS),
+            googlePing = DiagnosticsPingLine("Google DNS", "8.8.8.8", sent = 5, received = 5, lossPercent = 0.0, minMs = 11.0, avgMs = 13.0, maxMs = 16.0, status = PingTargetStatus.PASS),
+            dnsResult = DiagnosticsDnsResult(status = PingTargetStatus.PASS, detail = "resolved"),
+        )
+        val htSession = Mt7601uSessionSnapshot(
+            state = SessionConnectionState.CONNECTED,
+            ssid = "OfficeWifi",
+            apRssiDbm = -52,
+            currentTxRateMbps = 65,
+            currentPhyMode = "HT MCS7",
+        )
+        val htIssues = DiagnosticsAnalyzer.analyze(
+            diag = diag,
+            session = htSession,
+            vpn = Mt7601uVpnSnapshot(state = VpnBridgeState.ACTIVE),
+            telemetry = SpeedDebugTelemetry(activePhyLabel = "OFDM", activeRateMbps = 54),
+        )
+        assertFalse(htIssues.any { it.id == "legacy_54m" })
+        val htReport = DiagnosticsAnalyzer.formatCopyReport(
+            diag = diag,
+            session = htSession,
+            vpn = Mt7601uVpnSnapshot(state = VpnBridgeState.ACTIVE),
+            telemetry = SpeedDebugTelemetry(activePhyLabel = "OFDM", activeRateMbps = 54),
+            issues = htIssues,
+        )
+        assertTrue(htReport.contains("TX Rate: 65 Mbps (HT MCS7)"))
+
+        val ofdmSession = htSession.copy(currentTxRateMbps = 54, currentPhyMode = "OFDM")
+        val ofdmIssues = DiagnosticsAnalyzer.analyze(
+            diag = diag,
+            session = ofdmSession,
+            vpn = Mt7601uVpnSnapshot(state = VpnBridgeState.ACTIVE),
+            telemetry = SpeedDebugTelemetry(activePhyLabel = "OFDM", activeRateMbps = 54),
+        )
+        assertTrue(ofdmIssues.any { it.id == "legacy_54m" })
+        val ofdmReport = DiagnosticsAnalyzer.formatCopyReport(
+            diag = diag,
+            session = ofdmSession,
+            vpn = Mt7601uVpnSnapshot(state = VpnBridgeState.ACTIVE),
+            telemetry = SpeedDebugTelemetry(activePhyLabel = "OFDM", activeRateMbps = 54),
+            issues = ofdmIssues,
+        )
+        assertTrue(ofdmReport.contains("TX Rate: 54 Mbps (OFDM)"))
+    }
 }

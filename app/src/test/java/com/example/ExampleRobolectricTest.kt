@@ -34,7 +34,7 @@ class ExampleRobolectricTest {
     assertEquals(false, speedDefaults.txBatchQueue)
     assertEquals(false, speedDefaults.vpnFastLoop)
     assertEquals(false, speedDefaults.mtu1500)
-    assertEquals(false, speedDefaults.htRatesEnabled)
+    assertEquals(true, speedDefaults.htRatesEnabled)
     assertEquals(true, speedDefaults.txAggregationEnabled)
     assertEquals("https://speed.cloudflare.com/__down?bytes=25000000", speedDefaults.speedTestTargetUrl)
     assertEquals(1400, speedDefaults.activeMtu)

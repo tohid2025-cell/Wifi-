@@ -665,7 +665,7 @@ class Mt7601uSessionEngine(
 
         emitBoth(
             LogLevel.STEP,
-            "Step 17a: Persistent session starting for \"$trimmedSsid\" (OFDM 6..54 Mbps, 5-min cap)",
+            "Step 17a: Persistent session starting for \"$trimmedSsid\" (HT MCS / OFDM, 5-min cap)",
             "Foreground service active | Dedicated RX (EP 0x84) & TX threads | Keepalive=${KEEPALIVE_INTERVAL_MS / 1000}s | No VpnService",
         )
     }
@@ -771,12 +771,12 @@ class Mt7601uSessionEngine(
         SpeedDebugController.clearDeauthOrHandshakeFailure()
         emitBoth(
             LogLevel.SUCCESS,
-            "Step 17a: Connected to \"${ap.ssid}\" ch=${ap.channel} IP=${leasedIpStr} GW=${routerIpStr} (${routerMacStr}) TX=${rateController.currentMbps()} Mbps",
+            "Step 17a: Connected to \"${ap.ssid}\" ch=${ap.channel} IP=${leasedIpStr} GW=${routerIpStr} (${routerMacStr}) TX=${rateController.currentMbps()} Mbps (${rateController.currentPhyLabel()})",
             null,
         )
         publishSnapshot(
             SessionConnectionState.CONNECTED,
-            "Connected ${leasedIpStr ?: ""} · ${rateController.currentMbps()} Mbps",
+            "Connected ${leasedIpStr ?: ""} · ${rateController.currentMbps()} Mbps (${rateController.currentPhyLabel()})",
         )
         vpnListener?.onLinkStateChanged(true)
     }
@@ -835,7 +835,7 @@ class Mt7601uSessionEngine(
                     SpeedDebugController.tickMbpsWindow(now)
                     publishSnapshot(
                         SessionConnectionState.CONNECTED,
-                        "Connected ${leasedIpStr ?: ""} · ${rateController.currentMbps()} Mbps · up ${computeUptimeSeconds()}s",
+                        "Connected ${leasedIpStr ?: ""} · ${rateController.currentMbps()} Mbps (${rateController.currentPhyLabel()}) · up ${computeUptimeSeconds()}s",
                     )
                     lastSnapshotMs = now
                 }
@@ -1998,6 +1998,12 @@ class Mt7601uSessionEngine(
         if (!rsn.isValidWpa2PskCcmp) {
             throw SessionFailException("RSN_CHECK", "Unsupported RSN (${rsn.validationError ?: rsn.summaryText})")
         }
+        val apHtDesc = targetAp.apHtSummary ?: if (targetAp.apSupportsHt) "HT supported" else "none (legacy)"
+        emitBoth(
+            LogLevel.INFO,
+            "Step 17a: AP \"${targetAp.ssid}\" ch=${targetAp.channel} RSSI=${targetAp.rssiDbm} dBm | AP HT Caps: $apHtDesc",
+            null,
+        )
         pmkBytes?.fill(0)
         pmkBytes = Mt7601uWpa2Crypto.pmk(String(passphraseBuf), targetAp.ssidRawBytes)
         val staRsnIe = Mt7601uWpa2Frames.buildStaRsnIe(rsn.groupCipherType ?: Mt7601uWpa2Frames.CIPHER_CCMP)
@@ -2738,6 +2744,7 @@ class Mt7601uSessionEngine(
                 routerIp = routerIpStr,
                 dnsServers = dnsServersList.joinToString(", ").ifEmpty { null },
                 currentTxRateMbps = rateController.currentMbps(),
+                currentPhyMode = rateController.currentPhyLabel(),
                 uptimeSec = computeUptimeSeconds(),
                 keepalivesSent = keepalivesSent.get(),
                 groupRekeysHandled = groupRekeysHandled.get(),

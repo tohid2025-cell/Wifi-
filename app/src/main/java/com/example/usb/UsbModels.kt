@@ -638,6 +638,7 @@ data class Mt7601uSessionSnapshot(
     val routerIp: String? = null,
     val dnsServers: String? = null,
     val currentTxRateMbps: Int? = null,
+    val currentPhyMode: String? = null,
     val uptimeSec: Long = 0L,
     val keepalivesSent: Int = 0,
     val groupRekeysHandled: Int = 0,

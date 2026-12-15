@@ -192,39 +192,89 @@ object Mt7601uSessionFrames {
     }
 
     /**
-     * Session TX rate controller supporting both standard OFDM (default) and optional
-     * 802.11n HT 20 MHz MCS 0..7 with automatic fallback to OfdmRateController on failure.
+     * Session TX rate controller supporting 802.11n HT 20 MHz (HT mixed mode, LGI, MCS 0..7)
+     * with retry-based fallback ladder:
+     *   MCS7 (65 Mbps, 0x8007) -> MCS5 (52 Mbps, 0x8005) -> MCS3 (26 Mbps, 0x8003) -> OFDM 54 (0x4007)
+     * and automatic delegation to [OfdmRateController] once in legacy OFDM mode.
      */
     class AdaptiveSessionRateController(
         htEnabled: Boolean = false,
-        initialHtMcs: Int = HT_RATES_MBPS.lastIndex,
+        initialHtMcs: Int = HT_FALLBACK_MCS_STEPS.first(),
     ) {
+        companion object {
+            val HT_FALLBACK_MCS_STEPS = intArrayOf(7, 5, 3)
+            const val RETRY_FAIL_THRESHOLD = 2
+            const val STEP_UP_SUCCESS_STREAK = 8
+        }
+
         private val ofdmDelegate = OfdmRateController()
         private var activeHtMode: Boolean = htEnabled
-        private var htMcsIdx: Int = initialHtMcs.coerceIn(0, HT_RATES_MBPS.lastIndex)
-        private var htConsecutiveFailures: Int = 0
+        private var htStepIdx: Int = resolveInitialStepIdx(initialHtMcs)
+        private var htConsecutiveRetries: Int = 0
         private var htConsecutiveSuccesses: Int = 0
         private val htTransitions = mutableListOf<String>()
+
+        private fun resolveInitialStepIdx(requestedMcs: Int): Int {
+            val exact = HT_FALLBACK_MCS_STEPS.indexOf(requestedMcs)
+            if (exact >= 0) return exact
+            for (i in HT_FALLBACK_MCS_STEPS.indices) {
+                if (HT_FALLBACK_MCS_STEPS[i] <= requestedMcs) return i
+            }
+            return HT_FALLBACK_MCS_STEPS.lastIndex
+        }
+
+        private fun currentHtMcs(): Int = HT_FALLBACK_MCS_STEPS[htStepIdx]
 
         @Synchronized
         fun isUsingHt(): Boolean = activeHtMode
 
         @Synchronized
-        fun currentRateCtl(): Int = if (activeHtMode) HT_RATE_CTLS[htMcsIdx] else ofdmDelegate.currentRateCtl()
+        fun currentHtMcsIndex(): Int? = if (activeHtMode) currentHtMcs() else null
 
         @Synchronized
-        fun currentMbps(): Int = if (activeHtMode) HT_RATES_MBPS[htMcsIdx] else ofdmDelegate.currentMbps()
+        fun currentRateCtl(): Int = if (activeHtMode) HT_RATE_CTLS[currentHtMcs()] else ofdmDelegate.currentRateCtl()
 
         @Synchronized
-        fun currentPhyLabel(): String = if (activeHtMode) "HT MCS $htMcsIdx (20MHz)" else "OFDM"
+        fun currentMbps(): Int = if (activeHtMode) HT_RATES_MBPS[currentHtMcs()] else ofdmDelegate.currentMbps()
+
+        @Synchronized
+        fun currentPhyLabel(): String = if (activeHtMode) "HT MCS${currentHtMcs()}" else "OFDM"
 
         @Synchronized
         fun forceFallbackToOfdm(reason: String = "AP/PHY fallback"): String? {
             if (!activeHtMode) return null
+            val prevMcs = currentHtMcs()
             activeHtMode = false
-            val note = "MCS$htMcsIdx->OFDM (${ofdmDelegate.currentMbps()} Mbps, $reason)"
+            htConsecutiveRetries = 0
+            htConsecutiveSuccesses = 0
+            val note = "MCS$prevMcs->OFDM (${ofdmDelegate.currentMbps()} Mbps, $reason)"
             if (htTransitions.size < 40) htTransitions += note
             return "HT fallback to OFDM: $note"
+        }
+
+        @Synchronized
+        fun onRetryCount(retries: Int): String? {
+            if (!activeHtMode || retries <= 0) return null
+            htConsecutiveSuccesses = 0
+            htConsecutiveRetries += retries
+            if (htConsecutiveRetries >= RETRY_FAIL_THRESHOLD) {
+                htConsecutiveRetries = 0
+                return stepDownHtOrFallbackToOfdm("retries")
+            }
+            return null
+        }
+
+        private fun stepDownHtOrFallbackToOfdm(reason: String): String? {
+            val prevMcs = currentHtMcs()
+            return if (htStepIdx < HT_FALLBACK_MCS_STEPS.lastIndex) {
+                htStepIdx++
+                val nextMcs = currentHtMcs()
+                val note = "MCS$prevMcs->MCS$nextMcs (${HT_RATES_MBPS[nextMcs]} Mbps)"
+                if (htTransitions.size < 40) htTransitions += note
+                "HT rate fallback $note"
+            } else {
+                forceFallbackToOfdm("MCS$prevMcs $reason")
+            }
         }
 
         @Synchronized
@@ -233,29 +283,28 @@ object Mt7601uSessionFrames {
                 return ofdmDelegate.onTxStat(stat)
             }
             if (!stat.ackReq) return null
-            if (!stat.success) {
+            val curMcs = currentHtMcs()
+            val statPhy = (stat.rate ushr MT_TXWI_RATE_PHY_SHIFT) and 0x03
+            val statMcs = stat.rate and 0x7F
+            val hwRateDowngraded = stat.success && statPhy == MT_PHY_TYPE_HT && statMcs in 0 until curMcs
+
+            if (!stat.success || hwRateDowngraded) {
                 htConsecutiveSuccesses = 0
-                htConsecutiveFailures++
-                if (htConsecutiveFailures >= OfdmRateController.STEP_DOWN_FAIL_STREAK) {
-                    htConsecutiveFailures = 0
-                    if (htMcsIdx > 0) {
-                        val prev = htMcsIdx
-                        htMcsIdx--
-                        val note = "MCS$prev->MCS$htMcsIdx (${HT_RATES_MBPS[htMcsIdx]} Mbps)"
-                        if (htTransitions.size < 40) htTransitions += note
-                        return "HT rate fallback $note"
-                    } else {
-                        return forceFallbackToOfdm("MCS0 ack fail")
-                    }
+                htConsecutiveRetries++
+                if (htConsecutiveRetries >= RETRY_FAIL_THRESHOLD) {
+                    htConsecutiveRetries = 0
+                    val reason = if (!stat.success) "ack fail" else "hw rate retry"
+                    return stepDownHtOrFallbackToOfdm(reason)
                 }
             } else {
-                htConsecutiveFailures = 0
+                htConsecutiveRetries = 0
                 htConsecutiveSuccesses++
-                if (htConsecutiveSuccesses >= OfdmRateController.STEP_UP_SUCCESS_STREAK && htMcsIdx < HT_RATES_MBPS.lastIndex) {
-                    val prev = htMcsIdx
-                    htMcsIdx++
+                if (htConsecutiveSuccesses >= STEP_UP_SUCCESS_STREAK && htStepIdx > 0) {
+                    val prevMcs = currentHtMcs()
+                    htStepIdx--
+                    val nextMcs = currentHtMcs()
                     htConsecutiveSuccesses = 0
-                    val note = "MCS$prev->MCS$htMcsIdx (${HT_RATES_MBPS[htMcsIdx]} Mbps)"
+                    val note = "MCS$prevMcs->MCS$nextMcs (${HT_RATES_MBPS[nextMcs]} Mbps)"
                     if (htTransitions.size < 40) htTransitions += note
                     return "HT rate step-up $note"
                 }
@@ -266,11 +315,12 @@ object Mt7601uSessionFrames {
         @Synchronized
         fun formatSummary(): String {
             return if (activeHtMode) {
-                val cur = HT_RATES_MBPS[htMcsIdx]
+                val curMcs = currentHtMcs()
+                val cur = HT_RATES_MBPS[curMcs]
                 if (htTransitions.isEmpty()) {
-                    "HT MCS$htMcsIdx ($cur Mbps, 0 transitions)"
+                    "HT MCS$curMcs ($cur Mbps, 0 transitions)"
                 } else {
-                    "HT MCS$htMcsIdx ($cur Mbps, transitions=${htTransitions.joinToString(", ")})"
+                    "HT MCS$curMcs ($cur Mbps, transitions=${htTransitions.joinToString(", ")})"
                 }
             } else if (htTransitions.isNotEmpty()) {
                 "${ofdmDelegate.formatSummary()} [HT transitions: ${htTransitions.joinToString(", ")}]"

@@ -179,7 +179,7 @@ object DiagnosticsAnalyzer {
         }
 
         val routerAvg = diag.routerPing.avgMs ?: 0.0
-        val queueDepthHigh = telemetry.queueDepthAvg >= 4.0 || telemetry.queueDepthMax >= 16 || queueDrops > 0L
+        val queueDepthHigh = telemetry.queueDepthAvg >= 4.0
         val rssiWeak = session.apRssiDbm != null && session.apRssiDbm < -75
 
         if (diag.routerPing.ran && routerAvg > 10.0 && queueDepthHigh && !rssiWeak) {
@@ -231,8 +231,9 @@ object DiagnosticsAnalyzer {
         }
 
         val effectiveRate = session.currentTxRateMbps ?: telemetry.activeRateMbps
+        val effectiveMode = session.currentPhyMode ?: telemetry.activePhyLabel
         val linkActive = session.state == SessionConnectionState.CONNECTED || vpn.state == VpnBridgeState.ACTIVE
-        if (linkActive && effectiveRate == 54 && !telemetry.activePhyLabel.startsWith("HT", ignoreCase = true)) {
+        if (linkActive && effectiveRate == 54 && !effectiveMode.startsWith("HT", ignoreCase = true)) {
             detected += CandidateIssue(
                 priority = 8,
                 id = "legacy_54m",
@@ -292,7 +293,8 @@ object DiagnosticsAnalyzer {
         sb.appendLine("4. Link Info")
         val ssid = session.ssid?.takeIf { it.isNotBlank() } ?: "Not connected"
         val rssi = session.apRssiDbm?.let { "$it dBm" } ?: "N/A"
-        val txRate = "${session.currentTxRateMbps ?: telemetry.activeRateMbps} Mbps (${telemetry.activePhyLabel})"
+        val effectiveMode = session.currentPhyMode ?: telemetry.activePhyLabel
+        val txRate = "${session.currentTxRateMbps ?: telemetry.activeRateMbps} Mbps ($effectiveMode)"
         val uptimeSec = maxOf(session.uptimeSec, vpn.uptimeSec)
         sb.appendLine("Network: $ssid | Signal: $rssi | TX Rate: $txRate | Uptime: ${uptimeSec}s")
         sb.appendLine()
