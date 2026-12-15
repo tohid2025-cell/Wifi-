@@ -1568,10 +1568,18 @@ class Mt7601uSessionEngine(
         }
         val errDelta = parsed.crcErrors + parsed.icvErrors + parsed.micErrors
         if (errDelta > 0) SpeedDebugController.recordRxErrors(errDelta.toLong())
-        val dropDelta = parsed.malformedSegments + parsed.badLengthDrops +
-            parsed.amsduDrops + parsed.ipv6Drops + parsed.otherProtoDrops +
-            parsed.badIpv4Drops + parsed.notDecryptedDrops + parsed.echoedMulticastDrops
-        if (dropDelta > 0) SpeedDebugController.recordDrops(dropDelta.toLong())
+        val bcastOrOtherDrops = (parsed.echoedMulticastDrops + parsed.otherProtoDrops + parsed.amsduDrops).toLong()
+        val ipv6DropDelta = parsed.ipv6Drops.toLong()
+        val decryptDropDelta = parsed.notDecryptedDrops.toLong()
+        val malformedDropDelta = (parsed.malformedSegments + parsed.badLengthDrops + parsed.badIpv4Drops).toLong()
+        if (bcastOrOtherDrops > 0L || ipv6DropDelta > 0L || decryptDropDelta > 0L || malformedDropDelta > 0L) {
+            SpeedDebugController.recordRxDropBreakdown(
+                broadcastOrOther = bcastOrOtherDrops,
+                ipv6 = ipv6DropDelta,
+                decrypt = decryptDropDelta,
+                malformed = malformedDropDelta,
+            )
+        }
 
         if (parsed.groupEncryptedDecryptOk > 0) {
             groupFramesDecryptedOk.addAndGet(parsed.groupEncryptedDecryptOk)
@@ -1621,7 +1629,6 @@ class Mt7601uSessionEngine(
             urbReaperRunning = true
             val reaper = Thread({
                 var consecutiveRxErrors = 0
-                var prevRxCompletedNs = 0L
                 while ((rxLoopRunning || dataTxRunning) && !disconnectRequested.get()) {
                     val completedReq: UsbRequest? = try {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -1652,6 +1659,10 @@ class Mt7601uSessionEngine(
                     val nowNs = System.nanoTime()
                     when (val tag = completedReq.clientData) {
                         is RxUrbSlot -> {
+                            if (tag.submittedAtNs > 0L) {
+                                SpeedDebugController.recordUsbReadIdleWaitNs(nowNs - tag.submittedAtNs)
+                            }
+                            val handleStartNs = System.nanoTime()
                             val buf = tag.buffer
                             val bytesRead = when {
                                 buf.position() > 0 -> buf.position()
@@ -1662,17 +1673,12 @@ class Mt7601uSessionEngine(
                             val parseQ = activeRxParseQueue
                             val freePool = activeRxFreePool
                             if (bytesRead > 0 && rxLoopRunning && !disconnectRequested.get() && parseQ != null && freePool != null) {
-                                val readDurNs = nowNs - tag.submittedAtNs
-                                if (tag.submittedAtNs > 0L && (nowNs - prevRxCompletedNs < 50_000_000L || readDurNs < 10_000_000L)) {
-                                    SpeedDebugController.recordUsbReadLatencyNs(readDurNs)
-                                }
-                                prevRxCompletedNs = nowNs
                                 val nextBuf = freePool.poll() ?: ByteBuffer.wrap(ByteArray(buf.capacity()))
                                 if (parseQ.offer(ParsedRxChunk(buf, bytesRead))) {
                                     tag.buffer = nextBuf
                                 } else {
                                     freePool.offer(nextBuf)
-                                    SpeedDebugController.recordDrops(1)
+                                    SpeedDebugController.recordRxDropBreakdown(rxQueue = 1L)
                                     tag.buffer.clear()
                                 }
                             } else {
@@ -1684,6 +1690,9 @@ class Mt7601uSessionEngine(
                                     rxUsbErrors.incrementAndGet()
                                     SpeedDebugController.recordRxErrors(1)
                                 }
+                            }
+                            if (bytesRead > 0) {
+                                SpeedDebugController.recordUsbReadLatencyNs(System.nanoTime() - handleStartNs)
                             }
                         }
                         is TxUrbSlot -> {
@@ -1750,7 +1759,6 @@ class Mt7601uSessionEngine(
         val thread = Thread({
             val buf = ByteArray(rxBuffer.size)
             var consecutiveFastErrors = 0
-            var prevSuccessNs = 0L
             while (rxLoopRunning && !disconnectRequested.get()) {
                 val t0Ns = System.nanoTime()
                 val ret = stepConn.bulkTransfer(epRx, buf, buf.size, RX_BULK_TIMEOUT_MS)
@@ -1758,12 +1766,10 @@ class Mt7601uSessionEngine(
                 val callMs = callNs / 1_000_000L
                 if (ret > 0) {
                     consecutiveFastErrors = 0
-                    val nowNs = System.nanoTime()
-                    if (nowNs - prevSuccessNs < 50_000_000L || callNs < 10_000_000L) {
-                        SpeedDebugController.recordUsbReadLatencyNs(callNs)
-                    }
-                    prevSuccessNs = nowNs
+                    SpeedDebugController.recordUsbReadIdleWaitNs(callNs)
+                    val readHandleStartNs = System.nanoTime()
                     handleParsedRxBuffer(buf, ret, ap)
+                    SpeedDebugController.recordUsbReadLatencyNs(System.nanoTime() - readHandleStartNs)
                 } else if (ret < 0) {
                     // Normal idle timeout waits ~RX_BULK_TIMEOUT_MS; immediate failures indicate USB error
                     if (callMs < RX_BULK_TIMEOUT_MS / 2) {

@@ -4,11 +4,17 @@ import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -17,6 +23,12 @@ import kotlinx.coroutines.launch
  * Uses standard java.net.HttpURLConnection (no OkHttp/Retrofit dependency required).
  */
 object SpeedTestRunner {
+
+    const val PARALLEL_CONNECTIONS = 4
+    const val TARGET_TRANSFER_BYTES = 25_000_000L
+    private const val MAX_DOWNLOAD_DURATION_NS = 8_000_000_000L
+    private const val MAX_UPLOAD_DURATION_NS = 6_000_000_000L
+    private const val MAX_WALL_DURATION_NS = 12_000_000_000L
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -63,10 +75,10 @@ object SpeedTestRunner {
             try {
                 SpeedDebugController.updateSpeedTestState(
                     running = true,
-                    phase = "Downloading via HTTPS...",
+                    phase = "Downloading (${PARALLEL_CONNECTIONS}x HTTPS)...",
                     downloadMbps = 0.0,
                     uploadMbps = 0.0,
-                    summary = "Running HTTPS download test ($downloadUrl)...",
+                    summary = "Running ${PARALLEL_CONNECTIONS}x HTTPS download test ($downloadUrl)...",
                 )
 
                 val dlResult = measureHttpDownload(downloadUrl) { liveDlMbps ->
@@ -85,9 +97,9 @@ object SpeedTestRunner {
 
                 SpeedDebugController.updateSpeedTestState(
                     running = true,
-                    phase = "Uploading via HTTPS...",
+                    phase = "Uploading (${PARALLEL_CONNECTIONS}x HTTPS)...",
                     downloadMbps = dlMbps,
-                    summary = "DL: $dlNote | Running HTTPS upload test...",
+                    summary = "DL: $dlNote | Running ${PARALLEL_CONNECTIONS}x HTTPS upload test...",
                 )
 
                 val ulResult = measureHttpUpload(uploadUrl) { liveUlMbps ->
@@ -135,112 +147,152 @@ object SpeedTestRunner {
         activeJob = null
     }
 
-    internal suspend fun kotlinx.coroutines.CoroutineScope.measureHttpDownload(
+    internal suspend fun measureHttpDownload(
         urlStr: String,
         onProgressMbps: (Double) -> Unit,
-    ): Pair<Double, String> {
+    ): Pair<Double, String> = coroutineScope {
         require(urlStr.startsWith("https://", ignoreCase = true)) { "HTTPS required for speed test" }
         val url = URL(urlStr)
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 6000
-            readTimeout = 6000
-            useCaches = false
-            setRequestProperty("Accept-Encoding", "identity")
-        }
-        return try {
-            val code = conn.responseCode
-            val stream: InputStream? = if (code in 200..399) conn.inputStream else conn.errorStream
-            if (stream == null) {
-                return 0.0 to "HTTPS $code (empty body)"
-            }
-            val buf = ByteArray(32768)
-            var totalBytes = 0L
-            val startNs = System.nanoTime()
-            var lastUiNs = startNs
-            val maxDurationNs = 4_000_000_000L
+        val wallStartNs = System.nanoTime()
+        val firstByteAtNs = AtomicLong(0L)
+        val totalBytes = AtomicLong(0L)
+        val lastUiNs = AtomicLong(0L)
+        val lastHttpCode = AtomicInteger(-1)
+        val lastError = AtomicReference<String?>(null)
 
-            stream.use { input ->
-                while (isActive) {
-                    val nowNs = System.nanoTime()
-                    if (nowNs - startNs >= maxDurationNs) break
-                    val n = input.read(buf)
-                    if (n < 0) break
-                    if (n > 0) {
-                        totalBytes += n
-                        SpeedDebugController.recordRxBytes(n.toLong())
-                        if (nowNs - lastUiNs >= 250_000_000L) {
-                            val elapsedSec = (nowNs - startNs) / 1_000_000_000.0
-                            if (elapsedSec > 0.0) {
-                                onProgressMbps((totalBytes * 8.0) / (elapsedSec * 1_000_000.0))
+        val workers = List(PARALLEL_CONNECTIONS) {
+            async(Dispatchers.IO) {
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 6000
+                    readTimeout = 6000
+                    useCaches = false
+                    setRequestProperty("Accept-Encoding", "identity")
+                }
+                try {
+                    val code = conn.responseCode
+                    lastHttpCode.compareAndSet(-1, code)
+                    val stream: InputStream? = if (code in 200..399) conn.inputStream else conn.errorStream
+                    if (stream == null) {
+                        lastError.compareAndSet(null, "HTTPS $code (empty body)")
+                        return@async
+                    }
+                    val buf = ByteArray(32768)
+                    stream.use { input ->
+                        while (isActive && totalBytes.get() < TARGET_TRANSFER_BYTES) {
+                            val nowNs = System.nanoTime()
+                            val firstNs = firstByteAtNs.get()
+                            if (firstNs > 0L && nowNs - firstNs >= MAX_DOWNLOAD_DURATION_NS) break
+                            if (nowNs - wallStartNs >= MAX_WALL_DURATION_NS) break
+
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            if (n > 0) {
+                                val readNowNs = System.nanoTime()
+                                firstByteAtNs.compareAndSet(0L, readNowNs)
+                                val accumulated = totalBytes.addAndGet(n.toLong())
+                                SpeedDebugController.recordRxBytes(n.toLong())
+                                val prevUi = lastUiNs.get()
+                                if (readNowNs - prevUi >= 250_000_000L && lastUiNs.compareAndSet(prevUi, readNowNs)) {
+                                    val baseNs = firstByteAtNs.get().takeIf { it > 0L } ?: wallStartNs
+                                    val elapsedSec = ((readNowNs - baseNs).coerceAtLeast(1_000_000L)) / 1_000_000_000.0
+                                    onProgressMbps((accumulated * 8.0) / (elapsedSec * 1_000_000.0))
+                                }
                             }
-                            lastUiNs = nowNs
                         }
                     }
+                } catch (e: Exception) {
+                    lastError.compareAndSet(null, e.message ?: e::class.java.simpleName)
+                } finally {
+                    runCatching { conn.disconnect() }
                 }
             }
-            val totalSec = ((System.nanoTime() - startNs).coerceAtLeast(1_000_000L)) / 1_000_000_000.0
-            val mbps = (totalBytes * 8.0) / (totalSec * 1_000_000.0)
-            onProgressMbps(mbps)
-            mbps to "${formatMbps(mbps)} Mbps (${totalBytes / 1024} KB, HTTPS $code)"
-        } catch (e: Exception) {
-            0.0 to "failed (${e.message ?: e::class.java.simpleName})"
-        } finally {
-            runCatching { conn.disconnect() }
         }
+        workers.awaitAll()
+
+        val bytes = totalBytes.get()
+        if (bytes <= 0L) {
+            return@coroutineScope 0.0 to "failed (${lastError.get() ?: "no data"})"
+        }
+        val baseNs = firstByteAtNs.get().takeIf { it > 0L } ?: wallStartNs
+        val totalSec = ((System.nanoTime() - baseNs).coerceAtLeast(1_000_000L)) / 1_000_000_000.0
+        val mbps = (bytes * 8.0) / (totalSec * 1_000_000.0)
+        onProgressMbps(mbps)
+        val codeText = lastHttpCode.get().takeIf { it > 0 }?.toString() ?: "?"
+        mbps to "${formatMbps(mbps)} Mbps (${bytes / 1024} KB, ${PARALLEL_CONNECTIONS}x HTTPS $codeText)"
     }
 
-    internal suspend fun kotlinx.coroutines.CoroutineScope.measureHttpUpload(
+    internal suspend fun measureHttpUpload(
         urlStr: String,
         onProgressMbps: (Double) -> Unit,
-    ): Pair<Double, String> {
+    ): Pair<Double, String> = coroutineScope {
         require(urlStr.startsWith("https://", ignoreCase = true)) { "HTTPS required for speed test" }
         val url = URL(urlStr)
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            doOutput = true
-            connectTimeout = 6000
-            readTimeout = 6000
-            useCaches = false
-            setChunkedStreamingMode(32768)
-            setRequestProperty("Content-Type", "application/octet-stream")
-        }
-        return try {
-            val payload = ByteArray(32768)
-            var totalBytes = 0L
-            val startNs = System.nanoTime()
-            var lastUiNs = startNs
-            val maxDurationNs = 3_000_000_000L
-            val maxBytes = 4L * 1024L * 1024L
+        val wallStartNs = System.nanoTime()
+        val firstByteAtNs = AtomicLong(0L)
+        val totalBytes = AtomicLong(0L)
+        val lastUiNs = AtomicLong(0L)
+        val lastHttpCode = AtomicInteger(-1)
+        val lastError = AtomicReference<String?>(null)
 
-            conn.outputStream.use { out ->
-                while (isActive && totalBytes < maxBytes) {
-                    val nowNs = System.nanoTime()
-                    if (nowNs - startNs >= maxDurationNs) break
-                    out.write(payload)
-                    totalBytes += payload.size
-                    SpeedDebugController.recordTxBytes(payload.size.toLong())
-                    if (nowNs - lastUiNs >= 250_000_000L) {
-                        val elapsedSec = (nowNs - startNs) / 1_000_000_000.0
-                        if (elapsedSec > 0.0) {
-                            onProgressMbps((totalBytes * 8.0) / (elapsedSec * 1_000_000.0))
-                        }
-                        lastUiNs = nowNs
-                    }
+        val workers = List(PARALLEL_CONNECTIONS) {
+            async(Dispatchers.IO) {
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    connectTimeout = 6000
+                    readTimeout = 6000
+                    useCaches = false
+                    setChunkedStreamingMode(32768)
+                    setRequestProperty("Content-Type", "application/octet-stream")
                 }
-                out.flush()
+                try {
+                    val payload = ByteArray(32768)
+                    conn.outputStream.use { out ->
+                        while (isActive && totalBytes.get() < TARGET_TRANSFER_BYTES) {
+                            val nowNs = System.nanoTime()
+                            val firstNs = firstByteAtNs.get()
+                            if (firstNs > 0L && nowNs - firstNs >= MAX_UPLOAD_DURATION_NS) break
+                            if (nowNs - wallStartNs >= MAX_WALL_DURATION_NS) break
+
+                            out.write(payload)
+                            val writeDoneNs = System.nanoTime()
+                            firstByteAtNs.compareAndSet(0L, nowNs)
+                            val accumulated = totalBytes.addAndGet(payload.size.toLong())
+                            SpeedDebugController.recordTxBytes(payload.size.toLong())
+                            val prevUi = lastUiNs.get()
+                            if (writeDoneNs - prevUi >= 250_000_000L && lastUiNs.compareAndSet(prevUi, writeDoneNs)) {
+                                val baseNs = firstByteAtNs.get().takeIf { it > 0L } ?: wallStartNs
+                                val elapsedSec = ((writeDoneNs - baseNs).coerceAtLeast(1_000_000L)) / 1_000_000_000.0
+                                onProgressMbps((accumulated * 8.0) / (elapsedSec * 1_000_000.0))
+                            }
+                        }
+                        out.flush()
+                    }
+                    val code = runCatching { conn.responseCode }.getOrDefault(-1)
+                    if (code > 0) {
+                        lastHttpCode.compareAndSet(-1, code)
+                    }
+                    runCatching { (if (code in 200..399) conn.inputStream else conn.errorStream)?.close() }
+                } catch (e: Exception) {
+                    lastError.compareAndSet(null, e.message ?: e::class.java.simpleName)
+                } finally {
+                    runCatching { conn.disconnect() }
+                }
             }
-            val code = runCatching { conn.responseCode }.getOrDefault(-1)
-            runCatching { (if (code in 200..399) conn.inputStream else conn.errorStream)?.close() }
-            val totalSec = ((System.nanoTime() - startNs).coerceAtLeast(1_000_000L)) / 1_000_000_000.0
-            val mbps = (totalBytes * 8.0) / (totalSec * 1_000_000.0)
-            onProgressMbps(mbps)
-            mbps to "${formatMbps(mbps)} Mbps (${totalBytes / 1024} KB, HTTPS $code)"
-        } catch (e: Exception) {
-            0.0 to "failed (${e.message ?: e::class.java.simpleName})"
-        } finally {
-            runCatching { conn.disconnect() }
         }
+        workers.awaitAll()
+
+        val bytes = totalBytes.get()
+        if (bytes <= 0L) {
+            return@coroutineScope 0.0 to "failed (${lastError.get() ?: "no data"})"
+        }
+        val baseNs = firstByteAtNs.get().takeIf { it > 0L } ?: wallStartNs
+        val totalSec = ((System.nanoTime() - baseNs).coerceAtLeast(1_000_000L)) / 1_000_000_000.0
+        val mbps = (bytes * 8.0) / (totalSec * 1_000_000.0)
+        onProgressMbps(mbps)
+        val codeText = lastHttpCode.get().takeIf { it > 0 }?.toString() ?: "?"
+        mbps to "${formatMbps(mbps)} Mbps (${bytes / 1024} KB, ${PARALLEL_CONNECTIONS}x HTTPS $codeText)"
     }
 
     private fun formatMbps(mbps: Double): String = "%.2f".format(Locale.US, mbps)

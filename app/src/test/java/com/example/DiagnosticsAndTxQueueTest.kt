@@ -181,14 +181,22 @@ class DiagnosticsAndTxQueueTest {
             uptimeSec = 40L,
         )
         val telemetry = SpeedDebugTelemetry(
+            totalTxPackets = 200L,
             txRetries = 9L,
             rxErrors = 2L,
-            drops = 6L,
+            drops = 560L,
             txQueueFullDrops = 5L,
+            rxDropBroadcastOther = 320L,
+            rxDropIpv6 = 180L,
+            rxDropDecrypt = 45L,
+            rxDropQueue = 10L,
+            rxDropMalformed = 5L,
             queueDepthAvg = 14.5,
             queueDepthMax = 64,
-            usbReadAvgMs = 1.2,
-            usbReadMaxMs = 4.0,
+            usbReadAvgMs = 0.25,
+            usbReadMaxMs = 0.90,
+            usbReadIdleWaitAvgMs = 42.5,
+            usbReadIdleWaitMaxMs = 120.0,
             usbWriteAvgMs = 2.1,
             usbWriteMaxMs = 8.0,
             usbWritePerTransferAvgMs = 4.2,
@@ -233,7 +241,10 @@ class DiagnosticsAndTxQueueTest {
         assertTrue(report.contains("12.40 Mbps"))
         assertTrue(report.contains("3.10 Mbps"))
         assertTrue(report.contains("TX queueFull drops=5"))
-        assertTrue(report.contains("Packets per transfer (avg)=5.4"))
+        assertTrue(report.contains("Packets per transfer (avg)=5.4 (1.0 means aggregation is off)"))
+        assertTrue(report.contains("RX drops breakdown: broadcast/other-network=320 | IPv6=180 | decrypt=45 | queue=10 (TX queue=5) | malformed=5"))
+        assertTrue(report.contains("USB read (data processing): 0.25 ms avg / 0.90 ms max"))
+        assertTrue(report.contains("USB read idle wait: 42.50 ms avg / 120.00 ms max"))
         assertTrue(report.contains("USB write time per transfer: 4.20 ms avg / 9.50 ms max"))
         assertTrue(report.contains("[BIGGEST BOTTLENECK]"))
         assertTrue(report.contains("Wrong password or router rejected the connection."))
@@ -399,5 +410,77 @@ class DiagnosticsAndTxQueueTest {
         assertEquals(6.0, snap.usbWritePerTransferAvgMs, 0.05)
         assertEquals(8.0, snap.usbWritePerTransferMaxMs, 0.05)
         assertEquals(6.0, snap.txPacketsPerTransferAvg, 0.05)
+        assertEquals(12L, snap.totalTxPackets)
+    }
+
+    @Test
+    fun diagnosticsAnalyzer_smallBurstDropsWithFastUsb_diagnosesBurstStartNotSlowSending() {
+        val diag = DiagnosticsUiState(
+            routerPing = DiagnosticsPingLine("Router", "192.168.1.1", sent = 5, received = 5, lossPercent = 0.0, minMs = 2.0, avgMs = 4.0, maxMs = 6.0, status = PingTargetStatus.PASS),
+            cloudflarePing = DiagnosticsPingLine("Cloudflare DNS", "1.1.1.1", sent = 5, received = 5, lossPercent = 0.0, minMs = 10.0, avgMs = 12.0, maxMs = 15.0, status = PingTargetStatus.PASS),
+            googlePing = DiagnosticsPingLine("Google DNS", "8.8.8.8", sent = 5, received = 5, lossPercent = 0.0, minMs = 11.0, avgMs = 13.0, maxMs = 16.0, status = PingTargetStatus.PASS),
+            dnsResult = DiagnosticsDnsResult(status = PingTargetStatus.PASS, detail = "resolved"),
+        )
+        val session = Mt7601uSessionSnapshot(
+            state = SessionConnectionState.CONNECTED,
+            currentTxRateMbps = 65,
+        )
+        val vpn = Mt7601uVpnSnapshot(
+            state = VpnBridgeState.ACTIVE,
+            txPackets = 5_000L,
+            txDropQueueFull = 5L, // 0.1% <= 1.0%
+        )
+        val fastUsbTelemetry = SpeedDebugTelemetry(
+            totalTxPackets = 5_000L,
+            txQueueFullDrops = 5L,
+            usbWritePerTransferAvgMs = 0.8, // <= 2.0 ms
+            activePhyLabel = "HT MCS 7 (20MHz)",
+            activeRateMbps = 65,
+        )
+
+        val burstIssues = DiagnosticsAnalyzer.analyze(diag, session, vpn, fastUsbTelemetry)
+        assertFalse(burstIssues.any { it.id == "tx_queue_full" })
+        val burst = burstIssues.firstOrNull { it.id == "tx_queue_burst_start" }
+        assertTrue(burst != null)
+        assertEquals("Short burst overflow at test start.", burst!!.headline)
+
+        // When drop ratio exceeds 1%, even with fast USB it flags tx_queue_full
+        val highRatioIssues = DiagnosticsAnalyzer.analyze(
+            diag,
+            session,
+            vpn.copy(txPackets = 200L, txDropQueueFull = 5L),
+            fastUsbTelemetry.copy(totalTxPackets = 200L),
+        )
+        assertTrue(highRatioIssues.any { it.id == "tx_queue_full" })
+        assertFalse(highRatioIssues.any { it.id == "tx_queue_burst_start" })
+    }
+
+    @Test
+    fun speedDebugController_tracksUsbReadIdleWaitSeparatelyAndRxDropBreakdown() {
+        SpeedDebugController.recordUsbReadLatencyNs(300_000L)       // 0.3 ms processing
+        SpeedDebugController.recordUsbReadIdleWaitNs(95_000_000L) // 95 ms idle wait
+        SpeedDebugController.recordRxDropBreakdown(
+            broadcastOrOther = 320L,
+            ipv6 = 180L,
+            decrypt = 45L,
+            rxQueue = 10L,
+            malformed = 5L,
+        )
+
+        val snap = SpeedDebugController.tickMbpsWindow(nowMs = 3_000L)
+        assertEquals(0.3, snap.usbReadAvgMs, 0.05)
+        assertEquals(95.0, snap.usbReadIdleWaitAvgMs, 0.5)
+        assertEquals(560L, snap.drops)
+        assertEquals(320L, snap.rxDropBroadcastOther)
+        assertEquals(180L, snap.rxDropIpv6)
+        assertEquals(45L, snap.rxDropDecrypt)
+        assertEquals(10L, snap.rxDropQueue)
+        assertEquals(5L, snap.rxDropMalformed)
+    }
+
+    @Test
+    fun speedTestRunner_uses4ParallelConnectionsAnd25MbTarget() {
+        assertEquals(4, SpeedTestRunner.PARALLEL_CONNECTIONS)
+        assertEquals(25_000_000L, SpeedTestRunner.TARGET_TRANSFER_BYTES)
     }
 }

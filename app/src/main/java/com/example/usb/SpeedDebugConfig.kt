@@ -31,15 +31,23 @@ data class SpeedDebugTelemetry(
     val peakRxMbps: Double = 0.0,
     val totalTxBytes: Long = 0L,
     val totalRxBytes: Long = 0L,
+    val totalTxPackets: Long = 0L,
     val txRetries: Long = 0L,
     val rxErrors: Long = 0L,
     val drops: Long = 0L,
     val txQueueFullDrops: Long = 0L,
+    val rxDropBroadcastOther: Long = 0L,
+    val rxDropIpv6: Long = 0L,
+    val rxDropDecrypt: Long = 0L,
+    val rxDropQueue: Long = 0L,
+    val rxDropMalformed: Long = 0L,
     val queueDepthAvg: Double = 0.0,
     val queueDepthMax: Int = 0,
     val currentQueueDepth: Int = 0,
     val usbReadAvgMs: Double = 0.0,
     val usbReadMaxMs: Double = 0.0,
+    val usbReadIdleWaitAvgMs: Double = 0.0,
+    val usbReadIdleWaitMaxMs: Double = 0.0,
     val usbWriteAvgMs: Double = 0.0,
     val usbWriteMaxMs: Double = 0.0,
     val usbWritePerTransferAvgMs: Double = 0.0,
@@ -179,13 +187,20 @@ object SpeedDebugController {
     private val windowRxBytes = AtomicLong(0L)
     private val cumulativeTxBytes = AtomicLong(0L)
     private val cumulativeRxBytes = AtomicLong(0L)
+    private val cumulativeTxPackets = AtomicLong(0L)
     private val txRetryCount = AtomicLong(0L)
     private val rxErrorCount = AtomicLong(0L)
     private val dropCount = AtomicLong(0L)
     private val txQueueFullDropCount = AtomicLong(0L)
+    private val rxDropBroadcastOtherCount = AtomicLong(0L)
+    private val rxDropIpv6Count = AtomicLong(0L)
+    private val rxDropDecryptCount = AtomicLong(0L)
+    private val rxDropQueueCount = AtomicLong(0L)
+    private val rxDropMalformedCount = AtomicLong(0L)
     private val lastWindowAtMs = AtomicLong(0L)
 
     private val usbReadLatency = LatencyWindowAccumulator()
+    private val usbReadIdleWaitLatency = LatencyWindowAccumulator()
     private val usbWriteLatency = LatencyWindowAccumulator()
     private val txTransferStats = TxTransferWindowAccumulator()
     private val packetProcLatency = LatencyWindowAccumulator()
@@ -265,6 +280,39 @@ object SpeedDebugController {
         dropCount.addAndGet(count)
     }
 
+    fun recordRxDropBreakdown(
+        broadcastOrOther: Long = 0L,
+        ipv6: Long = 0L,
+        decrypt: Long = 0L,
+        rxQueue: Long = 0L,
+        malformed: Long = 0L,
+    ) {
+        var total = 0L
+        if (broadcastOrOther > 0L) {
+            rxDropBroadcastOtherCount.addAndGet(broadcastOrOther)
+            total += broadcastOrOther
+        }
+        if (ipv6 > 0L) {
+            rxDropIpv6Count.addAndGet(ipv6)
+            total += ipv6
+        }
+        if (decrypt > 0L) {
+            rxDropDecryptCount.addAndGet(decrypt)
+            total += decrypt
+        }
+        if (rxQueue > 0L) {
+            rxDropQueueCount.addAndGet(rxQueue)
+            total += rxQueue
+        }
+        if (malformed > 0L) {
+            rxDropMalformedCount.addAndGet(malformed)
+            total += malformed
+        }
+        if (total > 0L) {
+            dropCount.addAndGet(total)
+        }
+    }
+
     fun recordTxQueueFullDrops(count: Long = 1L) {
         if (count <= 0L) return
         txQueueFullDropCount.addAndGet(count)
@@ -279,11 +327,16 @@ object SpeedDebugController {
         usbReadLatency.recordNs(durationNs)
     }
 
+    fun recordUsbReadIdleWaitNs(durationNs: Long) {
+        usbReadIdleWaitLatency.recordNs(durationNs)
+    }
+
     fun recordUsbWriteLatencyNs(durationNs: Long) {
         recordTxTransferMetrics(durationNs, packetCount = 1)
     }
 
     fun recordTxTransferMetrics(durationNs: Long, packetCount: Int) {
+        cumulativeTxPackets.addAndGet(packetCount.coerceAtLeast(1).toLong())
         usbWriteLatency.recordNs(durationNs)
         txTransferStats.record(durationNs, packetCount)
     }
@@ -339,6 +392,7 @@ object SpeedDebugController {
         val rxMbps = (rxWindow * 8.0) / (deltaMs * 1000.0)
 
         val (usbReadAvg, usbReadMax) = usbReadLatency.snapshotAndReset()
+        val (usbReadIdleAvg, usbReadIdleMax) = usbReadIdleWaitLatency.snapshotAndReset()
         val (usbWriteAvg, usbWriteMax) = usbWriteLatency.snapshotAndReset()
         val (usbXferAvg, usbXferMax, pktsPerXferAvg) = txTransferStats.snapshotAndReset()
         val (pktProcAvg, pktProcMax) = packetProcLatency.snapshotAndReset()
@@ -354,15 +408,23 @@ object SpeedDebugController {
                 peakRxMbps = maxOf(current.peakRxMbps, rxMbps),
                 totalTxBytes = cumulativeTxBytes.get(),
                 totalRxBytes = cumulativeRxBytes.get(),
+                totalTxPackets = cumulativeTxPackets.get(),
                 txRetries = txRetryCount.get(),
                 rxErrors = rxErrorCount.get(),
                 drops = dropCount.get(),
                 txQueueFullDrops = txQueueFullDropCount.get(),
+                rxDropBroadcastOther = rxDropBroadcastOtherCount.get(),
+                rxDropIpv6 = rxDropIpv6Count.get(),
+                rxDropDecrypt = rxDropDecryptCount.get(),
+                rxDropQueue = rxDropQueueCount.get(),
+                rxDropMalformed = rxDropMalformedCount.get(),
                 queueDepthAvg = qDepthAvg,
                 queueDepthMax = qDepthMax,
                 currentQueueDepth = curQDepth,
                 usbReadAvgMs = usbReadAvg,
                 usbReadMaxMs = usbReadMax,
+                usbReadIdleWaitAvgMs = usbReadIdleAvg,
+                usbReadIdleWaitMaxMs = usbReadIdleMax,
                 usbWriteAvgMs = usbWriteAvg,
                 usbWriteMaxMs = usbWriteMax,
                 usbWritePerTransferAvgMs = usbXferAvg,
@@ -409,12 +471,19 @@ object SpeedDebugController {
         windowRxBytes.set(0L)
         cumulativeTxBytes.set(0L)
         cumulativeRxBytes.set(0L)
+        cumulativeTxPackets.set(0L)
         txRetryCount.set(0L)
         rxErrorCount.set(0L)
         dropCount.set(0L)
         txQueueFullDropCount.set(0L)
+        rxDropBroadcastOtherCount.set(0L)
+        rxDropIpv6Count.set(0L)
+        rxDropDecryptCount.set(0L)
+        rxDropQueueCount.set(0L)
+        rxDropMalformedCount.set(0L)
         lastWindowAtMs.set(0L)
         usbReadLatency.reset()
+        usbReadIdleWaitLatency.reset()
         usbWriteLatency.reset()
         txTransferStats.reset()
         packetProcLatency.reset()

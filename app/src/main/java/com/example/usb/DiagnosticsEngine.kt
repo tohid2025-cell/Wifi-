@@ -141,13 +141,29 @@ object DiagnosticsAnalyzer {
 
         val queueDrops = maxOf(telemetry.txQueueFullDrops, vpn.txDropQueueFull)
         if (queueDrops > 0L) {
-            detected += CandidateIssue(
-                priority = 4,
-                id = "tx_queue_full",
-                headline = "Sending to the dongle is too slow, packets are being dropped.",
-                explanation = "The send queue filled up and dropped $queueDrops older packets because USB transfers could not keep pace.",
-                severity = DiagnosisSeverity.CRITICAL,
-            )
+            val sentPackets = maxOf(vpn.txPackets, telemetry.totalTxPackets)
+            val dropRatioPct = if (sentPackets > 0L) {
+                (queueDrops * 100.0) / sentPackets.toDouble()
+            } else {
+                100.0
+            }
+            if (telemetry.usbWritePerTransferAvgMs > 2.0 || dropRatioPct > 1.0) {
+                detected += CandidateIssue(
+                    priority = 4,
+                    id = "tx_queue_full",
+                    headline = "Sending to the dongle is too slow, packets are being dropped.",
+                    explanation = "The send queue filled up and dropped $queueDrops older packets (${"%.1f".format(Locale.US, dropRatioPct)}% of sent packets; USB write/transfer=${"%.2f".format(Locale.US, telemetry.usbWritePerTransferAvgMs)} ms avg).",
+                    severity = DiagnosisSeverity.CRITICAL,
+                )
+            } else {
+                detected += CandidateIssue(
+                    priority = 9,
+                    id = "tx_queue_burst_start",
+                    headline = "Short burst overflow at test start.",
+                    explanation = "The send queue dropped $queueDrops packets (${"%.2f".format(Locale.US, dropRatioPct)}% of $sentPackets sent), while USB writes remain fast (${"%.2f".format(Locale.US, telemetry.usbWritePerTransferAvgMs)} ms avg per transfer).",
+                    severity = DiagnosisSeverity.WARNING,
+                )
+            }
         }
 
         val anyInternetPingOk = diag.googlePing.status == PingTargetStatus.PASS ||
@@ -282,14 +298,26 @@ object DiagnosticsAnalyzer {
         sb.appendLine()
         sb.appendLine("5. Counters")
         val queueDrops = maxOf(telemetry.txQueueFullDrops, vpn.txDropQueueFull)
-        val totalDrops = maxOf(telemetry.drops, vpn.txDropQueueFull + vpn.txDropOther + vpn.txDropArpTimeout + vpn.rxDropOther)
+        val rxBcastOther = maxOf(telemetry.rxDropBroadcastOther, vpn.rxDropOther + vpn.rxDropAmsdu)
+        val rxIpv6 = maxOf(telemetry.rxDropIpv6, vpn.rxDropIpv6)
+        val rxDecrypt = telemetry.rxDropDecrypt
+        val rxQueue = telemetry.rxDropQueue
+        val rxMalformed = telemetry.rxDropMalformed
+        val totalDrops = maxOf(
+            telemetry.drops,
+            vpn.txDropQueueFull + vpn.txDropOther + vpn.txDropArpTimeout + vpn.rxDropOther + vpn.rxDropIpv6 + vpn.rxDropAmsdu,
+        )
         val rxErr = maxOf(telemetry.rxErrors, vpn.rxErrors, session.rxErrorCount.toLong())
         sb.appendLine(
-            "TX queueFull drops=$queueDrops | TX retries=${telemetry.txRetries} | RX errors=$rxErr | Drops=$totalDrops | Queue depth avg=${formatDecimal(telemetry.queueDepthAvg)} / max=${telemetry.queueDepthMax} | Packets per transfer (avg)=${formatDecimal(telemetry.txPacketsPerTransferAvg)}",
+            "TX queueFull drops=$queueDrops | TX retries=${telemetry.txRetries} | RX errors=$rxErr | Drops=$totalDrops | Queue depth avg=${formatDecimal(telemetry.queueDepthAvg)} / max=${telemetry.queueDepthMax} | Packets per transfer (avg)=${formatDecimal(telemetry.txPacketsPerTransferAvg)} (1.0 means aggregation is off)",
+        )
+        sb.appendLine(
+            "RX drops breakdown: broadcast/other-network=$rxBcastOther | IPv6=$rxIpv6 | decrypt=$rxDecrypt | queue=$rxQueue (TX queue=$queueDrops) | malformed=$rxMalformed",
         )
         sb.appendLine()
         sb.appendLine("6. Latency Breakdown (avg / max ms per sec)")
-        sb.appendLine("USB read: ${formatMsPair(telemetry.usbReadAvgMs, telemetry.usbReadMaxMs)}")
+        sb.appendLine("USB read (data processing): ${formatMsPair(telemetry.usbReadAvgMs, telemetry.usbReadMaxMs)}")
+        sb.appendLine("USB read idle wait: ${formatMsPair(telemetry.usbReadIdleWaitAvgMs, telemetry.usbReadIdleWaitMaxMs)}")
         sb.appendLine("USB write: ${formatMsPair(telemetry.usbWriteAvgMs, telemetry.usbWriteMaxMs)}")
         sb.appendLine("USB write time per transfer: ${formatMsPair(telemetry.usbWritePerTransferAvgMs, telemetry.usbWritePerTransferMaxMs)}")
         sb.appendLine("Packet processing: ${formatMsPair(telemetry.packetProcAvgMs, telemetry.packetProcMaxMs)}")
@@ -418,8 +446,8 @@ object DiagnosticsRunner {
 
                 _state.update {
                     it.copy(
-                        phase = "Testing download speed (HTTPS)...",
-                        downloadNote = "Running against $downloadUrl...",
+                        phase = "Testing download speed (${SpeedTestRunner.PARALLEL_CONNECTIONS}x HTTPS)...",
+                        downloadNote = "Running ${SpeedTestRunner.PARALLEL_CONNECTIONS} streams against $downloadUrl...",
                     )
                 }
                 val (dlMbps, dlNote) = measureHttpDownload(downloadUrl) { liveDl ->
@@ -437,8 +465,8 @@ object DiagnosticsRunner {
 
                 _state.update {
                     it.copy(
-                        phase = "Testing upload speed (HTTPS)...",
-                        uploadNote = "Running against $uploadUrl...",
+                        phase = "Testing upload speed (${SpeedTestRunner.PARALLEL_CONNECTIONS}x HTTPS)...",
+                        uploadNote = "Running ${SpeedTestRunner.PARALLEL_CONNECTIONS} streams against $uploadUrl...",
                     )
                 }
                 val (ulMbps, ulNote) = measureHttpUpload(uploadUrl) { liveUl ->

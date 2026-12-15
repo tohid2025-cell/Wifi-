@@ -767,10 +767,15 @@ private fun DiagnosticsCountersCard(
     telemetry: SpeedDebugTelemetry,
 ) {
     val queueFullDrops = maxOf(telemetry.txQueueFullDrops, vpn.txDropQueueFull)
+    val rxBcastOther = maxOf(telemetry.rxDropBroadcastOther, vpn.rxDropOther + vpn.rxDropAmsdu)
+    val rxIpv6 = maxOf(telemetry.rxDropIpv6, vpn.rxDropIpv6)
+    val rxDecrypt = telemetry.rxDropDecrypt
+    val rxQueue = telemetry.rxDropQueue
+    val rxMalformed = telemetry.rxDropMalformed
     val rxErrors = maxOf(telemetry.rxErrors, vpn.rxErrors, session.rxErrorCount.toLong())
     val totalDrops = maxOf(
         telemetry.drops,
-        vpn.txDropQueueFull + vpn.txDropOther + vpn.txDropArpTimeout + vpn.rxDropOther,
+        vpn.txDropQueueFull + vpn.txDropOther + vpn.txDropArpTimeout + vpn.rxDropOther + vpn.rxDropIpv6 + vpn.rxDropAmsdu,
     )
     val queueDepthText = "${"%.1f".format(Locale.US, telemetry.queueDepthAvg)} / ${telemetry.queueDepthMax}"
 
@@ -794,9 +799,29 @@ private fun DiagnosticsCountersCard(
             KeyValueLine("TX queueFull drops", queueFullDrops.toString())
             KeyValueLine("TX retries", telemetry.txRetries.toString())
             KeyValueLine("RX errors", rxErrors.toString())
-            KeyValueLine("Drops", totalDrops.toString())
+            KeyValueLine("Drops (total)", totalDrops.toString())
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
+            Text(
+                text = "RX drops breakdown",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            KeyValueLine("  Broadcast / other-network", rxBcastOther.toString())
+            KeyValueLine("  IPv6", rxIpv6.toString())
+            KeyValueLine("  Decrypt", rxDecrypt.toString())
+            KeyValueLine("  Queue (RX / TX)", "$rxQueue / $queueFullDrops")
+            if (rxMalformed > 0L) {
+                KeyValueLine("  Malformed", rxMalformed.toString())
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
             KeyValueLine("Queue depth (avg / max)", queueDepthText)
             KeyValueLine("Packets per transfer (avg)", "%.1f".format(Locale.US, telemetry.txPacketsPerTransferAvg))
+            Text(
+                text = "1.0 means aggregation is off",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }
@@ -820,7 +845,8 @@ private fun DiagnosticsLatencyCard(telemetry: SpeedDebugTelemetry) {
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold,
             )
-            KeyValueLine("USB read", formatAvgMaxMs(telemetry.usbReadAvgMs, telemetry.usbReadMaxMs))
+            KeyValueLine("USB read (processing)", formatAvgMaxMs(telemetry.usbReadAvgMs, telemetry.usbReadMaxMs))
+            KeyValueLine("USB read idle wait", formatAvgMaxMs(telemetry.usbReadIdleWaitAvgMs, telemetry.usbReadIdleWaitMaxMs))
             KeyValueLine("USB write", formatAvgMaxMs(telemetry.usbWriteAvgMs, telemetry.usbWriteMaxMs))
             KeyValueLine(
                 "USB write per transfer",
