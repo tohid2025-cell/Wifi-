@@ -1,11 +1,15 @@
 package com.example.ui
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
@@ -43,6 +47,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -59,6 +64,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.SaveAlt
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Tune
@@ -145,7 +151,9 @@ import kotlinx.coroutines.launch
 
 private enum class AppDestination {
     SWITCHER,
+    APPS,
     DONGLE_INFO,
+    SETTINGS,
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -220,11 +228,37 @@ fun UsbSwitcherScreen(
     onCheckUpdatesNow: () -> Unit,
     onSetAutoUpdate: (Boolean) -> Unit,
     onMarkUpdateDownloadOpened: () -> Unit,
+    onSetKeepRunningInBackground: (Boolean) -> Unit,
+    onToggleAppBlocked: (String, Int, Boolean) -> Unit,
+    onUnblockAllApps: () -> Unit,
+    onRefreshAppsTraffic: () -> Unit,
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (!granted) {
+            scope.launch {
+                snackbarHostState.showSnackbar("Notification permission denied — enable it in Settings to view live background Wi-Fi status.")
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val status = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS,
+            )
+            if (status != PackageManager.PERMISSION_GRANTED) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
 
     val firmwarePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -290,7 +324,7 @@ fun UsbSwitcherScreen(
     var lastTitleTapMs by remember { mutableLongStateOf(0L) }
     val titleTapInteraction = remember { MutableInteractionSource() }
 
-    BackHandler(enabled = !showHiddenDebugSpeed && !showDiagnosticsScreen && activeDestination == AppDestination.DONGLE_INFO) {
+    BackHandler(enabled = !showHiddenDebugSpeed && !showDiagnosticsScreen && activeDestination != AppDestination.SWITCHER) {
         activeDestination = AppDestination.SWITCHER
     }
 
@@ -348,6 +382,32 @@ fun UsbSwitcherScreen(
                             modifier = Modifier.testTag("nav_switcher_tab"),
                         )
                         NavigationBarItem(
+                            selected = activeDestination == AppDestination.APPS,
+                            onClick = {
+                                activeDestination = AppDestination.APPS
+                                onRefreshAppsTraffic()
+                            },
+                            icon = {
+                                BadgedBox(
+                                    badge = {
+                                        val blockedCount = state.appsSnapshot.blockedPackages.size
+                                        if (blockedCount > 0) {
+                                            Badge(containerColor = MaterialTheme.colorScheme.error) {
+                                                Text("$blockedCount")
+                                            }
+                                        }
+                                    },
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Apps,
+                                        contentDescription = stringResource(R.string.nav_apps),
+                                    )
+                                }
+                            },
+                            label = { Text(stringResource(R.string.nav_apps)) },
+                            modifier = Modifier.testTag("nav_apps_tab"),
+                        )
+                        NavigationBarItem(
                             selected = activeDestination == AppDestination.DONGLE_INFO,
                             onClick = {
                                 activeDestination = AppDestination.DONGLE_INFO
@@ -371,6 +431,18 @@ fun UsbSwitcherScreen(
                             },
                             label = { Text(stringResource(R.string.nav_dongle_info)) },
                             modifier = Modifier.testTag("nav_dongle_info_tab"),
+                        )
+                        NavigationBarItem(
+                            selected = activeDestination == AppDestination.SETTINGS,
+                            onClick = { activeDestination = AppDestination.SETTINGS },
+                            icon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Settings,
+                                    contentDescription = stringResource(R.string.nav_settings),
+                                )
+                            },
+                            label = { Text(stringResource(R.string.nav_settings)) },
+                            modifier = Modifier.testTag("nav_settings_tab"),
                         )
                     }
                 }
@@ -505,6 +577,32 @@ fun UsbSwitcherScreen(
                             modifier = Modifier.testTag("rail_switcher_tab"),
                         )
                         NavigationRailItem(
+                            selected = activeDestination == AppDestination.APPS,
+                            onClick = {
+                                activeDestination = AppDestination.APPS
+                                onRefreshAppsTraffic()
+                            },
+                            icon = {
+                                BadgedBox(
+                                    badge = {
+                                        val blockedCount = state.appsSnapshot.blockedPackages.size
+                                        if (blockedCount > 0) {
+                                            Badge(containerColor = MaterialTheme.colorScheme.error) {
+                                                Text("$blockedCount")
+                                            }
+                                        }
+                                    },
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Apps,
+                                        contentDescription = stringResource(R.string.nav_apps),
+                                    )
+                                }
+                            },
+                            label = { Text(stringResource(R.string.nav_apps)) },
+                            modifier = Modifier.testTag("rail_apps_tab"),
+                        )
+                        NavigationRailItem(
                             selected = activeDestination == AppDestination.DONGLE_INFO,
                             onClick = {
                                 activeDestination = AppDestination.DONGLE_INFO
@@ -529,9 +627,30 @@ fun UsbSwitcherScreen(
                             label = { Text(stringResource(R.string.nav_dongle_info)) },
                             modifier = Modifier.testTag("rail_dongle_info_tab"),
                         )
+                        NavigationRailItem(
+                            selected = activeDestination == AppDestination.SETTINGS,
+                            onClick = { activeDestination = AppDestination.SETTINGS },
+                            icon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Settings,
+                                    contentDescription = stringResource(R.string.nav_settings),
+                                )
+                            },
+                            label = { Text(stringResource(R.string.nav_settings)) },
+                            modifier = Modifier.testTag("rail_settings_tab"),
+                        )
                     }
 
-                    if (activeDestination == AppDestination.DONGLE_INFO) {
+                    if (activeDestination == AppDestination.APPS) {
+                        Mt7601uAppsTab(
+                            snapshot = state.appsSnapshot,
+                            onToggleBlockApp = onToggleAppBlocked,
+                            onUnblockAll = onUnblockAllApps,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
+                        )
+                    } else if (activeDestination == AppDestination.DONGLE_INFO) {
                         DongleInfoScreen(
                             state = state,
                             onRefreshDevices = onRefreshDevices,
@@ -540,6 +659,15 @@ fun UsbSwitcherScreen(
                             onCopyReport = copyToClipboardWithNotice,
                             onDeleteHistoryItem = onDeleteHistoryItem,
                             onClearHistory = onClearHistory,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
+                        )
+                    } else if (activeDestination == AppDestination.SETTINGS) {
+                        SettingsScreen(
+                            keepRunningInBackground = state.keepRunningInBackground,
+                            onSetKeepRunningInBackground = onSetKeepRunningInBackground,
+                            onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxHeight(),
@@ -643,6 +771,15 @@ fun UsbSwitcherScreen(
                         }
                     }
                 }
+            } else if (activeDestination == AppDestination.APPS) {
+                Mt7601uAppsTab(
+                    snapshot = state.appsSnapshot,
+                    onToggleBlockApp = onToggleAppBlocked,
+                    onUnblockAll = onUnblockAllApps,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding),
+                )
             } else if (activeDestination == AppDestination.DONGLE_INFO) {
                 DongleInfoScreen(
                     state = state,
@@ -652,6 +789,15 @@ fun UsbSwitcherScreen(
                     onCopyReport = copyToClipboardWithNotice,
                     onDeleteHistoryItem = onDeleteHistoryItem,
                     onClearHistory = onClearHistory,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding),
+                )
+            } else if (activeDestination == AppDestination.SETTINGS) {
+                SettingsScreen(
+                    keepRunningInBackground = state.keepRunningInBackground,
+                    onSetKeepRunningInBackground = onSetKeepRunningInBackground,
+                    onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(innerPadding),

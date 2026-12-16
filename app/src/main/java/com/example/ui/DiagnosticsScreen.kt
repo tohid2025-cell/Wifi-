@@ -52,6 +52,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -74,6 +75,7 @@ import com.example.usb.DiagnosticsUiState
 import com.example.usb.Mt7601uSessionSnapshot
 import com.example.usb.Mt7601uVpnSnapshot
 import com.example.usb.PingTargetStatus
+import com.example.usb.SessionConnectionState
 import com.example.usb.SpeedDebugController
 import com.example.usb.SpeedDebugTelemetry
 import java.util.Locale
@@ -94,6 +96,7 @@ fun DiagnosticsScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
+    val latestSession by rememberUpdatedState(sessionSnapshot)
 
     BackHandler(onBack = onClose)
 
@@ -107,7 +110,9 @@ fun DiagnosticsScreen(
         DiagnosticsRunner.start()
         while (true) {
             delay(1000L)
-            SpeedDebugController.tickMbpsWindow()
+            if (latestSession.state != SessionConnectionState.CONNECTED) {
+                SpeedDebugController.tickMbpsWindow()
+            }
             DiagnosticsRunner.refreshLiveTelemetry()
         }
     }
@@ -128,6 +133,7 @@ fun DiagnosticsScreen(
             vpn = vpnSnapshot,
             telemetry = telemetry,
             issues = issues,
+            settings = settings,
         )
         clipboard.setText(AnnotatedString(report))
         scope.launch {
@@ -237,6 +243,7 @@ fun DiagnosticsScreen(
                         session = sessionSnapshot,
                         vpn = vpnSnapshot,
                         telemetry = telemetry,
+                        htRatesEnabledSetting = settings.htRatesEnabled,
                     )
                 }
 
@@ -729,12 +736,24 @@ private fun DiagnosticsLinkInfoCard(
     session: Mt7601uSessionSnapshot,
     vpn: Mt7601uVpnSnapshot,
     telemetry: SpeedDebugTelemetry,
+    htRatesEnabledSetting: Boolean,
 ) {
     val ssidText = session.ssid?.takeIf { it.isNotBlank() } ?: "Not connected"
     val rssiText = session.apRssiDbm?.let { "$it dBm" } ?: "N/A"
     val modeText = session.currentPhyMode ?: telemetry.activePhyLabel
     val rateText = "${session.currentTxRateMbps ?: telemetry.activeRateMbps} Mbps ($modeText)"
     val uptimeText = "${maxOf(session.uptimeSec, vpn.uptimeSec)}s"
+    val tag45Text = when (session.htTag45Sent ?: telemetry.htTag45Sent) {
+        true -> "yes"
+        false -> "no"
+        null -> "N/A"
+    }
+    val apHtText = session.apHtSummary ?: telemetry.apHtSummary ?: "N/A"
+    val assocStatusText = session.assocStatusText ?: telemetry.assocStatusText ?: "N/A"
+    val rateCtlText = session.activeRateCtlHex ?: telemetry.activeRateCtlHex
+    val fallbackReasonText = session.rateFallbackReason ?: telemetry.rateFallbackReason
+    val htEnabledRuntimeText = (session.htRatesEnabledRuntime ?: htRatesEnabledSetting).toString()
+    val perRateText = session.perRateTxStats?.takeIf { it.isNotBlank() && it != "none" } ?: telemetry.perRateTxStats
 
     Card(
         modifier = Modifier
@@ -757,6 +776,14 @@ private fun DiagnosticsLinkInfoCard(
             KeyValueLine("Signal", rssiText)
             KeyValueLine("TX rate", rateText)
             KeyValueLine("Uptime", uptimeText)
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
+            KeyValueLine("Tag 45 sent", tag45Text)
+            KeyValueLine("apHtSummary", apHtText)
+            KeyValueLine("Assoc status", assocStatusText)
+            KeyValueLine("rate_ctl", rateCtlText)
+            KeyValueLine("Fallback reason", fallbackReasonText)
+            KeyValueLine("htRatesEnabled", htEnabledRuntimeText)
+            KeyValueLine("Per-rate TX stats", perRateText)
         }
     }
 }
@@ -823,6 +850,23 @@ private fun DiagnosticsCountersCard(
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
+            Text(
+                text = "Web, MTU & RX handling",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            val txIpv6Drops = maxOf(telemetry.txDropIpv6, vpn.txDropIpv6)
+            KeyValueLine("  TX ACK/DNS drops", telemetry.txAckOrDnsDrops.toString())
+            KeyValueLine("  DNS pkts (TX / RX)", "${telemetry.txDnsPackets} / ${telemetry.rxDnsPackets}")
+            KeyValueLine("  QUIC UDP 443 (TX / RX)", "${telemetry.txQuicUdp443} / ${telemetry.rxQuicUdp443}")
+            KeyValueLine("  TCP MSS clamped (TX / RX)", "${telemetry.txMssClamped} / ${telemetry.rxMssClamped}")
+            KeyValueLine("  IPv4 frags (TX / RX)", "${telemetry.txIpv4Fragmented} / ${telemetry.rxIpv4Fragments}")
+            KeyValueLine("  ICMP Frag Needed / TX IPv6 drop", "${telemetry.txIcmpFragNeededSent} / $txIpv6Drops")
+            KeyValueLine("  RX csum err / dup drops", "${telemetry.rxChecksumErrors} / ${telemetry.rxDupDrops}")
+            KeyValueLine("  RX A-MSDU (frames / subframes)", "${telemetry.rxAmsduDecoded} / ${telemetry.rxAmsduSubframes}")
+            KeyValueLine("  RX 802.11 frag (ok / drops)", "${telemetry.rxFragReassembled} / ${telemetry.rxFragDrops}")
         }
     }
 }
@@ -881,6 +925,8 @@ private fun KeyValueLine(
                 fontFamily = JetBrainsMonoFontFamily,
                 fontWeight = FontWeight.SemiBold,
             ),
+            textAlign = androidx.compose.ui.text.style.TextAlign.End,
+            modifier = Modifier.weight(1f, fill = false),
         )
     }
 }

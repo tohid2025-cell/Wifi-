@@ -575,11 +575,118 @@ class DiagnosticsAndTxQueueTest {
         assertTrue(ofdmIssues.any { it.id == "legacy_54m" })
         val ofdmReport = DiagnosticsAnalyzer.formatCopyReport(
             diag = diag,
-            session = ofdmSession,
+            session = ofdmSession.copy(
+                htTag45Sent = true,
+                apHtSummary = "20MHz 1x1 no-SGI mcs0=0xFF",
+                assocStatusText = "0 (OK, Tag 45+61)",
+                activeRateCtlHex = "0x4007",
+                rateFallbackReason = "MCS3 ack fail",
+                htRatesEnabledRuntime = true,
+                perRateTxStats = "HT MCS5: 12 ok / 6 fail | OFDM 54: 20 ok / 0 fail",
+            ),
             vpn = Mt7601uVpnSnapshot(state = VpnBridgeState.ACTIVE),
             telemetry = SpeedDebugTelemetry(activePhyLabel = "OFDM", activeRateMbps = 54),
             issues = ofdmIssues,
         )
         assertTrue(ofdmReport.contains("TX Rate: 54 Mbps (OFDM)"))
+        assertTrue(ofdmReport.contains("Tag 45 sent: yes"))
+        assertTrue(ofdmReport.contains("apHtSummary: 20MHz 1x1 no-SGI mcs0=0xFF"))
+        assertTrue(ofdmReport.contains("assoc status: 0 (OK, Tag 45+61)"))
+        assertTrue(ofdmReport.contains("rate_ctl: 0x4007"))
+        assertTrue(ofdmReport.contains("fallback reason: MCS3 ack fail"))
+        assertTrue(ofdmReport.contains("htRatesEnabled: true"))
+        assertTrue(ofdmReport.contains("Per-rate TX stats: HT MCS5: 12 ok / 6 fail | OFDM 54: 20 ok / 0 fail"))
+    }
+
+    @Test
+    fun shortTxQueuePreservesTcpAcksAndDnsUnderBulkFlood() {
+        val queue = Mt7601uVpnPackets.PrioritizedTxQueue<Int>(
+            capacity = 64,
+            isProtected = { it in 1000..1999 },
+            criticalOverflowSlack = 32,
+        )
+        // Flood with 64 bulk frames
+        for (i in 1..64) {
+            val res = queue.offer(i, Mt7601uVpnPackets.TxPacketPriority.NORMAL)
+            assertTrue(res.accepted)
+        }
+        assertEquals(64, queue.size())
+
+        // Incoming DNS & TCP ACK evict oldest bulk packets (1, 2) and are accepted without drop
+        val dnsOffer = queue.offer(1001, Mt7601uVpnPackets.TxPacketPriority.SMALL_CONTROL)
+        assertTrue(dnsOffer.accepted)
+        assertTrue(dnsOffer.evictedOldest)
+
+        val ackOffer = queue.offer(1002, Mt7601uVpnPackets.TxPacketPriority.TCP_ACK)
+        assertTrue(ackOffer.accepted)
+        assertTrue(ackOffer.evictedOldest)
+
+        // When only critical items fill capacity, new critical items still enter bounded slack; bulk is rejected
+        val queueOnlyCritical = Mt7601uVpnPackets.PrioritizedTxQueue<Int>(
+            capacity = 2,
+            isProtected = { it in 1000..1999 },
+            criticalOverflowSlack = 2,
+        )
+        assertTrue(queueOnlyCritical.offer(1001, Mt7601uVpnPackets.TxPacketPriority.TCP_ACK).accepted)
+        assertTrue(queueOnlyCritical.offer(1002, Mt7601uVpnPackets.TxPacketPriority.SMALL_CONTROL).accepted)
+        val slackOffer = queueOnlyCritical.offer(1003, Mt7601uVpnPackets.TxPacketPriority.TCP_ACK)
+        assertTrue(slackOffer.accepted)
+        assertFalse(slackOffer.evictedOldest)
+        assertFalse(queueOnlyCritical.offer(2001, Mt7601uVpnPackets.TxPacketPriority.NORMAL).accepted)
+
+        // Poll order: TCP_ACK (1002), SMALL_CONTROL/DNS (1001), remaining oldest NORMAL (3)
+        assertEquals(1002, queue.pollImmediate())
+        assertEquals(1001, queue.pollImmediate())
+        assertEquals(3, queue.pollImmediate())
+    }
+
+    @Test
+    fun diagnosticsReportIncludesWebTrafficAndRxAnomalyCounters() {
+        val diag = DiagnosticsUiState(
+            routerPing = DiagnosticsPingLine("Router", "192.168.1.1", sent = 5, received = 5, lossPercent = 0.0, minMs = 2.0, avgMs = 3.0, maxMs = 4.0, status = PingTargetStatus.PASS),
+            cloudflarePing = DiagnosticsPingLine("Cloudflare DNS", "1.1.1.1", sent = 5, received = 5, lossPercent = 0.0, minMs = 12.0, avgMs = 15.0, maxMs = 19.0, status = PingTargetStatus.PASS),
+            googlePing = DiagnosticsPingLine("Google DNS", "8.8.8.8", sent = 5, received = 5, lossPercent = 0.0, minMs = 14.0, avgMs = 16.0, maxMs = 21.0, status = PingTargetStatus.PASS),
+            dnsResult = DiagnosticsDnsResult(status = PingTargetStatus.PASS, detail = "resolved"),
+        )
+        val session = Mt7601uSessionSnapshot(
+            state = SessionConnectionState.CONNECTED,
+            ssid = "OpenCafe",
+            apRssiDbm = -55,
+            currentTxRateMbps = 65,
+            currentPhyMode = "HT MCS7",
+        )
+        val telemetry = SpeedDebugTelemetry(
+            activeRateMbps = 65,
+            activePhyLabel = "HT MCS7",
+            txDnsPackets = 12L,
+            rxDnsPackets = 11L,
+            txQuicUdp443 = 44L,
+            rxQuicUdp443 = 40L,
+            txMssClamped = 8L,
+            rxMssClamped = 7L,
+            txIpv4Fragmented = 2L,
+            rxIpv4Fragments = 3L,
+            txIcmpFragNeededSent = 1L,
+            txAckOrDnsDrops = 0L,
+            txDropIpv6 = 5L,
+            rxAmsduDecoded = 6L,
+            rxAmsduSubframes = 14L,
+            rxFragReassembled = 1L,
+            rxFragDrops = 0L,
+            rxDupDrops = 2L,
+            rxChecksumErrors = 0L,
+        )
+        val report = DiagnosticsAnalyzer.formatCopyReport(
+            diag = diag,
+            session = session,
+            vpn = Mt7601uVpnSnapshot(state = VpnBridgeState.ACTIVE),
+            telemetry = telemetry,
+            issues = DiagnosticsAnalyzer.analyze(diag, session, Mt7601uVpnSnapshot(state = VpnBridgeState.ACTIVE), telemetry),
+        )
+        assertTrue(report.contains("DNS tx/rx=12/11"))
+        assertTrue(report.contains("QUIC(443) tx/rx=44/40"))
+        assertTrue(report.contains("MSS clamped tx/rx=8/7"))
+        assertTrue(report.contains("RX A-MSDU=6(14 sub)"))
+        assertTrue(report.contains("RX fragReasm=1 fragDrops=0 dupDrops=2"))
     }
 }

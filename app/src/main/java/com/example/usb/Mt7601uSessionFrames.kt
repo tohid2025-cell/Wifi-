@@ -14,6 +14,7 @@ object Mt7601uSessionFrames {
     // reference/linux-mt7601u/mac.h:97-102, 138-142 & init.c:496-515
     const val MT_PHY_TYPE_OFDM = 1
     const val MT_PHY_TYPE_HT = 2
+    const val MT_PHY_TYPE_HT_GF = 3
     const val MT_TXWI_RATE_PHY_SHIFT = 14
 
     val OFDM_RATES_MBPS = intArrayOf(6, 9, 12, 18, 24, 36, 48, 54)
@@ -51,8 +52,16 @@ object Mt7601uSessionFrames {
     const val DNS_CLASS_IN = 1
     const val DEFAULT_DNS_QUERY_DOMAIN = "example.com"
 
-    // reference/linux-mt7601u/mac.h:57 & dma.h:39
+    // reference/linux-mt7601u/mac.h:57, 67-70 & dma.h:39, 95-99
     const val MT_RXINFO_AMSDU = 1 shl 11
+    const val MT_RXINFO_TCP_SUM_BYPASS = 1 shl 28
+    const val MT_RXINFO_IP_SUM_BYPASS = 1 shl 29
+    const val MT_RXINFO_TCP_SUM_ERR = 1 shl 30
+    const val MT_RXINFO_IP_SUM_ERR = 1 shl 31
+    const val MT_RXD_PKT_INFO_UDP_ERR = 1 shl 16
+    const val MT_RXD_PKT_INFO_TCP_ERR = 1 shl 17
+    const val MT_RXD_PKT_INFO_IP_ERR = 1 shl 18
+    const val MT_RXD_PKT_INFO_L3L4_DONE = 1 shl 20
     const val MT_TXD_PKT_INFO_NEXT_VLD = 1 shl 16
     const val DEFAULT_TX_AGGR_MAX_BYTES = 16384
 
@@ -198,21 +207,65 @@ object Mt7601uSessionFrames {
      * and automatic delegation to [OfdmRateController] once in legacy OFDM mode.
      */
     class AdaptiveSessionRateController(
-        htEnabled: Boolean = false,
+        private val htEnabled: Boolean = false,
         initialHtMcs: Int = HT_FALLBACK_MCS_STEPS.first(),
+        initialFallbackReason: String = if (htEnabled) "none" else "HT disabled at assoc",
     ) {
         companion object {
             val HT_FALLBACK_MCS_STEPS = intArrayOf(7, 5, 3)
-            const val RETRY_FAIL_THRESHOLD = 2
-            const val STEP_UP_SUCCESS_STREAK = 8
+            const val RETRY_FAIL_THRESHOLD = 6
+            const val STEP_UP_SUCCESS_STREAK = 12
+            const val HT_RECOVERY_INITIAL_STREAK = 16
+            private val CCK_RATES_MBPS = intArrayOf(1, 2, 5, 11)
+
+            /**
+             * Encodes the requested TX rate in the 4-bit TXWI pktId (1..15) so stale
+             * MT_TX_STAT_FIFO entries from earlier rates or handshakes are never misattributed.
+             *   - HT MCS 0..7 -> 1..8 (MCS3=4, MCS5=6, MCS7=8)
+             *   - OFDM 6..54 (idx 0..7) -> 9..15 (OFDM54=15)
+             */
+            fun encodePktIdForRateCtl(rateCtl: Int): Int {
+                val phy = (rateCtl ushr MT_TXWI_RATE_PHY_SHIFT) and 0x03
+                val idx = rateCtl and 0x07
+                return if (phy == MT_PHY_TYPE_HT || phy == MT_PHY_TYPE_HT_GF) {
+                    (idx + 1).coerceIn(1, 8)
+                } else {
+                    (9 + ((idx * 6) / 7)).coerceIn(9, 15)
+                }
+            }
+
+            fun decodeRateLabel(rateWord: Int): String {
+                val phy = (rateWord ushr MT_TXWI_RATE_PHY_SHIFT) and 0x03
+                val mcs = rateWord and 0x7F
+                return when (phy) {
+                    MT_PHY_TYPE_HT -> "HT MCS$mcs"
+                    MT_PHY_TYPE_HT_GF -> "HT-GF MCS$mcs"
+                    MT_PHY_TYPE_OFDM -> {
+                        val mbps = OFDM_RATES_MBPS.getOrNull(mcs and 0x07) ?: 0
+                        "OFDM $mbps"
+                    }
+                    else -> {
+                        val mbps = CCK_RATES_MBPS.getOrNull(mcs and 0x03) ?: 1
+                        "CCK $mbps"
+                    }
+                }
+            }
         }
+
+        private class RateStatCounter(var ok: Long = 0L, var fail: Long = 0L)
 
         private val ofdmDelegate = OfdmRateController()
         private var activeHtMode: Boolean = htEnabled
+        private var canRecoverToHt: Boolean = htEnabled
         private var htStepIdx: Int = resolveInitialStepIdx(initialHtMcs)
         private var htConsecutiveRetries: Int = 0
         private var htConsecutiveSuccesses: Int = 0
+        private var htHoldCleanAcks: Int = 0
+        private var ofdmCleanRecoveryStreak: Int = 0
+        private var htRecoveryProbeCount: Int = 0
+        private var fallbackReason: String = initialFallbackReason
         private val htTransitions = mutableListOf<String>()
+        private val perRateCounts = LinkedHashMap<String, RateStatCounter>()
 
         private fun resolveInitialStepIdx(requestedMcs: Int): Int {
             val exact = HT_FALLBACK_MCS_STEPS.indexOf(requestedMcs)
@@ -235,18 +288,51 @@ object Mt7601uSessionFrames {
         fun currentRateCtl(): Int = if (activeHtMode) HT_RATE_CTLS[currentHtMcs()] else ofdmDelegate.currentRateCtl()
 
         @Synchronized
+        fun currentPktId(): Int = encodePktIdForRateCtl(currentRateCtl())
+
+        @Synchronized
+        fun currentRateCtlHex(): String = "0x%04X".format(currentRateCtl() and 0xFFFF)
+
+        @Synchronized
         fun currentMbps(): Int = if (activeHtMode) HT_RATES_MBPS[currentHtMcs()] else ofdmDelegate.currentMbps()
 
         @Synchronized
         fun currentPhyLabel(): String = if (activeHtMode) "HT MCS${currentHtMcs()}" else "OFDM"
 
         @Synchronized
-        fun forceFallbackToOfdm(reason: String = "AP/PHY fallback"): String? {
-            if (!activeHtMode) return null
+        fun currentFallbackReason(): String = fallbackReason
+
+        @Synchronized
+        fun perRateStatsSnapshot(): Map<String, Pair<Long, Long>> =
+            perRateCounts.mapValues { (_, v) -> v.ok to v.fail }
+
+        @Synchronized
+        fun formatPerRateStatsSummary(): String {
+            if (perRateCounts.isEmpty()) return "none"
+            return perRateCounts.entries.joinToString(" | ") { (label, c) ->
+                "$label: ${c.ok} ok / ${c.fail} fail"
+            }
+        }
+
+        @Synchronized
+        fun forceFallbackToOfdm(
+            reason: String = "AP/PHY fallback",
+            permanent: Boolean = false,
+        ): String? {
+            if (permanent) {
+                canRecoverToHt = false
+            }
+            if (!activeHtMode) {
+                if (reason.isNotBlank()) fallbackReason = reason
+                return null
+            }
             val prevMcs = currentHtMcs()
             activeHtMode = false
             htConsecutiveRetries = 0
             htConsecutiveSuccesses = 0
+            htHoldCleanAcks = 0
+            ofdmCleanRecoveryStreak = 0
+            fallbackReason = reason
             val note = "MCS$prevMcs->OFDM (${ofdmDelegate.currentMbps()} Mbps, $reason)"
             if (htTransitions.size < 40) htTransitions += note
             return "HT fallback to OFDM: $note"
@@ -256,6 +342,7 @@ object Mt7601uSessionFrames {
         fun onRetryCount(retries: Int): String? {
             if (!activeHtMode || retries <= 0) return null
             htConsecutiveSuccesses = 0
+            htHoldCleanAcks = 0
             htConsecutiveRetries += retries
             if (htConsecutiveRetries >= RETRY_FAIL_THRESHOLD) {
                 htConsecutiveRetries = 0
@@ -268,37 +355,97 @@ object Mt7601uSessionFrames {
             val prevMcs = currentHtMcs()
             return if (htStepIdx < HT_FALLBACK_MCS_STEPS.lastIndex) {
                 htStepIdx++
+                htConsecutiveSuccesses = 0
+                htHoldCleanAcks = 0
                 val nextMcs = currentHtMcs()
                 val note = "MCS$prevMcs->MCS$nextMcs (${HT_RATES_MBPS[nextMcs]} Mbps)"
                 if (htTransitions.size < 40) htTransitions += note
                 "HT rate fallback $note"
             } else {
-                forceFallbackToOfdm("MCS$prevMcs $reason")
+                forceFallbackToOfdm("MCS$prevMcs $reason", permanent = false)
             }
         }
 
+        private fun recordPerRateStat(stat: Mt7601uTxStatEntry) {
+            val label = decodeRateLabel(stat.rate)
+            val counter = perRateCounts.getOrPut(label) { RateStatCounter() }
+            if (stat.success) counter.ok++ else counter.fail++
+        }
+
         @Synchronized
-        fun onTxStat(stat: Mt7601uTxStatEntry): String? {
-            if (!activeHtMode) {
-                return ofdmDelegate.onTxStat(stat)
-            }
+        fun onTxStat(
+            stat: Mt7601uTxStatEntry,
+            strictPktIdMatch: Boolean = false,
+        ): String? {
             if (!stat.ackReq) return null
-            val curMcs = currentHtMcs()
+
             val statPhy = (stat.rate ushr MT_TXWI_RATE_PHY_SHIFT) and 0x03
             val statMcs = stat.rate and 0x7F
-            val hwRateDowngraded = stat.success && statPhy == MT_PHY_TYPE_HT && statMcs in 0 until curMcs
 
-            if (!stat.success || hwRateDowngraded) {
+            if (!activeHtMode) {
+                // Ignore stale HT TX_STAT entries left in the FIFO before OFDM fallback
+                if (strictPktIdMatch && stat.pktId in 1..8) return null
+                recordPerRateStat(stat)
+                val ofdmEvent = ofdmDelegate.onTxStat(stat)
+                if (canRecoverToHt) {
+                    if (stat.success && ofdmDelegate.currentMbps() >= 54 && statPhy == MT_PHY_TYPE_OFDM && statMcs == 7) {
+                        ofdmCleanRecoveryStreak++
+                        val neededStreak = HT_RECOVERY_INITIAL_STREAK shl htRecoveryProbeCount.coerceAtMost(3)
+                        if (ofdmCleanRecoveryStreak >= neededStreak) {
+                            htRecoveryProbeCount++
+                            ofdmCleanRecoveryStreak = 0
+                            activeHtMode = true
+                            htStepIdx = 1 // Re-enter cleanly at HT MCS5 (52 Mbps)
+                            htConsecutiveRetries = 0
+                            htConsecutiveSuccesses = 0
+                            htHoldCleanAcks = 0
+                            fallbackReason = "recovered to HT (probe #$htRecoveryProbeCount)"
+                            val note = "OFDM 54->MCS5 (probe #$htRecoveryProbeCount)"
+                            if (htTransitions.size < 40) htTransitions += note
+                            return "HT recovery $note"
+                        }
+                    } else if (!stat.success) {
+                        ofdmCleanRecoveryStreak = 0
+                    }
+                }
+                return ofdmEvent
+            }
+
+            // Ignore stale non-HT / mismatched-MCS TX_STAT entries when strict pktId correlation is enabled
+            if (strictPktIdMatch && stat.pktId in 9..15) return null
+            recordPerRateStat(stat)
+
+            val curMcs = currentHtMcs()
+            val statIsHt = statPhy == MT_PHY_TYPE_HT || statPhy == MT_PHY_TYPE_HT_GF
+            // Minor 1..2 step HW retry inside HT that still ACKed (e.g. MCS7->MCS6 or MCS5->MCS4)
+            // is normal 802.11n rate probing/retry in hardware and must not trigger fallback.
+            val hwMinorHtRetryOk = stat.success && statIsHt && statMcs in (curMcs - 2).coerceAtLeast(0) until curMcs
+            val hwSevereHtDowngrade = stat.success && statIsHt && statMcs < (curMcs - 2)
+            val hwRateDowngradedLegacy = stat.success && !statIsHt
+
+            if (!stat.success || hwSevereHtDowngrade || hwRateDowngradedLegacy) {
                 htConsecutiveSuccesses = 0
+                htHoldCleanAcks = 0
                 htConsecutiveRetries++
                 if (htConsecutiveRetries >= RETRY_FAIL_THRESHOLD) {
                     htConsecutiveRetries = 0
-                    val reason = if (!stat.success) "ack fail" else "hw rate retry"
+                    val reason = when {
+                        !stat.success -> "ack fail"
+                        hwRateDowngradedLegacy -> "hw rate fell back to legacy"
+                        else -> "hw rate retry"
+                    }
                     return stepDownHtOrFallbackToOfdm(reason)
                 }
+            } else if (hwMinorHtRetryOk) {
+                // Packet succeeded in HT with minor HW retry; don't advance step-up streak, don't penalize either
+                htConsecutiveRetries = 0
             } else {
                 htConsecutiveRetries = 0
                 htConsecutiveSuccesses++
+                htHoldCleanAcks++
+                if (htHoldCleanAcks >= STEP_UP_SUCCESS_STREAK) {
+                    htRecoveryProbeCount = 0
+                }
                 if (htConsecutiveSuccesses >= STEP_UP_SUCCESS_STREAK && htStepIdx > 0) {
                     val prevMcs = currentHtMcs()
                     htStepIdx--
@@ -328,6 +475,63 @@ object Mt7601uSessionFrames {
                 ofdmDelegate.formatSummary()
             }
         }
+    }
+
+    /**
+     * Computes MT_CCK_PROT_CFG..MT_GF40_PROT_CFG (0x1364..0x1378, 6 words) per
+     * reference/linux-mt7601u/mac.c:mt7601u_mac_set_protection.
+     */
+    fun computeHtProtectionRegisters(
+        legacyProt: Boolean,
+        htOpMode: Int,
+    ): IntArray {
+        val protNavShort = 1 shl 18
+        val protRtsThrEn = 1 shl 26
+        val protCtrlRtsCts = 1 shl 16
+        val protCtrlCts2Self = 1 shl 17
+        val protTxopAllowAll = 0x3F shl 20
+        val protTxopAllowBw20 = protTxopAllowAll and ((1 shl 23) or (1 shl 25)).inv()
+        val rateCck11 = 0x0003
+        val rateOfdm24 = 0x4004
+        val rateDupOfdm24 = 0x4084
+
+        val prot = IntArray(6)
+        prot[0] = protNavShort or protTxopAllowAll or protRtsThrEn
+        prot[1] = prot[0] or (if (legacyProt) protCtrlCts2Self else 0)
+        prot[2] = protNavShort or protTxopAllowBw20
+        prot[4] = prot[2]
+        prot[3] = protNavShort or protTxopAllowAll
+        prot[5] = prot[3]
+
+        if (legacyProt) {
+            for (i in 2..5) prot[i] = prot[i] or rateCck11
+        } else {
+            prot[2] = prot[2] or rateOfdm24
+            prot[3] = prot[3] or rateDupOfdm24
+            prot[4] = prot[4] or rateOfdm24
+            prot[5] = prot[5] or rateDupOfdm24
+        }
+
+        val mode = htOpMode and 0x03
+        val nonGf = (htOpMode and 0x04) != 0
+        val htRts = BooleanArray(4)
+        when (mode) {
+            1, 3 -> { // NONMEMBER, NONHT_MIXED
+                htRts[0] = true; htRts[1] = true; htRts[2] = true; htRts[3] = true
+            }
+            2 -> { // 20MHZ
+                htRts[1] = true; htRts[3] = true
+            }
+        }
+        if (nonGf) {
+            htRts[2] = true; htRts[3] = true
+        }
+        for (i in 0 until 4) {
+            if (htRts[i]) {
+                prot[i + 2] = prot[i + 2] or protCtrlRtsCts
+            }
+        }
+        return prot
     }
 
     /**
@@ -403,6 +607,7 @@ object Mt7601uSessionFrames {
         requesterMac: ByteArray,
         requesterIpBytes: ByteArray,
         ourIpBytes: ByteArray,
+        protectedBit: Boolean = true,
     ): ByteArray {
         require(apBssid.size == 6) { "apBssid must be 6 bytes" }
         require(chipMac.size == 6) { "chipMac must be 6 bytes" }
@@ -411,7 +616,8 @@ object Mt7601uSessionFrames {
         require(ourIpBytes.size == 4) { "ourIpBytes must be 4 bytes" }
 
         val mpdu = ByteArray(24 + Mt7601uWpa2CompleteFrames.LLC_SNAP_ARP.size + Mt7601uWpa2CompleteFrames.ARP_PAYLOAD_LEN)
-        writeLe16(mpdu, 0, Mt7601uWpa2CompleteFrames.FC_DATA_TODS_PROTECTED)
+        val fc = if (protectedBit) Mt7601uWpa2CompleteFrames.FC_DATA_TODS_PROTECTED else Mt7601uWpa2CompleteFrames.FC_DATA_TODS
+        writeLe16(mpdu, 0, fc)
         writeLe16(mpdu, 2, 0x0000)
         apBssid.copyInto(mpdu, destinationOffset = 4)
         chipMac.copyInto(mpdu, destinationOffset = 10)
@@ -443,6 +649,7 @@ object Mt7601uSessionFrames {
         serverIpBytes: ByteArray?,
         clientIpBytes: ByteArray,
         xid: Int,
+        protectedBit: Boolean = true,
     ): ByteArray {
         require(apBssid.size == 6) { "apBssid must be 6 bytes" }
         require(chipMac.size == 6) { "chipMac must be 6 bytes" }
@@ -457,7 +664,8 @@ object Mt7601uSessionFrames {
         val l2Dst = dstMac ?: byteArrayOf(-1, -1, -1, -1, -1, -1)
         val ipDst = serverIpBytes ?: byteArrayOf(-1, -1, -1, -1)
 
-        writeLe16(mpdu, 0, Mt7601uWpa2CompleteFrames.FC_DATA_TODS_PROTECTED)
+        val fc = if (protectedBit) Mt7601uWpa2CompleteFrames.FC_DATA_TODS_PROTECTED else Mt7601uWpa2CompleteFrames.FC_DATA_TODS
+        writeLe16(mpdu, 0, fc)
         writeLe16(mpdu, 2, 0x0000)
         apBssid.copyInto(mpdu, destinationOffset = 4)
         chipMac.copyInto(mpdu, destinationOffset = 10)
@@ -518,6 +726,7 @@ object Mt7601uSessionFrames {
         id: Int,
         seq: Int,
         payloadLen: Int = 1000,
+        protectedBit: Boolean = true,
     ): ByteArray {
         require(apBssid.size == 6) { "apBssid must be 6 bytes" }
         require(chipMac.size == 6) { "chipMac must be 6 bytes" }
@@ -530,7 +739,8 @@ object Mt7601uSessionFrames {
         val ipTotalLen = Mt7601uDhcpFrames.IPV4_HDR_LEN + icmpMsgLen
         val mpdu = ByteArray(24 + Mt7601uDhcpFrames.LLC_SNAP_IPV4.size + ipTotalLen)
 
-        writeLe16(mpdu, 0, Mt7601uWpa2CompleteFrames.FC_DATA_TODS_PROTECTED)
+        val fc = if (protectedBit) Mt7601uWpa2CompleteFrames.FC_DATA_TODS_PROTECTED else Mt7601uWpa2CompleteFrames.FC_DATA_TODS
+        writeLe16(mpdu, 0, fc)
         writeLe16(mpdu, 2, 0x0000)
         apBssid.copyInto(mpdu, destinationOffset = 4)
         chipMac.copyInto(mpdu, destinationOffset = 10)
@@ -579,6 +789,7 @@ object Mt7601uSessionFrames {
         srcPort: Int,
         txId: Int,
         qname: String = DEFAULT_DNS_QUERY_DOMAIN,
+        protectedBit: Boolean = true,
     ): ByteArray {
         require(apBssid.size == 6) { "apBssid must be 6 bytes" }
         require(chipMac.size == 6) { "chipMac must be 6 bytes" }
@@ -592,7 +803,8 @@ object Mt7601uSessionFrames {
         val ipTotalLen = Mt7601uDhcpFrames.IPV4_HDR_LEN + udpTotalLen
         val mpdu = ByteArray(24 + Mt7601uDhcpFrames.LLC_SNAP_IPV4.size + ipTotalLen)
 
-        writeLe16(mpdu, 0, Mt7601uWpa2CompleteFrames.FC_DATA_TODS_PROTECTED)
+        val fc = if (protectedBit) Mt7601uWpa2CompleteFrames.FC_DATA_TODS_PROTECTED else Mt7601uWpa2CompleteFrames.FC_DATA_TODS
+        writeLe16(mpdu, 0, fc)
         writeLe16(mpdu, 2, 0x0000)
         apBssid.copyInto(mpdu, destinationOffset = 4)
         chipMac.copyInto(mpdu, destinationOffset = 10)
@@ -745,12 +957,161 @@ object Mt7601uSessionFrames {
         val echoedMulticastDrops: Int = 0,
         val tunIpv4Packets: List<TunIpv4Candidate> = emptyList(),
         val apBeaconCount: Int = 0,
+        val checksumErrors: Int = 0,
+        val amsduDecoded: Int = 0,
+        val amsduSubframes: Int = 0,
+        val fragReassembled: Int = 0,
+        val fragDrops: Int = 0,
+        val dupDrops: Int = 0,
     )
+
+    /**
+     * Thread-safe 802.11 unicast retry deduplicator & fragment reassembler for RX data MPDUs.
+     */
+    class RxFragAndDupTracker(
+        private val fragTimeoutMs: Long = 2_000L,
+        private val maxFragEntries: Int = 16,
+        private val maxRecentSeqs: Int = 64,
+    ) {
+        private data class FragAssembly(
+            val createdAtMs: Long,
+            val expectedIvShift: Int,
+            var expectedFragNum: Int,
+            var totalBytes: Int,
+            val chunks: MutableList<ByteArray> = mutableListOf(),
+        )
+
+        private val recentKeys = ArrayDeque<Int>(maxRecentSeqs)
+        private val activeFrags = LinkedHashMap<Int, FragAssembly>()
+
+        private fun seqKey(tid: Int, seqNum: Int, fragNum: Int): Int =
+            ((tid and 0x1F) shl 16) or ((seqNum and 0x0FFF) shl 4) or (fragNum and 0x0F)
+
+        private fun fragEntryKey(tid: Int, seqNum: Int): Int =
+            ((tid and 0x1F) shl 12) or (seqNum and 0x0FFF)
+
+        @Synchronized
+        fun checkAndRecordDuplicate(
+            tid: Int,
+            seqNum: Int,
+            fragNum: Int,
+            isRetry: Boolean,
+        ): Boolean {
+            val k = seqKey(tid, seqNum, fragNum)
+            if (isRetry && recentKeys.contains(k)) {
+                return true
+            }
+            if (!recentKeys.contains(k)) {
+                if (recentKeys.size >= maxRecentSeqs) {
+                    recentKeys.removeFirst()
+                }
+                recentKeys.addLast(k)
+            }
+            return false
+        }
+
+        enum class FragStepOutcomeKind {
+            BUFFERED,
+            ASSEMBLED,
+            DROPPED,
+        }
+
+        data class FragStepResult(
+            val kind: FragStepOutcomeKind,
+            val assembledBody: ByteArray? = null,
+            val expiredCount: Int = 0,
+        )
+
+        @Synchronized
+        fun ingestFragment(
+            tid: Int,
+            seqNum: Int,
+            fragNum: Int,
+            moreFragments: Boolean,
+            nowMs: Long = System.currentTimeMillis(),
+            ivShiftForFrag0: Int,
+            extractSlice: (ivShift: Int) -> ByteArray?,
+        ): FragStepResult {
+            var expired = 0
+            val it = activeFrags.entries.iterator()
+            while (it.hasNext()) {
+                val entry = it.next()
+                if (nowMs - entry.value.createdAtMs > fragTimeoutMs) {
+                    it.remove()
+                    expired++
+                }
+            }
+            val key = fragEntryKey(tid, seqNum)
+            if (fragNum == 0) {
+                val slice = extractSlice(ivShiftForFrag0)
+                if (slice == null || slice.isEmpty()) {
+                    return FragStepResult(FragStepOutcomeKind.DROPPED, expiredCount = expired)
+                }
+                val existing = activeFrags.remove(key)
+                if (existing != null) {
+                    expired++
+                }
+                while (activeFrags.size >= maxFragEntries) {
+                    val eldest = activeFrags.entries.iterator().next().key
+                    activeFrags.remove(eldest)
+                    expired++
+                }
+                activeFrags[key] = FragAssembly(
+                    createdAtMs = nowMs,
+                    expectedIvShift = ivShiftForFrag0,
+                    expectedFragNum = 1,
+                    totalBytes = slice.size,
+                    chunks = mutableListOf(slice),
+                )
+                return FragStepResult(FragStepOutcomeKind.BUFFERED, expiredCount = expired)
+            }
+
+            val assembly = activeFrags[key]
+                ?: return FragStepResult(FragStepOutcomeKind.DROPPED, expiredCount = expired)
+            if (fragNum != assembly.expectedFragNum) {
+                if (fragNum < assembly.expectedFragNum) {
+                    // Duplicate earlier fragment
+                    return FragStepResult(FragStepOutcomeKind.DROPPED, expiredCount = expired)
+                }
+                activeFrags.remove(key)
+                return FragStepResult(FragStepOutcomeKind.DROPPED, expiredCount = expired)
+            }
+            val slice = extractSlice(assembly.expectedIvShift)
+            if (slice == null || slice.isEmpty() || assembly.totalBytes + slice.size > 4096) {
+                activeFrags.remove(key)
+                return FragStepResult(FragStepOutcomeKind.DROPPED, expiredCount = expired)
+            }
+            assembly.chunks += slice
+            assembly.totalBytes += slice.size
+            assembly.expectedFragNum = fragNum + 1
+            if (!moreFragments) {
+                activeFrags.remove(key)
+                val combined = ByteArray(assembly.totalBytes)
+                var pos = 0
+                for (c in assembly.chunks) {
+                    c.copyInto(combined, pos)
+                    pos += c.size
+                }
+                return FragStepResult(
+                    kind = FragStepOutcomeKind.ASSEMBLED,
+                    assembledBody = combined,
+                    expiredCount = expired,
+                )
+            }
+            return FragStepResult(FragStepOutcomeKind.BUFFERED, expiredCount = expired)
+        }
+
+        @Synchronized
+        fun clear() {
+            recentKeys.clear()
+            activeFrags.clear()
+        }
+    }
 
     /**
      * Parses a complete EP 0x84 URB during an active Step 17a session.
      * Collects RX error/drop counters, group-key decrypted frame count (DECRYPT=1 on
-     * multicast/broadcast DA), and high-level L2/L3 protocol events.
+     * multicast/broadcast DA), A-MSDU subframes, 802.11 fragments, and high-level L2/L3 events.
      */
     fun parseSessionRxBuffer(
         buffer: ByteArray,
@@ -758,6 +1119,8 @@ object Mt7601uSessionFrames {
         chipMac: ByteArray,
         apBssid: ByteArray,
         ourIpBytes: ByteArray?,
+        fragTracker: RxFragAndDupTracker? = null,
+        allowUnencryptedData: Boolean = false,
     ): SessionRxUrbResult {
         require(chipMac.size == 6) { "chipMac must be 6 bytes" }
         require(apBssid.size == 6) { "apBssid must be 6 bytes" }
@@ -783,6 +1146,12 @@ object Mt7601uSessionFrames {
         var notDecryptedDrops = 0
         var echoedMulticastDrops = 0
         var apBeacons = 0
+        var checksumErrors = 0
+        var amsduDecoded = 0
+        var amsduSubframes = 0
+        var fragReassembled = 0
+        var fragDrops = 0
+        var dupDrops = 0
         val events = mutableListOf<SessionRxEvent>()
         val tunIpv4Packets = mutableListOf<TunIpv4Candidate>()
 
@@ -858,6 +1227,14 @@ object Mt7601uSessionFrames {
                         if (flags.icvErr) icvErrors++
                         if (flags.micErr) micErrors++
                         val isProtected = (fc and Mt7601uWpa2CompleteFrames.FC_PROTECTED_BIT) != 0
+                        val rxInfoIpErr = (rxinfo and MT_RXINFO_IP_SUM_BYPASS) == 0 && (rxinfo and MT_RXINFO_IP_SUM_ERR) != 0
+                        val rxInfoTcpErr = (rxinfo and MT_RXINFO_TCP_SUM_BYPASS) == 0 && (rxinfo and MT_RXINFO_TCP_SUM_ERR) != 0
+                        val l3l4Done = (fceInfo and MT_RXD_PKT_INFO_L3L4_DONE) != 0
+                        val fceCsumErr = l3l4Done &&
+                            (fceInfo and (MT_RXD_PKT_INFO_UDP_ERR or MT_RXD_PKT_INFO_TCP_ERR or MT_RXD_PKT_INFO_IP_ERR)) != 0
+                        if (rxInfoIpErr || rxInfoTcpErr || fceCsumErr) {
+                            checksumErrors++
+                        }
 
                         if (isFromApTa && isMulticastOrBroadcast && flags.decrypt && !flags.icvErr && !flags.micErr) {
                             groupDecryptOk++
@@ -872,50 +1249,167 @@ object Mt7601uSessionFrames {
                                 val padBytes = if (hasL2Pad) 2 else 0
                                 val isQosData = (fSubtype and 0x08) != 0
                                 val qosCtrlOffset = mpduOffset + 24 + if ((fc and 0x0300) == 0x0300) 6 else 0
-                                val qosAmsduPresent = isQosData && qosCtrlOffset + 2 <= buffer.size &&
-                                    (Mt7601uProtocol.decodeLe16(buffer, qosCtrlOffset) and 0x0080) != 0
-                                if ((rxinfo and MT_RXINFO_AMSDU) != 0 || qosAmsduPresent) {
-                                    amsduDrops++
+                                val qosCtrlWord = if (isQosData && qosCtrlOffset + 2 <= buffer.size) {
+                                    Mt7601uProtocol.decodeLe16(buffer, qosCtrlOffset)
+                                } else {
+                                    0
+                                }
+                                val qosAmsduPresent = isQosData && (qosCtrlWord and 0x0080) != 0
+                                val seqCtrl = Mt7601uProtocol.decodeLe16(buffer, mpduOffset + 22)
+                                val fragNum = seqCtrl and 0x0F
+                                val seqNum = (seqCtrl ushr 4) and 0x0FFF
+                                val moreFragments = (fc and 0x0400) != 0
+                                val isRetry = (fc and 0x0800) != 0
+                                val tid = if (isQosData) (qosCtrlWord and 0x0F) else 16
+
+                                val isDuplicate = if (fragTracker != null && isToUs) {
+                                    fragTracker.checkAndRecordDuplicate(
+                                        tid = tid,
+                                        seqNum = seqNum,
+                                        fragNum = fragNum,
+                                        isRetry = isRetry,
+                                    )
+                                } else {
+                                    false
+                                }
+
+                                if (isDuplicate) {
+                                    dupDrops++
                                 } else {
                                     val baseBodyOffset = mpduOffset + hdrLen + padBytes
                                     val baseBodyLen = trueLen - hdrLen
-                                    val ivShifts = if (flags.pnLen != 0 && isProtected) intArrayOf(8, 0) else intArrayOf(0)
+                                    val baseAvailRemaining = mpduAvail - (hdrLen + padBytes)
+                                    val isAmsdu = (rxinfo and MT_RXINFO_AMSDU) != 0 || qosAmsduPresent
+                                    val effectiveDecryptOk = flags.decrypt || (allowUnencryptedData && !isProtected)
 
-                                    var matchedAny = false
-                                    for (shift in ivShifts) {
-                                        val off = baseBodyOffset + shift
-                                        val len = baseBodyLen - shift
-                                        val maxAvail = mpduAvail - (hdrLen + padBytes + shift)
-                                        val outcome = parseDecryptedOrEapolPayload(
-                                            buffer = buffer,
-                                            bodyOffset = off,
-                                            bodyLen = len,
-                                            mpduAvailRemaining = maxAvail,
-                                            flags = flags,
-                                            isToUs = isToUs,
-                                            isBroadcast = isMulticastOrBroadcast,
-                                            chipMac = chipMac,
-                                            ourIpBytes = ourIpBytes,
-                                        )
-                                        if (outcome != null) {
-                                            matchedAny = true
-                                            when (outcome) {
-                                                is PayloadParseOutcome.MatchedEvent -> {
-                                                    events += outcome.event
-                                                    outcome.tunCandidate?.let { tunIpv4Packets += it }
-                                                }
-                                                is PayloadParseOutcome.TunIpv4Only -> {
-                                                    tunIpv4Packets += outcome.tunCandidate
-                                                }
-                                                PayloadParseOutcome.DropIpv6 -> ipv6Drops++
-                                                PayloadParseOutcome.DropOtherProto -> otherProtoDrops++
-                                                PayloadParseOutcome.DropBadIpv4 -> badIpv4Drops++
+                                    fun recordOutcome(outcome: PayloadParseOutcome) {
+                                        when (outcome) {
+                                            is PayloadParseOutcome.MatchedEvent -> {
+                                                events += outcome.event
+                                                outcome.tunCandidate?.let { tunIpv4Packets += it }
                                             }
-                                            break
+                                            is PayloadParseOutcome.TunIpv4Only -> {
+                                                tunIpv4Packets += outcome.tunCandidate
+                                            }
+                                            PayloadParseOutcome.DropIpv6 -> ipv6Drops++
+                                            PayloadParseOutcome.DropOtherProto -> otherProtoDrops++
+                                            PayloadParseOutcome.DropBadIpv4 -> badIpv4Drops++
                                         }
                                     }
-                                    if (!matchedAny && !flags.decrypt) {
-                                        notDecryptedDrops++
+
+                                    if (isAmsdu) {
+                                        if (!effectiveDecryptOk) {
+                                            notDecryptedDrops++
+                                        } else {
+                                            val ivShifts = if (flags.pnLen != 0 && isProtected) intArrayOf(8, 0) else intArrayOf(0)
+                                            var subframesCount = 0
+                                            for (shift in ivShifts) {
+                                                val subRes = parseAmsduBody(
+                                                    buffer = buffer,
+                                                    bodyOffset = baseBodyOffset + shift,
+                                                    bodyLen = minOf(baseBodyLen - shift, baseAvailRemaining - shift),
+                                                    flags = flags,
+                                                    isToUs = isToUs,
+                                                    isBroadcast = isMulticastOrBroadcast,
+                                                    chipMac = chipMac,
+                                                    ourIpBytes = ourIpBytes,
+                                                    allowUnencryptedData = allowUnencryptedData && !isProtected,
+                                                    onOutcome = ::recordOutcome,
+                                                )
+                                                if (subRes > 0) {
+                                                    subframesCount = subRes
+                                                    break
+                                                }
+                                            }
+                                            if (subframesCount > 0) {
+                                                amsduDecoded++
+                                                amsduSubframes += subframesCount
+                                            } else {
+                                                amsduDrops++
+                                            }
+                                        }
+                                    } else if (fragTracker != null && (fragNum > 0 || moreFragments)) {
+                                        if (!effectiveDecryptOk) {
+                                            notDecryptedDrops++
+                                        } else {
+                                            val ivShiftForFrag0 = resolveIvShiftForBody(
+                                                buffer = buffer,
+                                                baseBodyOffset = baseBodyOffset,
+                                                baseBodyLen = minOf(baseBodyLen, baseAvailRemaining),
+                                                hasPnSlot = flags.pnLen != 0 && isProtected,
+                                            )
+                                            val fragStep = fragTracker.ingestFragment(
+                                                tid = tid,
+                                                seqNum = seqNum,
+                                                fragNum = fragNum,
+                                                moreFragments = moreFragments,
+                                                ivShiftForFrag0 = ivShiftForFrag0,
+                                            ) { ivShift ->
+                                                val sOff = baseBodyOffset + ivShift
+                                                val sLen = minOf(baseBodyLen - ivShift, baseAvailRemaining - ivShift)
+                                                if (sOff >= 0 && sLen > 0 && sOff + sLen <= buffer.size) {
+                                                    buffer.copyOfRange(sOff, sOff + sLen)
+                                                } else {
+                                                    null
+                                                }
+                                            }
+                                            if (fragStep.expiredCount > 0) {
+                                                fragDrops += fragStep.expiredCount
+                                            }
+                                            when (fragStep.kind) {
+                                                RxFragAndDupTracker.FragStepOutcomeKind.DROPPED -> fragDrops++
+                                                RxFragAndDupTracker.FragStepOutcomeKind.BUFFERED -> {}
+                                                RxFragAndDupTracker.FragStepOutcomeKind.ASSEMBLED -> {
+                                                    fragReassembled++
+                                                    val fullBody = fragStep.assembledBody
+                                                    if (fullBody != null) {
+                                                        val outcome = parseDecryptedOrEapolPayload(
+                                                            buffer = fullBody,
+                                                            bodyOffset = 0,
+                                                            bodyLen = fullBody.size,
+                                                            mpduAvailRemaining = fullBody.size,
+                                                            flags = flags,
+                                                            isToUs = isToUs,
+                                                            isBroadcast = isMulticastOrBroadcast,
+                                                            chipMac = chipMac,
+                                                            ourIpBytes = ourIpBytes,
+                                                            allowUnencryptedData = allowUnencryptedData && !isProtected,
+                                                        )
+                                                        if (outcome != null) {
+                                                            recordOutcome(outcome)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        val ivShifts = if (flags.pnLen != 0 && isProtected) intArrayOf(8, 0) else intArrayOf(0)
+                                        var matchedAny = false
+                                        for (shift in ivShifts) {
+                                            val off = baseBodyOffset + shift
+                                            val len = baseBodyLen - shift
+                                            val maxAvail = mpduAvail - (hdrLen + padBytes + shift)
+                                            val outcome = parseDecryptedOrEapolPayload(
+                                                buffer = buffer,
+                                                bodyOffset = off,
+                                                bodyLen = len,
+                                                mpduAvailRemaining = maxAvail,
+                                                flags = flags,
+                                                isToUs = isToUs,
+                                                isBroadcast = isMulticastOrBroadcast,
+                                                chipMac = chipMac,
+                                                ourIpBytes = ourIpBytes,
+                                                allowUnencryptedData = allowUnencryptedData && !isProtected,
+                                            )
+                                            if (outcome != null) {
+                                                matchedAny = true
+                                                recordOutcome(outcome)
+                                                break
+                                            }
+                                        }
+                                        if (!matchedAny && !effectiveDecryptOk) {
+                                            notDecryptedDrops++
+                                        }
                                     }
                                 }
                             }
@@ -945,7 +1439,88 @@ object Mt7601uSessionFrames {
             echoedMulticastDrops = echoedMulticastDrops,
             tunIpv4Packets = tunIpv4Packets,
             apBeaconCount = apBeacons,
+            checksumErrors = checksumErrors,
+            amsduDecoded = amsduDecoded,
+            amsduSubframes = amsduSubframes,
+            fragReassembled = fragReassembled,
+            fragDrops = fragDrops,
+            dupDrops = dupDrops,
         )
+    }
+
+    private fun resolveIvShiftForBody(
+        buffer: ByteArray,
+        baseBodyOffset: Int,
+        baseBodyLen: Int,
+        hasPnSlot: Boolean,
+    ): Int {
+        if (!hasPnSlot) return 0
+        for (shift in intArrayOf(8, 0)) {
+            val off = baseBodyOffset + shift
+            if (off >= 0 && off + 6 <= buffer.size && baseBodyLen - shift >= 8) {
+                if (buffer[off] == 0xAA.toByte() &&
+                    buffer[off + 1] == 0xAA.toByte() &&
+                    buffer[off + 2] == 0x03.toByte() &&
+                    buffer[off + 3] == 0x00.toByte() &&
+                    buffer[off + 4] == 0x00.toByte() &&
+                    buffer[off + 5] == 0x00.toByte()
+                ) {
+                    return shift
+                }
+            }
+        }
+        return 8
+    }
+
+    private fun parseAmsduBody(
+        buffer: ByteArray,
+        bodyOffset: Int,
+        bodyLen: Int,
+        flags: Mt7601uWpa2CompleteFrames.RxFrameFlags,
+        isToUs: Boolean,
+        isBroadcast: Boolean,
+        chipMac: ByteArray,
+        ourIpBytes: ByteArray?,
+        allowUnencryptedData: Boolean,
+        onOutcome: (PayloadParseOutcome) -> Unit,
+    ): Int {
+        if (bodyOffset < 0 || bodyLen < 22 || bodyOffset + bodyLen > buffer.size) return 0
+        val usableEnd = bodyOffset + bodyLen
+        var pos = bodyOffset
+        var subframes = 0
+        while (pos + 14 < usableEnd) {
+            val subLen = decodeBe16(buffer, pos + 12)
+            if (subLen !in 8..2304) break
+            val snapOff = pos + 14
+            if (snapOff + subLen > usableEnd) break
+            val hasSnap = buffer[snapOff] == 0xAA.toByte() &&
+                buffer[snapOff + 1] == 0xAA.toByte() &&
+                buffer[snapOff + 2] == 0x03.toByte() &&
+                buffer[snapOff + 3] == 0x00.toByte() &&
+                buffer[snapOff + 4] == 0x00.toByte() &&
+                buffer[snapOff + 5] == 0x00.toByte()
+            if (!hasSnap) break
+            val outcome = parseDecryptedOrEapolPayload(
+                buffer = buffer,
+                bodyOffset = snapOff,
+                bodyLen = subLen,
+                mpduAvailRemaining = subLen,
+                flags = flags,
+                isToUs = isToUs,
+                isBroadcast = isBroadcast,
+                chipMac = chipMac,
+                ourIpBytes = ourIpBytes,
+                allowUnencryptedData = allowUnencryptedData,
+            )
+            if (outcome != null) {
+                onOutcome(outcome)
+                subframes++
+            }
+            val nextRel = ((14 + subLen) + 3) and 3.inv()
+            if (nextRel <= 0) break
+            pos += nextRel
+        }
+        return subframes
     }
 
     private sealed interface PayloadParseOutcome {
@@ -969,6 +1544,7 @@ object Mt7601uSessionFrames {
         isBroadcast: Boolean,
         chipMac: ByteArray,
         ourIpBytes: ByteArray?,
+        allowUnencryptedData: Boolean = false,
     ): PayloadParseOutcome? {
         val usableLen = minOf(bodyLen, mpduAvailRemaining)
         if (usableLen < 8 || bodyOffset < 0 || bodyOffset + usableLen > buffer.size) return null
@@ -984,7 +1560,7 @@ object Mt7601uSessionFrames {
             return PayloadParseOutcome.DropOtherProto
         }
 
-        if (!flags.decrypt) return null
+        if (!flags.decrypt && !allowUnencryptedData) return null
 
         if (bytesEqual(buffer, bodyOffset, Mt7601uWpa2CompleteFrames.LLC_SNAP_ARP)) {
             val arpEv = parseSessionArpAt(buffer, bodyOffset, usableLen, isBroadcast, flags, chipMac, ourIpBytes)
@@ -1120,11 +1696,13 @@ object Mt7601uSessionFrames {
             return PayloadParseOutcome.DropBadIpv4
         }
         val ipEnd = ipOff + ipTotalLen
+        val flagsFrag = decodeBe16(buffer, ipOff + 6)
+        val fragOffset = flagsFrag and 0x1FFF
         val proto = buffer[ipOff + 9].toInt() and 0xFF
 
         var matchedEvent: SessionRxEvent? = null
 
-        if (proto == Mt7601uDhcpPingFrames.IP_PROTO_ICMP && isToUs) {
+        if (fragOffset == 0 && proto == Mt7601uDhcpPingFrames.IP_PROTO_ICMP && isToUs) {
             val icmpOff = ipOff + ihlBytes
             if (icmpOff + Mt7601uDhcpPingFrames.ICMP_HDR_LEN <= ipEnd) {
                 val icmpType = buffer[icmpOff].toInt() and 0xFF
@@ -1143,7 +1721,7 @@ object Mt7601uSessionFrames {
                     )
                 }
             }
-        } else if (proto == Mt7601uDhcpFrames.IP_PROTO_UDP) {
+        } else if (fragOffset == 0 && proto == Mt7601uDhcpFrames.IP_PROTO_UDP) {
             val udpOff = ipOff + ihlBytes
             if (udpOff + Mt7601uDhcpFrames.UDP_HDR_LEN <= ipEnd) {
                 val srcPort = decodeBe16(buffer, udpOff + 0)

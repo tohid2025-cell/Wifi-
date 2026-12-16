@@ -253,8 +253,9 @@ object Mt7601uVpnPackets {
     }
 
     /**
-     * Wraps a raw IPv4 packet inside an 802.11 ToDS Protected Data MPDU
-     * (NO 8-byte IV slot; hardware adds CCMP header + MIC when WIV=0).
+     * Wraps a raw IPv4 packet inside an 802.11 ToDS Data MPDU.
+     * When [protectedBit] is true, sets FC=0x4108 (Protected=1, no IV slot; HW inserts CCMP).
+     * When [protectedBit] is false (Open Wi-Fi), sets FC=0x0108 (Protected=0).
      */
     fun buildProtectedIpv4DataMpdu(
         apBssid: ByteArray,
@@ -262,16 +263,22 @@ object Mt7601uVpnPackets {
         dstMac: ByteArray,
         rawIpv4Packet: ByteArray,
         packetLen: Int = rawIpv4Packet.size,
+        protectedBit: Boolean = true,
     ): ByteArray {
         require(apBssid.size == 6) { "apBssid must be 6 bytes" }
         require(chipMac.size == 6) { "chipMac must be 6 bytes" }
         require(dstMac.size == 6) { "dstMac must be 6 bytes" }
         require(packetLen in MIN_IPV4_HDR_LEN..rawIpv4Packet.size) { "invalid IPv4 packet length" }
 
+        val fc = if (protectedBit) {
+            Mt7601uWpa2CompleteFrames.FC_DATA_TODS_PROTECTED
+        } else {
+            Mt7601uWpa2CompleteFrames.FC_DATA_TODS
+        }
         val llcLen = Mt7601uDhcpFrames.LLC_SNAP_IPV4.size
         val mpdu = ByteArray(24 + llcLen + packetLen)
-        mpdu[0] = (Mt7601uWpa2CompleteFrames.FC_DATA_TODS_PROTECTED and 0xFF).toByte()
-        mpdu[1] = ((Mt7601uWpa2CompleteFrames.FC_DATA_TODS_PROTECTED ushr 8) and 0xFF).toByte()
+        mpdu[0] = (fc and 0xFF).toByte()
+        mpdu[1] = ((fc ushr 8) and 0xFF).toByte()
         mpdu[2] = 0x00
         mpdu[3] = 0x00
         apBssid.copyInto(mpdu, destinationOffset = 4)   // A1 = BSSID
@@ -282,6 +289,252 @@ object Mt7601uVpnPackets {
         Mt7601uDhcpFrames.LLC_SNAP_IPV4.copyInto(mpdu, destinationOffset = 24)
         rawIpv4Packet.copyInto(mpdu, destinationOffset = 24 + llcLen, startIndex = 0, endIndex = packetLen)
         return mpdu
+    }
+
+    data class Ipv4TransportMeta(
+        val isDns: Boolean,
+        val isQuicUdp443: Boolean,
+        val isFragment: Boolean,
+        val dontFragment: Boolean,
+        val ipTotalLen: Int,
+    )
+
+    fun inspectIpv4TransportMeta(
+        packet: ByteArray,
+        offset: Int = 0,
+        len: Int = packet.size - offset,
+    ): Ipv4TransportMeta {
+        if (offset < 0 || len < MIN_IPV4_HDR_LEN || offset + len > packet.size) {
+            return Ipv4TransportMeta(false, false, false, false, len.coerceAtLeast(0))
+        }
+        val ver = (packet[offset].toInt() ushr 4) and 0x0F
+        if (ver != 4) return Ipv4TransportMeta(false, false, false, false, len)
+        val ihl = (packet[offset].toInt() and 0x0F) * 4
+        if (ihl < MIN_IPV4_HDR_LEN || ihl > len) return Ipv4TransportMeta(false, false, false, false, len)
+
+        val ipTotalLen = ((packet[offset + 2].toInt() and 0xFF) shl 8) or (packet[offset + 3].toInt() and 0xFF)
+        val flagsFrag = ((packet[offset + 6].toInt() and 0xFF) shl 8) or (packet[offset + 7].toInt() and 0xFF)
+        val dontFragment = (flagsFrag and 0x4000) != 0
+        val moreFragments = (flagsFrag and 0x2000) != 0
+        val fragOffset = flagsFrag and 0x1FFF
+        val isFragment = moreFragments || fragOffset != 0
+        val proto = packet[offset + 9].toInt() and 0xFF
+
+        if (fragOffset != 0) {
+            return Ipv4TransportMeta(false, false, isFragment = true, dontFragment = dontFragment, ipTotalLen = ipTotalLen)
+        }
+        var isDns = false
+        var isQuic = false
+        if (proto == 17 && len >= ihl + 8) {
+            val udpOff = offset + ihl
+            val srcPort = ((packet[udpOff].toInt() and 0xFF) shl 8) or (packet[udpOff + 1].toInt() and 0xFF)
+            val dstPort = ((packet[udpOff + 2].toInt() and 0xFF) shl 8) or (packet[udpOff + 3].toInt() and 0xFF)
+            isDns = srcPort == 53 || dstPort == 53
+            isQuic = srcPort == 443 || dstPort == 443
+        } else if (proto == 6 && len >= ihl + 20) {
+            val tcpOff = offset + ihl
+            val srcPort = ((packet[tcpOff].toInt() and 0xFF) shl 8) or (packet[tcpOff + 1].toInt() and 0xFF)
+            val dstPort = ((packet[tcpOff + 2].toInt() and 0xFF) shl 8) or (packet[tcpOff + 3].toInt() and 0xFF)
+            isDns = srcPort == 53 || dstPort == 53
+        }
+        return Ipv4TransportMeta(
+            isDns = isDns,
+            isQuicUdp443 = isQuic,
+            isFragment = isFragment,
+            dontFragment = dontFragment,
+            ipTotalLen = ipTotalLen,
+        )
+    }
+
+    /**
+     * Clamps TCP Maximum Segment Size (Option Kind=2, Len=4) in-place on IPv4 TCP SYN / SYN-ACK packets
+     * to [maxMss] (= effectiveMtu - 40) and updates the TCP checksum incrementally per RFC 1624.
+     * Returns true if the MSS was lowered.
+     */
+    fun clampTcpMssInIpv4Packet(
+        packet: ByteArray,
+        offset: Int = 0,
+        len: Int = packet.size - offset,
+        maxMss: Int,
+    ): Boolean {
+        if (maxMss !in 64..1460) return false
+        if (offset < 0 || len < MIN_IPV4_HDR_LEN + 24 || offset + len > packet.size) return false
+        if (((packet[offset].toInt() ushr 4) and 0x0F) != 4) return false
+        val ihl = (packet[offset].toInt() and 0x0F) * 4
+        if (ihl < MIN_IPV4_HDR_LEN || len < ihl + 24) return false
+        if ((packet[offset + 9].toInt() and 0xFF) != 6) return false
+        val flagsFrag = ((packet[offset + 6].toInt() and 0xFF) shl 8) or (packet[offset + 7].toInt() and 0xFF)
+        if ((flagsFrag and 0x1FFF) != 0) return false // non-initial fragment
+
+        val tcpOff = offset + ihl
+        val tcpHdrLen = ((packet[tcpOff + 12].toInt() ushr 4) and 0x0F) * 4
+        if (tcpHdrLen < 24 || ihl + tcpHdrLen > len) return false
+        val tcpFlags = packet[tcpOff + 13].toInt() and 0xFF
+        if ((tcpFlags and 0x02) == 0) return false // SYN bit must be set
+
+        val optEnd = tcpOff + tcpHdrLen
+        var pos = tcpOff + 20
+        while (pos < optEnd) {
+            val kind = packet[pos].toInt() and 0xFF
+            if (kind == 0) break // EOL
+            if (kind == 1) { // NOP
+                pos++
+                continue
+            }
+            if (pos + 1 >= optEnd) break
+            val optLen = packet[pos + 1].toInt() and 0xFF
+            if (optLen < 2 || pos + optLen > optEnd) break
+            if (kind == 2 && optLen == 4) {
+                val origMss = ((packet[pos + 2].toInt() and 0xFF) shl 8) or (packet[pos + 3].toInt() and 0xFF)
+                if (origMss > maxMss) {
+                    packet[pos + 2] = ((maxMss ushr 8) and 0xFF).toByte()
+                    packet[pos + 3] = (maxMss and 0xFF).toByte()
+                    val oldCsum = ((packet[tcpOff + 16].toInt() and 0xFF) shl 8) or
+                        (packet[tcpOff + 17].toInt() and 0xFF)
+                    val newCsum = rfc1624UpdateChecksum16(oldCsum, origMss, maxMss)
+                    packet[tcpOff + 16] = ((newCsum ushr 8) and 0xFF).toByte()
+                    packet[tcpOff + 17] = (newCsum and 0xFF).toByte()
+                    return true
+                }
+                return false
+            }
+            pos += optLen
+        }
+        return false
+    }
+
+    /**
+     * Fragments an IPv4 packet (with DF=0) whose total length exceeds [mtu] into valid 8-byte-aligned
+     * IPv4 fragments with recomputed IPv4 header checksums. Returns a single-element list if no fragmentation needed.
+     */
+    fun fragmentIpv4Packet(
+        packet: ByteArray,
+        offset: Int = 0,
+        len: Int = packet.size - offset,
+        mtu: Int,
+    ): List<ByteArray> {
+        if (offset < 0 || len < MIN_IPV4_HDR_LEN || offset + len > packet.size) return emptyList()
+        val ihl = (packet[offset].toInt() and 0x0F) * 4
+        if (ihl < MIN_IPV4_HDR_LEN || ihl >= len || mtu < ihl + 8) {
+            return listOf(packet.copyOfRange(offset, offset + len))
+        }
+        if (len <= mtu) {
+            return listOf(packet.copyOfRange(offset, offset + len))
+        }
+        val flagsFrag = ((packet[offset + 6].toInt() and 0xFF) shl 8) or (packet[offset + 7].toInt() and 0xFF)
+        if ((flagsFrag and 0x4000) != 0) {
+            return emptyList()
+        }
+        val origMoreFrags = (flagsFrag and 0x2000) != 0
+        val origFragOffUnits = flagsFrag and 0x1FFF
+        val maxPayloadPerFrag = ((mtu - ihl) and 7.inv()).coerceAtLeast(8)
+        val payloadTotal = len - ihl
+        val out = ArrayList<ByteArray>((payloadTotal / maxPayloadPerFrag) + 1)
+
+        var sentPayload = 0
+        while (sentPayload < payloadTotal) {
+            val remaining = payloadTotal - sentPayload
+            val chunkLen = if (remaining > maxPayloadPerFrag) maxPayloadPerFrag else remaining
+            val isLastChunk = (sentPayload + chunkLen) >= payloadTotal
+            val fragTotalLen = ihl + chunkLen
+            val frag = ByteArray(fragTotalLen)
+            System.arraycopy(packet, offset, frag, 0, ihl)
+            System.arraycopy(packet, offset + ihl + sentPayload, frag, ihl, chunkLen)
+
+            frag[2] = ((fragTotalLen ushr 8) and 0xFF).toByte()
+            frag[3] = (fragTotalLen and 0xFF).toByte()
+
+            val fragOffUnits = origFragOffUnits + (sentPayload ushr 3)
+            val mfBit = if (!isLastChunk || origMoreFrags) 0x2000 else 0
+            val newFlagsFrag = mfBit or (fragOffUnits and 0x1FFF)
+            frag[6] = ((newFlagsFrag ushr 8) and 0xFF).toByte()
+            frag[7] = (newFlagsFrag and 0xFF).toByte()
+
+            frag[10] = 0
+            frag[11] = 0
+            val ipSum = computeInternetChecksum(frag, 0, ihl)
+            frag[10] = ((ipSum ushr 8) and 0xFF).toByte()
+            frag[11] = (ipSum and 0xFF).toByte()
+            out += frag
+            sentPayload += chunkLen
+        }
+        return out
+    }
+
+    /**
+     * Synthesizes an ICMP Type 3 Code 4 (Fragmentation Needed & DF set) packet directed back to
+     * the original source IP so Android's TCP/QUIC stack lowers Path MTU cleanly.
+     */
+    fun buildIcmpFragNeededPacket(
+        originalIpv4Packet: ByteArray,
+        offset: Int = 0,
+        len: Int = originalIpv4Packet.size - offset,
+        nextHopMtu: Int,
+    ): ByteArray? {
+        if (offset < 0 || len < MIN_IPV4_HDR_LEN || offset + len > originalIpv4Packet.size) return null
+        if (((originalIpv4Packet[offset].toInt() ushr 4) and 0x0F) != 4) return null
+        val origIhl = (originalIpv4Packet[offset].toInt() and 0x0F) * 4
+        if (origIhl < MIN_IPV4_HDR_LEN || origIhl > len) return null
+
+        val quotedLen = minOf(len, origIhl + 8)
+        val totalLen = 20 + 8 + quotedLen
+        val icmp = ByteArray(totalLen)
+        // IPv4 header
+        icmp[0] = 0x45
+        icmp[1] = 0x00
+        icmp[2] = ((totalLen ushr 8) and 0xFF).toByte()
+        icmp[3] = (totalLen and 0xFF).toByte()
+        icmp[4] = 0x00
+        icmp[5] = 0x01
+        icmp[6] = 0x00
+        icmp[7] = 0x00
+        icmp[8] = 64 // TTL
+        icmp[9] = 1  // ICMP
+        // Swap dst -> src (or router-like responder) and original src -> dst so Android TUN delivers to socket
+        System.arraycopy(originalIpv4Packet, offset + 16, icmp, 12, 4)
+        System.arraycopy(originalIpv4Packet, offset + 12, icmp, 16, 4)
+        val ipSum = computeInternetChecksum(icmp, 0, 20)
+        icmp[10] = ((ipSum ushr 8) and 0xFF).toByte()
+        icmp[11] = (ipSum and 0xFF).toByte()
+
+        // ICMP Type 3 Code 4 + Next-Hop MTU at bytes 6..7 of ICMP header
+        icmp[20] = 3
+        icmp[21] = 4
+        icmp[26] = ((nextHopMtu ushr 8) and 0xFF).toByte()
+        icmp[27] = (nextHopMtu and 0xFF).toByte()
+        System.arraycopy(originalIpv4Packet, offset, icmp, 28, quotedLen)
+        val icmpSum = computeInternetChecksum(icmp, 20, 8 + quotedLen)
+        icmp[22] = ((icmpSum ushr 8) and 0xFF).toByte()
+        icmp[23] = (icmpSum and 0xFF).toByte()
+        return icmp
+    }
+
+    private fun rfc1624UpdateChecksum16(oldChecksum: Int, oldWord: Int, newWord: Int): Int {
+        var sum = (oldChecksum.inv() and 0xFFFF) + (oldWord.inv() and 0xFFFF) + (newWord and 0xFFFF)
+        while ((sum ushr 16) != 0) {
+            sum = (sum and 0xFFFF) + (sum ushr 16)
+        }
+        return sum.inv() and 0xFFFF
+    }
+
+    fun computeInternetChecksum(buf: ByteArray, offset: Int, len: Int): Int {
+        var sum = 0
+        var i = offset
+        val end = offset + len
+        while (i + 1 < end) {
+            sum += ((buf[i].toInt() and 0xFF) shl 8) or (buf[i + 1].toInt() and 0xFF)
+            if ((sum and 0xFFFF0000.toInt()) != 0) {
+                sum = (sum and 0xFFFF) + (sum ushr 16)
+            }
+            i += 2
+        }
+        if (i < end) {
+            sum += (buf[i].toInt() and 0xFF) shl 8
+        }
+        while ((sum ushr 16) != 0) {
+            sum = (sum and 0xFFFF) + (sum ushr 16)
+        }
+        return sum.inv() and 0xFFFF
     }
 
     enum class TxPacketPriority {
@@ -362,17 +615,71 @@ object Mt7601uVpnPackets {
     }
 
     /**
-     * Thread-safe priority-aware bounded TX queue (default capacity = 512).
+     * Returns true if an IPv4 packet is a TCP ACK/SYN/FIN/RST control packet, DNS query/response (port 53 UDP/TCP),
+     * or ICMP message that should never be dropped under bulk queue pressure.
+     */
+    fun isCriticalNonDroppableIpv4(
+        packet: ByteArray,
+        offset: Int = 0,
+        len: Int = packet.size - offset,
+    ): Boolean {
+        if (offset < 0 || len < MIN_IPV4_HDR_LEN || offset + len > packet.size) return false
+        val ver = (packet[offset].toInt() ushr 4) and 0x0F
+        if (ver != 4) return false
+        val ihl = (packet[offset].toInt() and 0x0F) * 4
+        if (ihl < MIN_IPV4_HDR_LEN || ihl > len) return false
+
+        val proto = packet[offset + 9].toInt() and 0xFF
+        if (proto == 1) return true // ICMP
+        if (proto == 17 && len >= ihl + 8) { // UDP DNS
+            val udpOff = offset + ihl
+            val srcPort = ((packet[udpOff].toInt() and 0xFF) shl 8) or (packet[udpOff + 1].toInt() and 0xFF)
+            val dstPort = ((packet[udpOff + 2].toInt() and 0xFF) shl 8) or (packet[udpOff + 3].toInt() and 0xFF)
+            return srcPort == 53 || dstPort == 53
+        }
+        if (proto == 6 && len >= ihl + 20) { // TCP ACK / SYN / FIN / RST or TCP DNS
+            val tcpOff = offset + ihl
+            val srcPort = ((packet[tcpOff].toInt() and 0xFF) shl 8) or (packet[tcpOff + 1].toInt() and 0xFF)
+            val dstPort = ((packet[tcpOff + 2].toInt() and 0xFF) shl 8) or (packet[tcpOff + 3].toInt() and 0xFF)
+            if (srcPort == 53 || dstPort == 53) return true
+            val tcpHdrLen = ((packet[tcpOff + 12].toInt() ushr 4) and 0x0F) * 4
+            val flags = packet[tcpOff + 13].toInt() and 0xFF
+            val payloadLen = (len - ihl - tcpHdrLen).coerceAtLeast(0)
+            val isAck = (flags and 0x10) != 0
+            val isSynOrFinOrRst = (flags and 0x07) != 0
+            return (isAck && payloadLen <= TCP_ACK_MAX_PAYLOAD_BYTES) ||
+                (isSynOrFinOrRst && payloadLen <= TCP_ACK_MAX_PAYLOAD_BYTES)
+        }
+        return false
+    }
+
+    /**
+     * Returns true if an 802.11 Data MPDU belongs to urgent low-latency traffic (AC_VO):
+     * TCP ACKs, DNS (port 53), ARP, EAPOL, or ICMP.
+     */
+    fun isCriticalNonDroppableMpdu(mpdu: ByteArray): Boolean {
+        if (mpdu.size < 32) return true
+        val etherType = ((mpdu[30].toInt() and 0xFF) shl 8) or (mpdu[31].toInt() and 0xFF)
+        if (etherType == 0x0806 || etherType == 0x888E) return true
+        if (etherType == 0x0800) return isCriticalNonDroppableIpv4(mpdu, offset = 32, len = mpdu.size - 32)
+        return false
+    }
+
+    /**
+     * Thread-safe priority-aware bounded TX queue.
      *
      * Drains TCP_ACK -> SMALL_CONTROL -> NORMAL.
      * On overflow at [capacity]:
-     * - Evicts oldest NORMAL (large) packet first so ACKs/small packets are preserved.
-     * - If NORMAL is empty and incoming is TCP_ACK, evicts oldest SMALL_CONTROL packet.
-     * - NEVER drops an incoming TCP_ACK unless all [capacity] slots are already TCP_ACK.
+     * - Evicts oldest NORMAL (large) packet first so ACKs/DNS/small packets are preserved.
+     * - If NORMAL is empty and incoming is TCP_ACK (or protected), evicts oldest non-protected SMALL_CONTROL packet.
+     * - If [isProtected] marks incoming item as critical (e.g., TCP ACK or DNS) and all queued items are critical,
+     *   permits bounded [criticalOverflowSlack] so ACKs and DNS are preserved instead of being dropped.
      */
     class PrioritizedTxQueue<T>(
         val capacity: Int = 512,
         private val onEvict: ((T) -> Unit)? = null,
+        private val isProtected: ((T) -> Boolean)? = null,
+        private val criticalOverflowSlack: Int = 32,
     ) {
         private val lock = java.util.concurrent.locks.ReentrantLock()
         private val notEmpty = lock.newCondition()
@@ -385,6 +692,7 @@ object Mt7601uVpnPackets {
             try {
                 var evictedLarge = false
                 val total = ackQueue.size + smallQueue.size + normalQueue.size
+                val itemProtected = isProtected?.invoke(item) == true
                 if (total >= capacity) {
                     when {
                         normalQueue.isNotEmpty() -> {
@@ -392,10 +700,24 @@ object Mt7601uVpnPackets {
                             onEvict?.invoke(dropped)
                             evictedLarge = true
                         }
-                        priority == TxPacketPriority.TCP_ACK && smallQueue.isNotEmpty() -> {
-                            val dropped = smallQueue.removeFirst()
-                            onEvict?.invoke(dropped)
-                            evictedLarge = true
+                        (priority == TxPacketPriority.TCP_ACK || itemProtected) && smallQueue.isNotEmpty() -> {
+                            val evictIdx = if (isProtected != null) {
+                                smallQueue.indexOfFirst { !isProtected.invoke(it) }
+                            } else {
+                                0
+                            }
+                            if (evictIdx >= 0) {
+                                val dropped = removeAt(smallQueue, evictIdx)
+                                onEvict?.invoke(dropped)
+                                evictedLarge = true
+                            } else if (itemProtected && total < capacity + criticalOverflowSlack) {
+                                // Admit critical ACK/DNS into bounded slack instead of dropping
+                            } else {
+                                return OfferOutcome(accepted = false, evictedOldest = false, newDepth = total)
+                            }
+                        }
+                        itemProtected && total < capacity + criticalOverflowSlack -> {
+                            // Admit critical ACK/DNS into bounded slack instead of dropping
                         }
                         else -> {
                             return OfferOutcome(accepted = false, evictedOldest = false, newDepth = total)
@@ -413,6 +735,21 @@ object Mt7601uVpnPackets {
             } finally {
                 lock.unlock()
             }
+        }
+
+        private fun removeAt(deque: ArrayDeque<T>, index: Int): T {
+            if (index == 0) return deque.removeFirst()
+            val it = deque.iterator()
+            var idx = 0
+            while (it.hasNext()) {
+                val cur = it.next()
+                if (idx == index) {
+                    it.remove()
+                    return cur
+                }
+                idx++
+            }
+            return deque.removeFirst()
         }
 
         fun poll(timeoutMs: Long): T? {

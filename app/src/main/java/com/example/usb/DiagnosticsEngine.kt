@@ -273,6 +273,7 @@ object DiagnosticsAnalyzer {
         vpn: Mt7601uVpnSnapshot,
         telemetry: SpeedDebugTelemetry,
         issues: List<DiagnosisItem>,
+        settings: SpeedDebugSettings = SpeedDebugController.currentSettings(),
     ): String {
         val sb = StringBuilder()
         sb.appendLine("=== Speed & Diagnosis Report ===")
@@ -296,7 +297,22 @@ object DiagnosticsAnalyzer {
         val effectiveMode = session.currentPhyMode ?: telemetry.activePhyLabel
         val txRate = "${session.currentTxRateMbps ?: telemetry.activeRateMbps} Mbps ($effectiveMode)"
         val uptimeSec = maxOf(session.uptimeSec, vpn.uptimeSec)
+        val tag45Text = when (session.htTag45Sent ?: telemetry.htTag45Sent) {
+            true -> "yes"
+            false -> "no"
+            null -> "N/A"
+        }
+        val apHtText = session.apHtSummary ?: telemetry.apHtSummary ?: "N/A"
+        val assocText = session.assocStatusText ?: telemetry.assocStatusText ?: "N/A"
+        val rateCtlText = session.activeRateCtlHex ?: telemetry.activeRateCtlHex
+        val fallbackText = session.rateFallbackReason ?: telemetry.rateFallbackReason
+        val htEnabledText = (session.htRatesEnabledRuntime ?: settings.htRatesEnabled).toString()
+        val perRateText = session.perRateTxStats?.takeIf { it.isNotBlank() && it != "none" } ?: telemetry.perRateTxStats
         sb.appendLine("Network: $ssid | Signal: $rssi | TX Rate: $txRate | Uptime: ${uptimeSec}s")
+        sb.appendLine(
+            "Tag 45 sent: $tag45Text | apHtSummary: $apHtText | assoc status: $assocText | rate_ctl: $rateCtlText | fallback reason: $fallbackText | htRatesEnabled: $htEnabledText",
+        )
+        sb.appendLine("Per-rate TX stats: $perRateText")
         sb.appendLine()
         sb.appendLine("5. Counters")
         val queueDrops = maxOf(telemetry.txQueueFullDrops, vpn.txDropQueueFull)
@@ -315,6 +331,10 @@ object DiagnosticsAnalyzer {
         )
         sb.appendLine(
             "RX drops breakdown: broadcast/other-network=$rxBcastOther | IPv6=$rxIpv6 | decrypt=$rxDecrypt | queue=$rxQueue (TX queue=$queueDrops) | malformed=$rxMalformed",
+        )
+        val txIpv6Drop = maxOf(telemetry.txDropIpv6, vpn.txDropIpv6)
+        sb.appendLine(
+            "Web/MTU & RX details: txAckOrDnsDrops=${telemetry.txAckOrDnsDrops} | DNS tx/rx=${telemetry.txDnsPackets}/${telemetry.rxDnsPackets} | QUIC(443) tx/rx=${telemetry.txQuicUdp443}/${telemetry.rxQuicUdp443} | MSS clamped tx/rx=${telemetry.txMssClamped}/${telemetry.rxMssClamped} | IPv4 frags tx/rx=${telemetry.txIpv4Fragmented}/${telemetry.rxIpv4Fragments} | ICMP FragNeeded=${telemetry.txIcmpFragNeededSent} | TX IPv6 drops=$txIpv6Drop | RX csumErr=${telemetry.rxChecksumErrors} | RX A-MSDU=${telemetry.rxAmsduDecoded}(${telemetry.rxAmsduSubframes} sub) | RX fragReasm=${telemetry.rxFragReassembled} fragDrops=${telemetry.rxFragDrops} dupDrops=${telemetry.rxDupDrops}",
         )
         sb.appendLine()
         sb.appendLine("6. Latency Breakdown (avg / max ms per sec)")

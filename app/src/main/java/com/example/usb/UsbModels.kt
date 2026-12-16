@@ -639,6 +639,13 @@ data class Mt7601uSessionSnapshot(
     val dnsServers: String? = null,
     val currentTxRateMbps: Int? = null,
     val currentPhyMode: String? = null,
+    val activeRateCtlHex: String? = null,
+    val rateFallbackReason: String? = null,
+    val htTag45Sent: Boolean? = null,
+    val apHtSummary: String? = null,
+    val assocStatusText: String? = null,
+    val htRatesEnabledRuntime: Boolean? = null,
+    val perRateTxStats: String? = null,
     val uptimeSec: Long = 0L,
     val keepalivesSent: Int = 0,
     val groupRekeysHandled: Int = 0,
@@ -700,6 +707,7 @@ data class Mt7601uSessionResult(
     val failed: Boolean = false,
     val failureReason: String? = null,
     val dropReason: String? = null,
+    val perRateTxStats: String = "none",
 )
 
 enum class VpnBridgeState {
@@ -774,6 +782,33 @@ data class Mt7601uVpnResult(
     val stopReason: String,
     val failed: Boolean = false,
     val failureReason: String? = null,
+)
+
+data class AppTrafficEntry(
+    val uid: Int,
+    val packageName: String,
+    val appName: String,
+    val isSelfApp: Boolean = false,
+    val canBlock: Boolean = true,
+    val isBlocked: Boolean = false,
+    val txBytes: Long = 0L,
+    val rxBytes: Long = 0L,
+    val txBytesPerSec: Long = 0L,
+    val rxBytesPerSec: Long = 0L,
+    val blockedDrops: Long = 0L,
+    val topDomains: List<String> = emptyList(),
+) {
+    val totalBytes: Long
+        get() = txBytes + rxBytes
+}
+
+data class AppsTrafficSnapshot(
+    val entries: List<AppTrafficEntry> = emptyList(),
+    val blockedPackages: Set<String> = emptySet(),
+    val totalBlockedDrops: Long = 0L,
+    val uidLookupSupported: Boolean = true,
+    val vpnActive: Boolean = false,
+    val updatedAtMs: Long = 0L,
 )
 
 sealed interface SwitchPhase {
@@ -953,7 +988,7 @@ data class ScannedWifiNetwork(
 
 sealed interface QuickConnectStatus {
     data object Idle : QuickConnectStatus
-    data class Scanning(val detail: String = "Scanning Wi-Fi channels 1, 6, 11...") : QuickConnectStatus
+    data class Scanning(val detail: String = "Scanning Wi-Fi channels 1..13...") : QuickConnectStatus
     data class Connecting(val detail: String) : QuickConnectStatus
     data class Connected(
         val ssid: String,
@@ -1037,6 +1072,7 @@ data class UsbSwitcherUiState(
     val vpnSnapshot: Mt7601uVpnSnapshot = Mt7601uVpnSnapshot(),
     val mt7601uVpnResult: Mt7601uVpnResult? = null,
     val vpnStatusNote: String? = null,
+    val appsSnapshot: AppsTrafficSnapshot = AppsTrafficSnapshot(),
     val savePassphraseEncrypted: Boolean = true,
     val hasSavedEncryptedPassphrase: Boolean = false,
     val scannedNetworks: List<ScannedWifiNetwork> = emptyList(),
@@ -1046,6 +1082,7 @@ data class UsbSwitcherUiState(
     val passwordPromptNetwork: ScannedWifiNetwork? = null,
     val quickConnectStatus: QuickConnectStatus = QuickConnectStatus.Idle,
     val isQuickScanOrConnectRunning: Boolean = false,
+    val keepRunningInBackground: Boolean = true,
     val runAllState: RunAllState = RunAllState(),
     val lastDetachedVidPid: String? = null,
     val lastAttachedVidPid: String? = null,

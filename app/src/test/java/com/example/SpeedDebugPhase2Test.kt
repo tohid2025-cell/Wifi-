@@ -136,34 +136,47 @@ class SpeedDebugPhase2Test {
         assertEquals(65, ht.currentMbps())
         assertEquals(0x8007, ht.currentRateCtl())
 
-        // MCS 7 -> MCS 5 after 2 ACK failures
-        ht.onTxStat(Mt7601uTxStatEntry(0, 1, success = false, ackReq = true, wcid = 1, rate = ht.currentRateCtl()))
-        val toMcs5 = ht.onTxStat(Mt7601uTxStatEntry(0, 2, success = false, ackReq = true, wcid = 1, rate = ht.currentRateCtl()))
+        // Single or minor failures (< 6) do NOT trigger step-down
+        repeat(5) {
+            assertEquals(null, ht.onTxStat(Mt7601uTxStatEntry(0, 1, success = false, ackReq = true, wcid = 1, rate = ht.currentRateCtl())))
+        }
+        assertEquals(7, ht.currentHtMcsIndex())
+
+        // 6th ACK failure steps MCS 7 -> MCS 5
+        val toMcs5 = ht.onTxStat(Mt7601uTxStatEntry(0, 1, success = false, ackReq = true, wcid = 1, rate = ht.currentRateCtl()))
         assertNotNull(toMcs5)
         assertEquals(5, ht.currentHtMcsIndex())
         assertEquals("HT MCS5", ht.currentPhyLabel())
         assertEquals(52, ht.currentMbps())
         assertEquals(0x8005, ht.currentRateCtl())
 
-        // MCS 5 -> MCS 3 after 2 HW-downgraded HT TX_STAT entries
-        ht.onTxStat(Mt7601uTxStatEntry(0, 3, success = true, ackReq = true, wcid = 1, rate = 0x8003))
-        val toMcs3 = ht.onTxStat(Mt7601uTxStatEntry(0, 4, success = true, ackReq = true, wcid = 1, rate = 0x8003))
+        // Minor 1-2 step HW retry inside HT (MCS5->MCS3) that ACKs does not trigger fallback
+        repeat(6) {
+            assertEquals(null, ht.onTxStat(Mt7601uTxStatEntry(0, 3, success = true, ackReq = true, wcid = 1, rate = 0x8003)))
+        }
+        assertEquals(5, ht.currentHtMcsIndex())
+
+        // MCS 5 -> MCS 3 after 6 severe HW-downgraded (>2 MCS steps) HT TX_STAT entries
+        repeat(5) {
+            assertEquals(null, ht.onTxStat(Mt7601uTxStatEntry(0, 3, success = true, ackReq = true, wcid = 1, rate = 0x8002)))
+        }
+        val toMcs3 = ht.onTxStat(Mt7601uTxStatEntry(0, 3, success = true, ackReq = true, wcid = 1, rate = 0x8002))
         assertNotNull(toMcs3)
         assertEquals(3, ht.currentHtMcsIndex())
         assertEquals("HT MCS3", ht.currentPhyLabel())
         assertEquals(26, ht.currentMbps())
         assertEquals(0x8003, ht.currentRateCtl())
 
-        // Step up back to MCS 5 after 8 clean ACKs, then use onRetryCount to test retry fallback all the way to OFDM 54
-        repeat(8) {
-            ht.onTxStat(Mt7601uTxStatEntry(0, 10 + it, success = true, ackReq = true, wcid = 1, rate = ht.currentRateCtl()))
+        // Step up back to MCS 5 after 12 clean ACKs, then use onRetryCount to test retry fallback all the way to OFDM 54
+        repeat(12) {
+            ht.onTxStat(Mt7601uTxStatEntry(0, 6, success = true, ackReq = true, wcid = 1, rate = ht.currentRateCtl()))
         }
         assertEquals(5, ht.currentHtMcsIndex())
-        val retryToMcs3 = ht.onRetryCount(2)
+        val retryToMcs3 = ht.onRetryCount(6)
         assertNotNull(retryToMcs3)
         assertEquals(3, ht.currentHtMcsIndex())
 
-        val retryToOfdm = ht.onRetryCount(2)
+        val retryToOfdm = ht.onRetryCount(6)
         assertNotNull(retryToOfdm)
         assertFalse(ht.isUsingHt())
         assertEquals(null, ht.currentHtMcsIndex())
@@ -183,10 +196,18 @@ class SpeedDebugPhase2Test {
     fun parseBeaconMpdu_detectsApSupportsHtWhenTag45Present() {
         val bssid = byteArrayOf(0x70, 0x4F, 0x57, 0x55, 0x6E, 0x88.toByte())
         val htIe = Mt7601uWpa2Frames.buildStaHtCapabilitiesIe20Mhz()
+        val erpIe = byteArrayOf(Mt7601uWpa2Frames.WLAN_EID_ERP.toByte(), 1, 0x02) // Use_Protection = 1
+        val htOpIe = ByteArray(24).apply {
+            this[0] = Mt7601uWpa2Frames.WLAN_EID_HT_OP.toByte()
+            this[1] = 22
+            this[2] = 6
+            this[4] = 0x03 // NONHT_MIXED
+            this[5] = 0x00
+        }
         val rsnIe = Mt7601uWpa2Frames.buildStaRsnIe()
         val ssid = "HT_Router".toByteArray()
 
-        val mpdu = ByteArray(24 + 12 + 2 + ssid.size + rsnIe.size + htIe.size)
+        val mpdu = ByteArray(24 + 12 + 2 + ssid.size + rsnIe.size + erpIe.size + htIe.size + htOpIe.size)
         // Frame Control: Mgmt Beacon (0x0080)
         mpdu[0] = 0x80.toByte()
         mpdu[1] = 0x00
@@ -202,7 +223,11 @@ class SpeedDebugPhase2Test {
         pos += ssid.size
         rsnIe.copyInto(mpdu, destinationOffset = pos)
         pos += rsnIe.size
+        erpIe.copyInto(mpdu, destinationOffset = pos)
+        pos += erpIe.size
         htIe.copyInto(mpdu, destinationOffset = pos)
+        pos += htIe.size
+        htOpIe.copyInto(mpdu, destinationOffset = pos)
 
         val parsed = Mt7601uWpa2Frames.parseBeaconOrProbeMpdu(
             buffer = mpdu,
@@ -215,6 +240,8 @@ class SpeedDebugPhase2Test {
         )
         assertNotNull(parsed)
         assertTrue(parsed!!.apSupportsHt)
+        assertTrue(parsed.erpUseProtection)
+        assertEquals(0x0003, parsed.htOpMode)
         val htSummary = parsed.apHtSummary
         assertNotNull(htSummary)
         assertEquals("20MHz 1x1 no-SGI mcs0=0xFF", htSummary)
@@ -259,5 +286,117 @@ class SpeedDebugPhase2Test {
 
         val ipv6 = ByteArray(40).apply { this[0] = 0x60 }
         assertEquals(Mt7601uVpnPackets.META_DROP_IPV6, Mt7601uVpnPackets.inspectTunPacketMeta(ipv6, 40))
+    }
+
+    @Test
+    fun parseAssocResponse_extractsHtCapAndHtOpIes() {
+        val apBssid = byteArrayOf(0x70, 0x4F, 0x57, 0x55, 0x6E, 0x88.toByte())
+        val chipMac = byteArrayOf(0x02, 0x11, 0x22, 0x33, 0x44, 0x55)
+        val htCapIe = Mt7601uWpa2Frames.buildStaHtCapabilitiesIe20Mhz()
+        val htOpIe = ByteArray(24).apply {
+            this[0] = Mt7601uWpa2Frames.WLAN_EID_HT_OP.toByte()
+            this[1] = 22
+            this[2] = 6 // primary channel 6
+            this[4] = 0x03 // protection mode NONHT_MIXED
+            this[5] = 0x00
+        }
+        val mpdu = ByteArray(24 + 6 + htCapIe.size + htOpIe.size)
+        mpdu[0] = 0x10 // Mgmt AssocResp
+        mpdu[1] = 0x00
+        chipMac.copyInto(mpdu, destinationOffset = 4)
+        apBssid.copyInto(mpdu, destinationOffset = 10)
+        apBssid.copyInto(mpdu, destinationOffset = 16)
+        // statusCode = 0 at body+2, AID = 0xC003 at body+4
+        mpdu[24 + 4] = 0x03
+        mpdu[24 + 5] = 0xC0.toByte()
+        htCapIe.copyInto(mpdu, destinationOffset = 30)
+        htOpIe.copyInto(mpdu, destinationOffset = 30 + htCapIe.size)
+
+        val mpduPadded = (mpdu.size + 3) and 3.inv()
+        val rxwiSize = com.example.usb.Mt7601uPassiveScanner.MT_RXWI_SIZE
+        val segLen = 4 + rxwiSize + mpduPadded + 4
+        val dmaLen = segLen - 8
+        val urb = ByteArray(segLen)
+        Mt7601uProtocol.writeLe32(urb, 0, dmaLen and 0xFFFF)
+        Mt7601uProtocol.writeLe32(urb, 8, (mpdu.size and 0xFFF) shl 16)
+        mpdu.copyInto(urb, destinationOffset = 4 + rxwiSize)
+
+        val parsed = Mt7601uWpa2Frames.parseAssocResponseAndOptionalM1Buffer(urb, urb.size, chipMac, apBssid)
+        val resp = parsed.assocResponse
+        assertNotNull(resp)
+        assertEquals(0, resp!!.statusCode)
+        assertEquals(3, resp.aid)
+        assertTrue(resp.hasHtCapIe)
+        assertTrue(resp.hasHtOpIe)
+        assertEquals(0x0003, resp.htOpMode)
+    }
+
+    @Test
+    fun adaptiveSessionRateController_detectsHwLegacyFallbackTracksPerRateStatsAndRecoversToHt() {
+        val rc = Mt7601uSessionFrames.AdaptiveSessionRateController(htEnabled = true)
+        assertEquals("0x8007", rc.currentRateCtlHex())
+        assertEquals(8, rc.currentPktId())
+        assertEquals("none", rc.currentFallbackReason())
+
+        // Stale OFDM pktId (9..15) must be ignored when strictPktIdMatch=true while in HT mode
+        repeat(6) {
+            rc.onTxStat(
+                Mt7601uTxStatEntry(0, 15, success = false, ackReq = true, wcid = 1, rate = 0x4007),
+                strictPktIdMatch = true,
+            )
+        }
+        assertTrue(rc.isUsingHt())
+        assertEquals(7, rc.currentHtMcsIndex())
+
+        // Simulate HW dropping all the way to OFDM 54 (0x4007) despite HT TXWI:
+        // Requires 6 failures per step: MCS7->MCS5 (6), MCS5->MCS3 (6), MCS3->OFDM (6)
+        repeat(18) {
+            rc.onTxStat(
+                Mt7601uTxStatEntry(0, rc.currentPktId(), success = true, ackReq = true, wcid = 1, rate = 0x4007),
+                strictPktIdMatch = true,
+            )
+        }
+        // Also record 1 explicit ACK failure at OFDM 54
+        rc.onTxStat(
+            Mt7601uTxStatEntry(0, rc.currentPktId(), success = false, ackReq = true, wcid = 1, rate = 0x4007),
+            strictPktIdMatch = true,
+        )
+        assertFalse(rc.isUsingHt())
+        assertEquals("0x4007", rc.currentRateCtlHex())
+        assertEquals(15, rc.currentPktId())
+        assertEquals("MCS3 hw rate fell back to legacy", rc.currentFallbackReason())
+        assertTrue(rc.formatPerRateStatsSummary().contains("OFDM 54: 18 ok / 1 fail"))
+
+        // Clean OFDM 54 ACKs recover back to HT MCS5 (0x8005)
+        repeat(Mt7601uSessionFrames.AdaptiveSessionRateController.HT_RECOVERY_INITIAL_STREAK) {
+            rc.onTxStat(
+                Mt7601uTxStatEntry(0, rc.currentPktId(), success = true, ackReq = true, wcid = 1, rate = 0x4007),
+                strictPktIdMatch = true,
+            )
+        }
+        assertTrue(rc.isUsingHt())
+        assertEquals(5, rc.currentHtMcsIndex())
+        assertEquals("0x8005", rc.currentRateCtlHex())
+        assertEquals(6, rc.currentPktId())
+        assertTrue(rc.perRateStatsSnapshot().containsKey("OFDM 54"))
+    }
+
+    @Test
+    fun speedDebugController_preservesLastPacketsPerTransferAcrossIdleWindow() {
+        SpeedDebugController.recordTxTransferMetrics(durationNs = 500_000L, packetCount = 4)
+        val activeSnap = SpeedDebugController.tickMbpsWindow(nowMs = 1_000L)
+        assertEquals(4.0, activeSnap.txPacketsPerTransferAvg, 0.01)
+
+        val idleSnap = SpeedDebugController.tickMbpsWindow(nowMs = 2_000L)
+        assertEquals(4.0, idleSnap.txPacketsPerTransferAvg, 0.01)
+    }
+
+    @Test
+    fun computeHtProtectionRegisters_matchesLinuxDriverNonHtMixedProtection() {
+        val regs = Mt7601uSessionFrames.computeHtProtectionRegisters(legacyProt = false, htOpMode = 0x0003)
+        assertEquals(6, regs.size)
+        // MM20 (idx 2) and GF20 (idx 4) should have RTS/CTS bit (BIT 16) set under NONHT_MIXED
+        assertTrue((regs[2] and (1 shl 16)) != 0)
+        assertTrue((regs[4] and (1 shl 16)) != 0)
     }
 }

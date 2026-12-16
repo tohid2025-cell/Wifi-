@@ -94,6 +94,10 @@ class MainActivity : ComponentActivity() {
                     onCheckUpdatesNow = { viewModel.checkForAppUpdates(manual = true) },
                     onSetAutoUpdate = viewModel::setAutoUpdateEnabled,
                     onMarkUpdateDownloadOpened = viewModel::markUpdateDownloadOpened,
+                    onSetKeepRunningInBackground = viewModel::setKeepRunningInBackground,
+                    onToggleAppBlocked = viewModel::toggleAppBlocked,
+                    onUnblockAllApps = viewModel::unblockAllApps,
+                    onRefreshAppsTraffic = viewModel::refreshAppsTraffic,
                 )
             }
         }

@@ -61,12 +61,35 @@ data class SpeedDebugTelemetry(
     val lastAuthFailureDetail: String? = null,
     val activePhyLabel: String = "OFDM",
     val activeRateMbps: Int = 54,
+    val activeRateCtlHex: String = "0x4007",
+    val rateFallbackReason: String = "none",
+    val htTag45Sent: Boolean? = null,
+    val apHtSummary: String? = null,
+    val assocStatusText: String? = null,
+    val perRateTxStats: String = "none",
     val speedTestRunning: Boolean = false,
     val speedTestPhase: String = "Idle",
     val speedTestDownloadMbps: Double = 0.0,
     val speedTestUploadMbps: Double = 0.0,
     val speedTestSummary: String = "Tap Start Speed Test to measure throughput.",
     val lastOneSecSummary: String = "",
+    val txAckOrDnsDrops: Long = 0L,
+    val txDnsPackets: Long = 0L,
+    val rxDnsPackets: Long = 0L,
+    val txQuicUdp443: Long = 0L,
+    val rxQuicUdp443: Long = 0L,
+    val txMssClamped: Long = 0L,
+    val rxMssClamped: Long = 0L,
+    val txIpv4Fragmented: Long = 0L,
+    val rxIpv4Fragments: Long = 0L,
+    val txIcmpFragNeededSent: Long = 0L,
+    val txDropIpv6: Long = 0L,
+    val rxChecksumErrors: Long = 0L,
+    val rxAmsduDecoded: Long = 0L,
+    val rxAmsduSubframes: Long = 0L,
+    val rxFragReassembled: Long = 0L,
+    val rxFragDrops: Long = 0L,
+    val rxDupDrops: Long = 0L,
 )
 
 private class LatencyWindowAccumulator {
@@ -198,6 +221,23 @@ object SpeedDebugController {
     private val rxDropQueueCount = AtomicLong(0L)
     private val rxDropMalformedCount = AtomicLong(0L)
     private val lastWindowAtMs = AtomicLong(0L)
+    private val txAckOrDnsDropCount = AtomicLong(0L)
+    private val txDnsPacketCount = AtomicLong(0L)
+    private val rxDnsPacketCount = AtomicLong(0L)
+    private val txQuicUdp443Count = AtomicLong(0L)
+    private val rxQuicUdp443Count = AtomicLong(0L)
+    private val txMssClampedCount = AtomicLong(0L)
+    private val rxMssClampedCount = AtomicLong(0L)
+    private val txIpv4FragmentedCount = AtomicLong(0L)
+    private val rxIpv4FragmentCount = AtomicLong(0L)
+    private val txIcmpFragNeededCount = AtomicLong(0L)
+    private val txDropIpv6Count = AtomicLong(0L)
+    private val rxChecksumErrorCount = AtomicLong(0L)
+    private val rxAmsduDecodedCount = AtomicLong(0L)
+    private val rxAmsduSubframeCount = AtomicLong(0L)
+    private val rxFragReassembledCount = AtomicLong(0L)
+    private val rxFragDropCount = AtomicLong(0L)
+    private val rxDupDropCount = AtomicLong(0L)
 
     private val usbReadLatency = LatencyWindowAccumulator()
     private val usbReadIdleWaitLatency = LatencyWindowAccumulator()
@@ -212,6 +252,24 @@ object SpeedDebugController {
 
     @Volatile
     private var currentRateMbps: Int = 54
+
+    @Volatile
+    private var currentRateCtlHex: String = "0x4007"
+
+    @Volatile
+    private var currentFallbackReason: String = "none"
+
+    @Volatile
+    private var currentHtTag45Sent: Boolean? = null
+
+    @Volatile
+    private var currentApHtSummary: String? = null
+
+    @Volatile
+    private var currentAssocStatusText: String? = null
+
+    @Volatile
+    private var currentPerRateTxStats: String = "none"
 
     @Volatile
     private var deauthOrHandshakeFailedFlag: Boolean = false
@@ -319,6 +377,62 @@ object SpeedDebugController {
         dropCount.addAndGet(count)
     }
 
+    fun recordTxAckOrDnsDrops(count: Long = 1L) {
+        if (count <= 0L) return
+        txAckOrDnsDropCount.addAndGet(count)
+        dropCount.addAndGet(count)
+    }
+
+    fun recordTxIpv4InspectionCounters(
+        isDns: Boolean = false,
+        isQuicUdp443: Boolean = false,
+        mssClamped: Boolean = false,
+        fragmentCountSent: Long = 0L,
+        icmpFragNeededSent: Boolean = false,
+    ) {
+        if (isDns) txDnsPacketCount.incrementAndGet()
+        if (isQuicUdp443) txQuicUdp443Count.incrementAndGet()
+        if (mssClamped) txMssClampedCount.incrementAndGet()
+        if (fragmentCountSent > 0L) txIpv4FragmentedCount.addAndGet(fragmentCountSent)
+        if (icmpFragNeededSent) txIcmpFragNeededCount.incrementAndGet()
+    }
+
+    fun recordTxIpv6Drop(count: Long = 1L) {
+        if (count <= 0L) return
+        txDropIpv6Count.addAndGet(count)
+        dropCount.addAndGet(count)
+    }
+
+    fun recordRxPacketInspectionCounters(
+        dnsPackets: Long = 0L,
+        quicUdp443: Long = 0L,
+        mssClamped: Long = 0L,
+        ipv4Fragments: Long = 0L,
+        checksumErrors: Long = 0L,
+        amsduDecoded: Long = 0L,
+        amsduSubframes: Long = 0L,
+        fragReassembled: Long = 0L,
+        fragDrops: Long = 0L,
+        dupDrops: Long = 0L,
+    ) {
+        if (dnsPackets > 0L) rxDnsPacketCount.addAndGet(dnsPackets)
+        if (quicUdp443 > 0L) rxQuicUdp443Count.addAndGet(quicUdp443)
+        if (mssClamped > 0L) rxMssClampedCount.addAndGet(mssClamped)
+        if (ipv4Fragments > 0L) rxIpv4FragmentCount.addAndGet(ipv4Fragments)
+        if (checksumErrors > 0L) rxChecksumErrorCount.addAndGet(checksumErrors)
+        if (amsduDecoded > 0L) rxAmsduDecodedCount.addAndGet(amsduDecoded)
+        if (amsduSubframes > 0L) rxAmsduSubframeCount.addAndGet(amsduSubframes)
+        if (fragReassembled > 0L) rxFragReassembledCount.addAndGet(fragReassembled)
+        if (fragDrops > 0L) {
+            rxFragDropCount.addAndGet(fragDrops)
+            dropCount.addAndGet(fragDrops)
+        }
+        if (dupDrops > 0L) {
+            rxDupDropCount.addAndGet(dupDrops)
+            dropCount.addAndGet(dupDrops)
+        }
+    }
+
     fun recordQueueDepth(depth: Int) {
         queueDepthStats.record(depth)
     }
@@ -371,15 +485,52 @@ object SpeedDebugController {
         }
     }
 
-    fun updatePhyAndRate(phyLabel: String, rateMbps: Int) {
+    fun updatePhyAndRate(
+        phyLabel: String,
+        rateMbps: Int,
+        rateCtlHex: String? = null,
+        fallbackReason: String? = null,
+        perRateTxStats: String? = null,
+    ) {
         currentPhyLabel = phyLabel
         currentRateMbps = rateMbps
+        if (rateCtlHex != null) currentRateCtlHex = rateCtlHex
+        if (fallbackReason != null) currentFallbackReason = fallbackReason
+        if (perRateTxStats != null) currentPerRateTxStats = perRateTxStats
         _telemetry.update {
-            if (it.activePhyLabel == phyLabel && it.activeRateMbps == rateMbps) {
+            if (it.activePhyLabel == phyLabel &&
+                it.activeRateMbps == rateMbps &&
+                it.activeRateCtlHex == currentRateCtlHex &&
+                it.rateFallbackReason == currentFallbackReason &&
+                it.perRateTxStats == currentPerRateTxStats
+            ) {
                 it
             } else {
-                it.copy(activePhyLabel = phyLabel, activeRateMbps = rateMbps)
+                it.copy(
+                    activePhyLabel = phyLabel,
+                    activeRateMbps = rateMbps,
+                    activeRateCtlHex = currentRateCtlHex,
+                    rateFallbackReason = currentFallbackReason,
+                    perRateTxStats = currentPerRateTxStats,
+                )
             }
+        }
+    }
+
+    fun updateHtNegotiationInfo(
+        tag45Sent: Boolean?,
+        apHtSummary: String?,
+        assocStatusText: String?,
+    ) {
+        currentHtTag45Sent = tag45Sent
+        currentApHtSummary = apHtSummary
+        currentAssocStatusText = assocStatusText
+        _telemetry.update {
+            it.copy(
+                htTag45Sent = tag45Sent,
+                apHtSummary = apHtSummary,
+                assocStatusText = assocStatusText,
+            )
         }
     }
 
@@ -401,6 +552,13 @@ object SpeedDebugController {
 
         var updatedSnapshot = _telemetry.value
         _telemetry.update { current ->
+            val effectivePktsPerXfer = if (pktsPerXferAvg > 0.0) {
+                pktsPerXferAvg
+            } else if (cumulativeTxPackets.get() > 0L) {
+                current.txPacketsPerTransferAvg
+            } else {
+                0.0
+            }
             val next = current.copy(
                 txMbps = txMbps,
                 rxMbps = rxMbps,
@@ -429,7 +587,7 @@ object SpeedDebugController {
                 usbWriteMaxMs = usbWriteMax,
                 usbWritePerTransferAvgMs = usbXferAvg,
                 usbWritePerTransferMaxMs = usbXferMax,
-                txPacketsPerTransferAvg = pktsPerXferAvg,
+                txPacketsPerTransferAvg = effectivePktsPerXfer,
                 packetProcAvgMs = pktProcAvg,
                 packetProcMaxMs = pktProcMax,
                 vpnTunAvgMs = vpnTunAvg,
@@ -438,7 +596,30 @@ object SpeedDebugController {
                 lastAuthFailureDetail = lastAuthFailureDetailText,
                 activePhyLabel = currentPhyLabel,
                 activeRateMbps = currentRateMbps,
+                activeRateCtlHex = currentRateCtlHex,
+                rateFallbackReason = currentFallbackReason,
+                htTag45Sent = currentHtTag45Sent,
+                apHtSummary = currentApHtSummary,
+                assocStatusText = currentAssocStatusText,
+                perRateTxStats = currentPerRateTxStats,
                 lastOneSecSummary = summaryNote ?: current.lastOneSecSummary,
+                txAckOrDnsDrops = txAckOrDnsDropCount.get(),
+                txDnsPackets = txDnsPacketCount.get(),
+                rxDnsPackets = rxDnsPacketCount.get(),
+                txQuicUdp443 = txQuicUdp443Count.get(),
+                rxQuicUdp443 = rxQuicUdp443Count.get(),
+                txMssClamped = txMssClampedCount.get(),
+                rxMssClamped = rxMssClampedCount.get(),
+                txIpv4Fragmented = txIpv4FragmentedCount.get(),
+                rxIpv4Fragments = rxIpv4FragmentCount.get(),
+                txIcmpFragNeededSent = txIcmpFragNeededCount.get(),
+                txDropIpv6 = txDropIpv6Count.get(),
+                rxChecksumErrors = rxChecksumErrorCount.get(),
+                rxAmsduDecoded = rxAmsduDecodedCount.get(),
+                rxAmsduSubframes = rxAmsduSubframeCount.get(),
+                rxFragReassembled = rxFragReassembledCount.get(),
+                rxFragDrops = rxFragDropCount.get(),
+                rxDupDrops = rxDupDropCount.get(),
             )
             updatedSnapshot = next
             next
@@ -482,6 +663,23 @@ object SpeedDebugController {
         rxDropQueueCount.set(0L)
         rxDropMalformedCount.set(0L)
         lastWindowAtMs.set(0L)
+        txAckOrDnsDropCount.set(0L)
+        txDnsPacketCount.set(0L)
+        rxDnsPacketCount.set(0L)
+        txQuicUdp443Count.set(0L)
+        rxQuicUdp443Count.set(0L)
+        txMssClampedCount.set(0L)
+        rxMssClampedCount.set(0L)
+        txIpv4FragmentedCount.set(0L)
+        rxIpv4FragmentCount.set(0L)
+        txIcmpFragNeededCount.set(0L)
+        txDropIpv6Count.set(0L)
+        rxChecksumErrorCount.set(0L)
+        rxAmsduDecodedCount.set(0L)
+        rxAmsduSubframeCount.set(0L)
+        rxFragReassembledCount.set(0L)
+        rxFragDropCount.set(0L)
+        rxDupDropCount.set(0L)
         usbReadLatency.reset()
         usbReadIdleWaitLatency.reset()
         usbWriteLatency.reset()
@@ -491,10 +689,17 @@ object SpeedDebugController {
         queueDepthStats.reset()
         deauthOrHandshakeFailedFlag = false
         lastAuthFailureDetailText = null
+        currentPerRateTxStats = "none"
         _telemetry.update {
             SpeedDebugTelemetry(
                 activePhyLabel = currentPhyLabel,
                 activeRateMbps = currentRateMbps,
+                activeRateCtlHex = currentRateCtlHex,
+                rateFallbackReason = currentFallbackReason,
+                htTag45Sent = currentHtTag45Sent,
+                apHtSummary = currentApHtSummary,
+                assocStatusText = currentAssocStatusText,
+                perRateTxStats = currentPerRateTxStats,
                 speedTestRunning = it.speedTestRunning,
                 speedTestPhase = it.speedTestPhase,
                 speedTestDownloadMbps = it.speedTestDownloadMbps,

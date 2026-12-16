@@ -23,9 +23,9 @@ class ExampleRobolectricTest {
   }
 
   @Test
-  fun `app version is v1_34 and shown in first log line`() {
-    assertEquals("1.34", BuildConfig.VERSION_NAME)
-    assertEquals(35, BuildConfig.VERSION_CODE)
+  fun `app version is v1_35 and shown in first log line`() {
+    assertEquals("1.35", BuildConfig.VERSION_NAME)
+    assertEquals(36, BuildConfig.VERSION_CODE)
     assertEquals(true, com.example.usb.FirmwareLoaderKnownGood.DEFAULT_SKIP_VENDOR_RESET)
     assertEquals(4096, com.example.usb.FirmwareLoaderKnownGood.DEFAULT_CHUNK_PAYLOAD_BYTES)
 
@@ -42,7 +42,7 @@ class ExampleRobolectricTest {
     val app = ApplicationProvider.getApplicationContext<Application>()
     val viewModel = UsbSwitcherViewModel(app)
     val firstLog = viewModel.uiState.value.logs.firstOrNull()
-    assertTrue("First log entry must exist and include v1.34", firstLog != null && firstLog.title.contains("v1.34"))
+    assertTrue("First log entry must exist and include v1.35", firstLog != null && firstLog.title.contains("v1.35"))
 
     assertEquals(true, viewModel.uiState.value.firmwareState.skipVendorReset)
     assertEquals(4096, viewModel.uiState.value.firmwareState.chunkPayloadBytes)
@@ -60,9 +60,9 @@ class ExampleRobolectricTest {
     val lastLogs = viewModel.buildPlainTextLogs(lastN = 40)
     val fullLogs = viewModel.buildFullDetailedTextLogs()
     val summaryLogs = viewModel.buildCopySummaryLogs()
-    assertTrue(keyLogs.contains("v1.34"))
-    assertTrue(lastLogs.contains("v1.34"))
-    assertTrue(fullLogs.contains("v1.34"))
+    assertTrue(keyLogs.contains("v1.35"))
+    assertTrue(lastLogs.contains("v1.35"))
+    assertTrue(fullLogs.contains("v1.35"))
     assertTrue(!keyLogs.contains(secretPassphrase))
     assertTrue(!lastLogs.contains(secretPassphrase))
     assertTrue(!fullLogs.contains(secretPassphrase))
