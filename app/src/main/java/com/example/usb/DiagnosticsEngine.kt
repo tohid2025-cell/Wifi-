@@ -117,12 +117,27 @@ object DiagnosticsAnalyzer {
         }
 
         val totalRxErrors = maxOf(telemetry.rxErrors, vpn.rxErrors, session.rxErrorCount.toLong())
-        if (telemetry.rxErrors > 0L || session.rxErrorCount > 0 || vpn.rxErrors > 0L || vpn.txErrors > 0L) {
+        val usbFailTotal = telemetry.usbRxFailuresTotal +
+            telemetry.usbTxFailuresTotal +
+            telemetry.usbShortReadsTotal +
+            telemetry.usbUnexpectedResets
+        val usbFailPerSec = telemetry.usbRxFailuresPerSec +
+            telemetry.usbTxFailuresPerSec +
+            telemetry.usbShortReadsPerSec
+        val usbFailSpike = usbFailPerSec >= 2.0
+        val usbDowngradedFs = (telemetry.usbRxMaxPacketSize in 1 until 512) ||
+            (telemetry.usbTxMaxPacketSize in 1 until 512)
+        if (usbFailTotal > 0L || usbFailSpike || usbDowngradedFs || vpn.txErrors > 0L || totalRxErrors > 0L) {
+            val detail = if (usbFailTotal > 0L || usbFailSpike || usbDowngradedFs || vpn.txErrors > 0L) {
+                "USB failures RX=${telemetry.usbRxFailuresTotal} (${"%.1f".format(Locale.US, telemetry.usbRxFailuresPerSec)}/s), TX=${telemetry.usbTxFailuresTotal} (${"%.1f".format(Locale.US, telemetry.usbTxFailuresPerSec)}/s), short=${telemetry.usbShortReadsTotal}, resets=${telemetry.usbUnexpectedResets}, mode=${telemetry.usbSpeedModeLabel}, vpnTxErr=${vpn.txErrors}. Try another OTG adapter, shorter cable, or better power."
+            } else {
+                "USB failures=0 (${telemetry.usbSpeedModeLabel}); dongle reported RF frame errors (CRC/ICV/MIC)=$totalRxErrors. Check signal noise or USB power."
+            }
             detected += CandidateIssue(
                 priority = 2,
                 id = "usb_errors",
-                headline = "USB read errors, cable or power issue.",
-                explanation = "The dongle reported RX=$totalRxErrors / TX=${vpn.txErrors} errors. Try another OTG adapter, shorter cable, or better power.",
+                headline = "Possible USB cable or power issue.",
+                explanation = detail,
                 severity = DiagnosisSeverity.CRITICAL,
             )
         }
@@ -332,10 +347,22 @@ object DiagnosticsAnalyzer {
         sb.appendLine(
             "RX drops breakdown: broadcast/other-network=$rxBcastOther | IPv6=$rxIpv6 | decrypt=$rxDecrypt | queue=$rxQueue (TX queue=$queueDrops) | malformed=$rxMalformed",
         )
+        sb.appendLine(
+            "USB Health: mode=${telemetry.usbSpeedModeLabel} | RX fail=${telemetry.usbRxFailuresTotal} (${formatDecimal(telemetry.usbRxFailuresPerSec)}/s) | TX fail=${telemetry.usbTxFailuresTotal} (${formatDecimal(telemetry.usbTxFailuresPerSec)}/s) | short=${telemetry.usbShortReadsTotal} | resets=${telemetry.usbUnexpectedResets} | peakFail/s=${formatDecimal(telemetry.usbPeakFailuresPerSec)}",
+        )
+        sb.appendLine(
+            "Sustained ${telemetry.sustainedWindowSec}s window: qDepthAvg=${formatDecimal(telemetry.sustainedQueueDepthAvg)} max=${telemetry.sustainedQueueDepthMax} | qDrops=${telemetry.sustainedTxQueueDrops} | ack/dnsDrops=${telemetry.sustainedTxCriticalDrops} | pkts/xfer=${formatDecimal(telemetry.sustainedTxPacketsPerTransferAvg)} | usbFail=${telemetry.sustainedUsbFailures}",
+        )
         val txIpv6Drop = maxOf(telemetry.txDropIpv6, vpn.txDropIpv6)
         sb.appendLine(
-            "Web/MTU & RX details: txAckOrDnsDrops=${telemetry.txAckOrDnsDrops} | DNS tx/rx=${telemetry.txDnsPackets}/${telemetry.rxDnsPackets} | QUIC(443) tx/rx=${telemetry.txQuicUdp443}/${telemetry.rxQuicUdp443} | MSS clamped tx/rx=${telemetry.txMssClamped}/${telemetry.rxMssClamped} | IPv4 frags tx/rx=${telemetry.txIpv4Fragmented}/${telemetry.rxIpv4Fragments} | ICMP FragNeeded=${telemetry.txIcmpFragNeededSent} | TX IPv6 drops=$txIpv6Drop | RX csumErr=${telemetry.rxChecksumErrors} | RX A-MSDU=${telemetry.rxAmsduDecoded}(${telemetry.rxAmsduSubframes} sub) | RX fragReasm=${telemetry.rxFragReassembled} fragDrops=${telemetry.rxFragDrops} dupDrops=${telemetry.rxDupDrops}",
+            "Web/MTU & RX details: txAckOrDnsDrops=${telemetry.txAckOrDnsDrops} | DNS tx/rx=${telemetry.txDnsPackets}/${telemetry.rxDnsPackets} | QUIC(443) tx/rx=${telemetry.txQuicUdp443}/${telemetry.rxQuicUdp443} | MSS clamped tx/rx=${telemetry.txMssClamped}/${telemetry.rxMssClamped} | IPv4 frags tx/rx=${telemetry.txIpv4Fragmented}/${telemetry.rxIpv4Fragments} | ICMP FragNeeded=${telemetry.txIcmpFragNeededSent} | TX IPv6 drops=$txIpv6Drop | RX csumErr=${telemetry.rxChecksumErrors} | RX csum (hwFlag/falsePos/swDrop)=${telemetry.rxChecksumHwFlagged}/${telemetry.rxChecksumHwFalsePositives}/${telemetry.rxChecksumSwCorruptDrops} | RX A-MSDU=${telemetry.rxAmsduDecoded}(${telemetry.rxAmsduSubframes} sub) | RX fragReasm=${telemetry.rxFragReassembled} fragDrops=${telemetry.rxFragDrops} dupDrops=${telemetry.rxDupDrops}",
         )
+        if (telemetry.rxChecksumSamples.isNotEmpty()) {
+            sb.appendLine("RX checksum samples:")
+            telemetry.rxChecksumSamples.forEach { sample ->
+                sb.appendLine("  $sample")
+            }
+        }
         sb.appendLine()
         sb.appendLine("6. Latency Breakdown (avg / max ms per sec)")
         sb.appendLine("USB read (data processing): ${formatMsPair(telemetry.usbReadAvgMs, telemetry.usbReadMaxMs)}")

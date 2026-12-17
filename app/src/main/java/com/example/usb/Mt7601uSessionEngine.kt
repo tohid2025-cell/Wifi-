@@ -68,8 +68,8 @@ class Mt7601uSessionEngine(
         const val BEACON_LOSS_TIMEOUT_MS = 10_000L
         const val NO_RX_TIMEOUT_MS = 10_000L
         const val RX_BULK_TIMEOUT_MS = 250
-        const val TX_QUEUE_CAPACITY = 64
-        const val TX_URGENT_QUEUE_CAPACITY = 64
+        const val TX_QUEUE_CAPACITY = 128
+        const val TX_URGENT_QUEUE_CAPACITY = 256
         const val TX_URB_IN_FLIGHT_COUNT = 4
         const val TX_VO_URB_IN_FLIGHT_COUNT = 2
         const val TX_URB_BUFFER_BYTES = 4096
@@ -375,7 +375,7 @@ class Mt7601uSessionEngine(
                 item.priority == Mt7601uVpnPackets.TxPacketPriority.TCP_ACK ||
                 isPacketDnsOrControl(item.pkt)
         },
-        criticalOverflowSlack = 32,
+        criticalOverflowSlack = 256,
     )
     private val dataTxQueue = Mt7601uVpnPackets.PrioritizedTxQueue<TxQueueItem>(
         capacity = TX_QUEUE_CAPACITY,
@@ -385,7 +385,7 @@ class Mt7601uSessionEngine(
                 item.priority == Mt7601uVpnPackets.TxPacketPriority.TCP_ACK ||
                 isPacketDnsOrControl(item.pkt)
         },
-        criticalOverflowSlack = 32,
+        criticalOverflowSlack = 128,
     )
 
     private val urbReaperLock = Any()
@@ -601,7 +601,10 @@ class Mt7601uSessionEngine(
     }
 
     fun requestDisconnect(reason: String, detached: Boolean = false) {
-        if (detached) deviceDetached = true
+        if (detached) {
+            deviceDetached = true
+            SpeedDebugController.recordUsbUnexpectedReset()
+        }
         if (disconnectRequested.compareAndSet(false, true)) {
             disconnectReason = reason
         }
@@ -702,6 +705,10 @@ class Mt7601uSessionEngine(
         epCmdOut = cmdOut
         epTxMgmt = txMgmt
         epTxData = txData ?: txMgmt
+        SpeedDebugController.updateUsbEndpointMode(
+            rxMaxPacketSize = rx.maxPacketSize,
+            txMaxPacketSize = (txData ?: txMgmt).maxPacketSize,
+        )
 
         publishSnapshot(SessionConnectionState.CONNECTING, "Opening USB & checking firmware...")
         val conn = manager.openDevice(device)
@@ -715,6 +722,7 @@ class Mt7601uSessionEngine(
 
         val comReg0 = readReg(conn, Mt7601uProtocol.MT_MCU_COM_REG0)
         if (comReg0 != 1) {
+            SpeedDebugController.recordUsbUnexpectedReset()
             throw SessionFailException("COM_REG0", "Firmware not running (COM_REG0=${Mt7601uProtocol.formatU32Hex(comReg0)}). Run Step 3 first.")
         }
         val bbpR0 = readBbpSerial(conn, 0)
@@ -1376,7 +1384,14 @@ class Mt7601uSessionEngine(
         if (etherType == 0x0806 || etherType == 0x888E) return true
         if (etherType == 0x0800) {
             val ipOff = llcOff + 8
-            return Mt7601uVpnPackets.isCriticalNonDroppableIpv4(pkt, offset = ipOff, len = pkt.size - ipOff)
+            val avail = pkt.size - ipOff
+            val ipTotalLen = if (avail >= 4) {
+                ((pkt[ipOff + 2].toInt() and 0xFF) shl 8) or (pkt[ipOff + 3].toInt() and 0xFF)
+            } else {
+                avail
+            }
+            val effectiveLen = if (ipTotalLen in 20..avail) ipTotalLen else avail
+            return Mt7601uVpnPackets.isCriticalNonDroppableIpv4(pkt, offset = ipOff, len = effectiveLen)
         }
         return false
     }
@@ -1392,10 +1407,14 @@ class Mt7601uSessionEngine(
             priority == Mt7601uVpnPackets.TxPacketPriority.TCP_ACK ||
             isPacketDnsOrControl(pkt)
         val targetQueue = if (isCritical) urgentTxQueue else dataTxQueue
-        val outcome = targetQueue.offer(
-            TxQueueItem(pkt = pkt, priority = priority, ackDeferred = ackDeferred, isDataRate = true),
-            priority = priority,
-        )
+        val item = TxQueueItem(pkt = pkt, priority = priority, ackDeferred = ackDeferred, isDataRate = true)
+        var outcome = targetQueue.offer(item, priority = priority)
+        if (!outcome.accepted && isCritical && dataTxRunning && !disconnectRequested.get()) {
+            LockSupport.parkNanos(1_500_000L)
+            if (!disconnectRequested.get()) {
+                outcome = targetQueue.offer(item, priority = priority)
+            }
+        }
         SpeedDebugController.recordQueueDepth(dataTxQueue.size() + urgentTxQueue.size())
         if (outcome.evictedOldest) {
             vpnTxQueueFullDrops.incrementAndGet()
@@ -1556,7 +1575,7 @@ class Mt7601uSessionEngine(
 
             // Urgent AC_VO TX drain thread (TCP ACKs, DNS, ARP, EAPOL, ICMP, Keepalive — zero bulk HoL blocking)
             val voThread = Thread({
-                val batch = ArrayList<TxQueueItem>(8)
+                val batch = ArrayList<TxQueueItem>(16)
                 while (dataTxRunning && !disconnectRequested.get()) {
                     val first = urgentTxQueue.poll(100L) ?: continue
                     batch.clear()
@@ -1567,7 +1586,7 @@ class Mt7601uSessionEngine(
                         val firstSegBudget = TX_VO_URB_BUFFER_BYTES - first.pkt.size
                         if (first.pkt.size >= 28 && (first.pkt.size and 0x03) == 0 && firstSegBudget > 0) {
                             urgentTxQueue.drainWhileFits(
-                                maxAdditionalItems = 7,
+                                maxAdditionalItems = 15,
                                 remainingSegmentBudget = firstSegBudget,
                                 segmentSizeOf = { pktItem ->
                                     val sz = pktItem.pkt.size
@@ -1607,7 +1626,7 @@ class Mt7601uSessionEngine(
                             txStatsDirty.set(true)
                         }
                     } else {
-                        urgentTxQueue.drainUpTo(7, batch)
+                        urgentTxQueue.drainUpTo(15, batch)
                         SpeedDebugController.recordQueueDepth(dataTxQueue.size() + urgentTxQueue.size())
                         for (i in 0 until batch.size) {
                             val item = batch[i]
@@ -1666,6 +1685,7 @@ class Mt7601uSessionEngine(
                     return true
                 }
                 inFlightTxUrbs.updateAndGet { c -> if (c > 0) c - 1 else 0 }
+                SpeedDebugController.recordUsbTxFailure(1)
                 slot.ackDeferreds = emptyList()
                 slot.packetCount = 1
                 slot.buffer.clear()
@@ -1691,6 +1711,7 @@ class Mt7601uSessionEngine(
             SpeedDebugController.recordTxBytes(transferBytes.size.toLong())
         } else {
             vpnTxUsbErrors.incrementAndGet()
+            SpeedDebugController.recordUsbTxFailure(1)
             SpeedDebugController.recordDrops(packetCount.toLong())
         }
         for (d in ackDeferreds) {
@@ -1756,6 +1777,7 @@ class Mt7601uSessionEngine(
                 }
             }.getOrElse {
                 vpnTxUsbErrors.incrementAndGet()
+                SpeedDebugController.recordUsbTxFailure(1)
                 false
             }
         }
@@ -1765,6 +1787,7 @@ class Mt7601uSessionEngine(
             SpeedDebugController.recordUsbWriteLatencyNs(System.nanoTime() - t0)
             if (ret != pkt.size) {
                 vpnTxUsbErrors.incrementAndGet()
+                SpeedDebugController.recordUsbTxFailure(1)
                 SpeedDebugController.recordDrops(1)
                 fullLog(LogLevel.WARN, "Step 17a TX EP 0x%02X returned $ret/${pkt.size}".format(epTxMgmt.address), null)
                 false
@@ -1781,6 +1804,7 @@ class Mt7601uSessionEngine(
         }
         return runCatching { future.get(3500L, TimeUnit.MILLISECONDS) }.getOrElse {
             vpnTxUsbErrors.incrementAndGet()
+            SpeedDebugController.recordUsbTxFailure(1)
             SpeedDebugController.recordDrops(1)
             false
         }
@@ -1816,6 +1840,9 @@ class Mt7601uSessionEngine(
         if (parsed.malformedSegments + parsed.badLengthDrops > 0) {
             rxMalformedDrops.addAndGet(parsed.malformedSegments + parsed.badLengthDrops)
         }
+        if (parsed.malformedSegments > 0) {
+            SpeedDebugController.recordUsbShortRead(parsed.malformedSegments.toLong())
+        }
         val errDelta = parsed.crcErrors + parsed.icvErrors + parsed.micErrors
         if (errDelta > 0) SpeedDebugController.recordRxErrors(errDelta.toLong())
         val bcastOrOtherDrops = (parsed.echoedMulticastDrops + parsed.otherProtoDrops + parsed.amsduDrops).toLong()
@@ -1830,15 +1857,25 @@ class Mt7601uSessionEngine(
                 malformed = malformedDropDelta,
             )
         }
-        if (parsed.checksumErrors > 0 ||
-            parsed.amsduDecoded > 0 ||
+        if (parsed.checksumHwFlagged > 0 ||
+            parsed.checksumHwFalsePositives > 0 ||
+            parsed.checksumSwCorruptDrops > 0 ||
+            parsed.checksumSamples.isNotEmpty()
+        ) {
+            SpeedDebugController.recordRxChecksumEvaluation(
+                hwFlagged = parsed.checksumHwFlagged.toLong(),
+                hwFalsePositives = parsed.checksumHwFalsePositives.toLong(),
+                swCorruptDrops = parsed.checksumSwCorruptDrops.toLong(),
+                samples = parsed.checksumSamples,
+            )
+        }
+        if (parsed.amsduDecoded > 0 ||
             parsed.amsduSubframes > 0 ||
             parsed.fragReassembled > 0 ||
             parsed.fragDrops > 0 ||
             parsed.dupDrops > 0
         ) {
             SpeedDebugController.recordRxPacketInspectionCounters(
-                checksumErrors = parsed.checksumErrors.toLong(),
                 amsduDecoded = parsed.amsduDecoded.toLong(),
                 amsduSubframes = parsed.amsduSubframes.toLong(),
                 fragReassembled = parsed.fragReassembled.toLong(),
@@ -1909,8 +1946,10 @@ class Mt7601uSessionEngine(
                         consecutiveRxErrors++
                         rxUsbErrors.incrementAndGet()
                         SpeedDebugController.recordRxErrors(1)
+                        SpeedDebugController.recordUsbRxFailure(1)
                         if (consecutiveRxErrors >= 10 && rxLoopRunning) {
                             rxStopReason = "USB URB error (${e.message})"
+                            SpeedDebugController.recordUsbUnexpectedReset()
                             rxLoopRunning = false
                             vpnListener?.onLinkStateChanged(false)
                             break
@@ -1935,6 +1974,9 @@ class Mt7601uSessionEngine(
                                 buf.limit() in 1 until buf.capacity() -> buf.limit()
                                 else -> 0
                             }
+                            if (bytesRead in 1 until Mt7601uPassiveScanner.MT_RX_MIN_SEG_LEN) {
+                                SpeedDebugController.recordUsbShortRead(1)
+                            }
                             consecutiveRxErrors = 0
                             val parseQ = activeRxParseQueue
                             val freePool = activeRxFreePool
@@ -1955,6 +1997,7 @@ class Mt7601uSessionEngine(
                                 if (!queueRxUsbRequestCompat(completedReq, tag.buffer)) {
                                     rxUsbErrors.incrementAndGet()
                                     SpeedDebugController.recordRxErrors(1)
+                                    SpeedDebugController.recordUsbRxFailure(1)
                                 }
                             }
                             if (bytesRead > 0) {
@@ -1977,6 +2020,7 @@ class Mt7601uSessionEngine(
                                 SpeedDebugController.recordTxBytes(expected.toLong())
                             } else {
                                 vpnTxUsbErrors.incrementAndGet()
+                                SpeedDebugController.recordUsbTxFailure(1)
                                 SpeedDebugController.recordDrops(pktCount.toLong())
                             }
                             tag.ackDeferreds = emptyList()
@@ -2039,6 +2083,9 @@ class Mt7601uSessionEngine(
                 val callMs = callNs / 1_000_000L
                 if (ret > 0) {
                     consecutiveFastErrors = 0
+                    if (ret < Mt7601uPassiveScanner.MT_RX_MIN_SEG_LEN) {
+                        SpeedDebugController.recordUsbShortRead(1)
+                    }
                     SpeedDebugController.recordUsbReadIdleWaitNs(callNs)
                     val readHandleStartNs = System.nanoTime()
                     handleParsedRxBuffer(buf, ret, ap)
@@ -2049,9 +2096,11 @@ class Mt7601uSessionEngine(
                         consecutiveFastErrors++
                         val errTotal = rxUsbErrors.incrementAndGet()
                         SpeedDebugController.recordRxErrors(1)
+                        SpeedDebugController.recordUsbRxFailure(1)
                         fullLog(LogLevel.WARN, "Step 17a RX EP 0x84 error #$errTotal ret=$ret (${callMs}ms)", null)
                         if (consecutiveFastErrors >= 10) {
                             rxStopReason = "USB RX error streak ($consecutiveFastErrors)"
+                            SpeedDebugController.recordUsbUnexpectedReset()
                             rxLoopRunning = false
                             vpnListener?.onLinkStateChanged(false)
                             break

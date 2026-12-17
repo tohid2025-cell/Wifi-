@@ -871,8 +871,14 @@ object Mt7601uVpnPackets {
         private val pendingTimeoutMs: Long = 2_000L,
         private val maxEntries: Int = 64,
         private val maxPendingIps: Int = 16,
-        private val maxPendingPerIp: Int = 4,
+        private val maxPendingPerIp: Int = 16,
     ) {
+        data class EnqueuePendingResult(
+            val shouldProbe: Boolean,
+            val droppedCount: Int,
+            val criticalDroppedCount: Int,
+        )
+
         private data class CacheEntry(
             val macBytes: ByteArray,
             val updatedAtMs: Long,
@@ -927,20 +933,58 @@ object Mt7601uVpnPackets {
             packet: ByteArray,
             nowMs: Long = System.currentTimeMillis(),
         ): Pair<Boolean, Int> {
+            val res = enqueueAndShouldSendProbeDetailed(ipKey, packet, nowMs)
+            return res.shouldProbe to res.droppedCount
+        }
+
+        /**
+         * Enqueues a packet waiting on [ipKey] ARP resolution while evicting bulk packets
+         * before critical packets (TCP ACK / DNS / ICMP) if the per-IP pending queue is full.
+         */
+        @Synchronized
+        fun enqueueAndShouldSendProbeDetailed(
+            ipKey: Int,
+            packet: ByteArray,
+            nowMs: Long = System.currentTimeMillis(),
+        ): EnqueuePendingResult {
             var dropped = 0
+            var criticalDropped = 0
             var pq = pending[ipKey]
             if (pq == null) {
                 while (pending.size >= maxPendingIps) {
                     val eldestKey = pending.entries.iterator().next().key
                     val removed = pending.remove(eldestKey)
-                    if (removed != null) dropped += removed.packets.size
+                    if (removed != null) {
+                        for (oldPkt in removed.packets) {
+                            dropped++
+                            if (isCriticalNonDroppableIpv4(oldPkt)) criticalDropped++
+                        }
+                    }
                 }
                 pq = PendingQueue(createdAtMs = nowMs)
                 pending[ipKey] = pq
             }
             while (pq.packets.size >= maxPendingPerIp) {
-                pq.packets.removeFirst()
+                val nonCritIdx = pq.packets.indexOfFirst { !isCriticalNonDroppableIpv4(it) }
+                val evicted = if (nonCritIdx >= 0) {
+                    val it = pq.packets.iterator()
+                    var idx = 0
+                    var victim: ByteArray? = null
+                    while (it.hasNext()) {
+                        val cur = it.next()
+                        if (idx == nonCritIdx) {
+                            it.remove()
+                            victim = cur
+                            break
+                        }
+                        idx++
+                    }
+                    victim ?: pq.packets.removeFirst()
+                } else {
+                    pq.packets.removeFirst()
+                }
                 dropped++
+                if (isCriticalNonDroppableIpv4(evicted)) criticalDropped++
             }
             pq.packets.addLast(packet)
 
@@ -948,7 +992,11 @@ object Mt7601uVpnPackets {
             if (shouldProbe) {
                 pq.lastProbeAtMs = nowMs
             }
-            return shouldProbe to dropped
+            return EnqueuePendingResult(
+                shouldProbe = shouldProbe,
+                droppedCount = dropped,
+                criticalDroppedCount = criticalDropped,
+            )
         }
 
         @Synchronized

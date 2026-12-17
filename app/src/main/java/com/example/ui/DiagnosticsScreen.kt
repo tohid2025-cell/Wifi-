@@ -865,8 +865,83 @@ private fun DiagnosticsCountersCard(
             KeyValueLine("  IPv4 frags (TX / RX)", "${telemetry.txIpv4Fragmented} / ${telemetry.rxIpv4Fragments}")
             KeyValueLine("  ICMP Frag Needed / TX IPv6 drop", "${telemetry.txIcmpFragNeededSent} / $txIpv6Drops")
             KeyValueLine("  RX csum err / dup drops", "${telemetry.rxChecksumErrors} / ${telemetry.rxDupDrops}")
+            KeyValueLine(
+                "  RX csum (hwFlag / falsePos / swDrop)",
+                "${telemetry.rxChecksumHwFlagged} / ${telemetry.rxChecksumHwFalsePositives} / ${telemetry.rxChecksumSwCorruptDrops}",
+            )
             KeyValueLine("  RX A-MSDU (frames / subframes)", "${telemetry.rxAmsduDecoded} / ${telemetry.rxAmsduSubframes}")
             KeyValueLine("  RX 802.11 frag (ok / drops)", "${telemetry.rxFragReassembled} / ${telemetry.rxFragDrops}")
+            if (telemetry.rxChecksumSamples.isNotEmpty()) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("diagnostics_rx_csum_samples"),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = "RX checksum samples (IPs masked)",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        telemetry.rxChecksumSamples.forEach { sample ->
+                            Text(
+                                text = sample,
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
+                }
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
+            Text(
+                text = "USB Health Check",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            KeyValueLine("  Bulk endpoint mode", telemetry.usbSpeedModeLabel)
+            KeyValueLine(
+                "  RX failures (total / sec)",
+                "${telemetry.usbRxFailuresTotal} (${"%.1f".format(Locale.US, telemetry.usbRxFailuresPerSec)}/s)",
+            )
+            KeyValueLine(
+                "  TX failures (total / sec)",
+                "${telemetry.usbTxFailuresTotal} (${"%.1f".format(Locale.US, telemetry.usbTxFailuresPerSec)}/s)",
+            )
+            KeyValueLine(
+                "  Short reads (total / sec)",
+                "${telemetry.usbShortReadsTotal} (${"%.1f".format(Locale.US, telemetry.usbShortReadsPerSec)}/s)",
+            )
+            KeyValueLine(
+                "  Unexpected resets / peak fail/s",
+                "${telemetry.usbUnexpectedResets} / ${"%.1f".format(Locale.US, telemetry.usbPeakFailuresPerSec)}",
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
+            Text(
+                text = "Sustained Load (${telemetry.sustainedWindowSec}s window)",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            KeyValueLine(
+                "  Queue depth (avg / max)",
+                "${"%.1f".format(Locale.US, telemetry.sustainedQueueDepthAvg)} / ${telemetry.sustainedQueueDepthMax}",
+            )
+            KeyValueLine(
+                "  TX drops (queue / ACK-DNS)",
+                "${telemetry.sustainedTxQueueDrops} / ${telemetry.sustainedTxCriticalDrops}",
+            )
+            KeyValueLine(
+                "  Packets/xfer (avg) / USB fail",
+                "${"%.1f".format(Locale.US, telemetry.sustainedTxPacketsPerTransferAvg)} / ${telemetry.sustainedUsbFailures}",
+            )
         }
     }
 }

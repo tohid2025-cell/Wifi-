@@ -958,6 +958,10 @@ object Mt7601uSessionFrames {
         val tunIpv4Packets: List<TunIpv4Candidate> = emptyList(),
         val apBeaconCount: Int = 0,
         val checksumErrors: Int = 0,
+        val checksumHwFlagged: Int = 0,
+        val checksumHwFalsePositives: Int = 0,
+        val checksumSwCorruptDrops: Int = 0,
+        val checksumSamples: List<String> = emptyList(),
         val amsduDecoded: Int = 0,
         val amsduSubframes: Int = 0,
         val fragReassembled: Int = 0,
@@ -1147,6 +1151,10 @@ object Mt7601uSessionFrames {
         var echoedMulticastDrops = 0
         var apBeacons = 0
         var checksumErrors = 0
+        var checksumHwFlagged = 0
+        var checksumHwFalsePositives = 0
+        var checksumSwCorruptDrops = 0
+        val checksumSamples = mutableListOf<String>()
         var amsduDecoded = 0
         var amsduSubframes = 0
         var fragReassembled = 0
@@ -1232,9 +1240,7 @@ object Mt7601uSessionFrames {
                         val l3l4Done = (fceInfo and MT_RXD_PKT_INFO_L3L4_DONE) != 0
                         val fceCsumErr = l3l4Done &&
                             (fceInfo and (MT_RXD_PKT_INFO_UDP_ERR or MT_RXD_PKT_INFO_TCP_ERR or MT_RXD_PKT_INFO_IP_ERR)) != 0
-                        if (rxInfoIpErr || rxInfoTcpErr || fceCsumErr) {
-                            checksumErrors++
-                        }
+                        val hwCsumFlagged = rxInfoIpErr || rxInfoTcpErr || fceCsumErr
 
                         if (isFromApTa && isMulticastOrBroadcast && flags.decrypt && !flags.icvErr && !flags.micErr) {
                             groupDecryptOk++
@@ -1282,6 +1288,19 @@ object Mt7601uSessionFrames {
                                     val isAmsdu = (rxinfo and MT_RXINFO_AMSDU) != 0 || qosAmsduPresent
                                     val effectiveDecryptOk = flags.decrypt || (allowUnencryptedData && !isProtected)
 
+                                    val csumListener = CsumEvalCollector { verdict ->
+                                        checksumHwFlagged++
+                                        if (verdict.isCorrupt) {
+                                            checksumSwCorruptDrops++
+                                            checksumErrors++
+                                        } else {
+                                            checksumHwFalsePositives++
+                                        }
+                                        if (checksumSamples.size < 4) {
+                                            checksumSamples += verdict.sampleLine
+                                        }
+                                    }
+
                                     fun recordOutcome(outcome: PayloadParseOutcome) {
                                         when (outcome) {
                                             is PayloadParseOutcome.MatchedEvent -> {
@@ -1294,6 +1313,7 @@ object Mt7601uSessionFrames {
                                             PayloadParseOutcome.DropIpv6 -> ipv6Drops++
                                             PayloadParseOutcome.DropOtherProto -> otherProtoDrops++
                                             PayloadParseOutcome.DropBadIpv4 -> badIpv4Drops++
+                                            PayloadParseOutcome.DropBadChecksum -> badIpv4Drops++
                                         }
                                     }
 
@@ -1314,6 +1334,10 @@ object Mt7601uSessionFrames {
                                                     chipMac = chipMac,
                                                     ourIpBytes = ourIpBytes,
                                                     allowUnencryptedData = allowUnencryptedData && !isProtected,
+                                                    hwCsumFlagged = hwCsumFlagged,
+                                                    rxInfo = rxinfo,
+                                                    fceInfo = fceInfo,
+                                                    csumCollector = csumListener,
                                                     onOutcome = ::recordOutcome,
                                                 )
                                                 if (subRes > 0) {
@@ -1374,6 +1398,10 @@ object Mt7601uSessionFrames {
                                                             chipMac = chipMac,
                                                             ourIpBytes = ourIpBytes,
                                                             allowUnencryptedData = allowUnencryptedData && !isProtected,
+                                                            hwCsumFlagged = hwCsumFlagged,
+                                                            rxInfo = rxinfo,
+                                                            fceInfo = fceInfo,
+                                                            csumCollector = csumListener,
                                                         )
                                                         if (outcome != null) {
                                                             recordOutcome(outcome)
@@ -1400,6 +1428,10 @@ object Mt7601uSessionFrames {
                                                 chipMac = chipMac,
                                                 ourIpBytes = ourIpBytes,
                                                 allowUnencryptedData = allowUnencryptedData && !isProtected,
+                                                hwCsumFlagged = hwCsumFlagged,
+                                                rxInfo = rxinfo,
+                                                fceInfo = fceInfo,
+                                                csumCollector = csumListener,
                                             )
                                             if (outcome != null) {
                                                 matchedAny = true
@@ -1440,6 +1472,10 @@ object Mt7601uSessionFrames {
             tunIpv4Packets = tunIpv4Packets,
             apBeaconCount = apBeacons,
             checksumErrors = checksumErrors,
+            checksumHwFlagged = checksumHwFlagged,
+            checksumHwFalsePositives = checksumHwFalsePositives,
+            checksumSwCorruptDrops = checksumSwCorruptDrops,
+            checksumSamples = checksumSamples,
             amsduDecoded = amsduDecoded,
             amsduSubframes = amsduSubframes,
             fragReassembled = fragReassembled,
@@ -1472,6 +1508,15 @@ object Mt7601uSessionFrames {
         return 8
     }
 
+    private data class CsumEvalVerdict(
+        val isCorrupt: Boolean,
+        val sampleLine: String,
+    )
+
+    private fun interface CsumEvalCollector {
+        fun onEvaluated(verdict: CsumEvalVerdict)
+    }
+
     private fun parseAmsduBody(
         buffer: ByteArray,
         bodyOffset: Int,
@@ -1482,6 +1527,10 @@ object Mt7601uSessionFrames {
         chipMac: ByteArray,
         ourIpBytes: ByteArray?,
         allowUnencryptedData: Boolean,
+        hwCsumFlagged: Boolean = false,
+        rxInfo: Int = 0,
+        fceInfo: Int = 0,
+        csumCollector: CsumEvalCollector? = null,
         onOutcome: (PayloadParseOutcome) -> Unit,
     ): Int {
         if (bodyOffset < 0 || bodyLen < 22 || bodyOffset + bodyLen > buffer.size) return 0
@@ -1511,6 +1560,10 @@ object Mt7601uSessionFrames {
                 chipMac = chipMac,
                 ourIpBytes = ourIpBytes,
                 allowUnencryptedData = allowUnencryptedData,
+                hwCsumFlagged = hwCsumFlagged,
+                rxInfo = rxInfo,
+                fceInfo = fceInfo,
+                csumCollector = csumCollector,
             )
             if (outcome != null) {
                 onOutcome(outcome)
@@ -1532,6 +1585,7 @@ object Mt7601uSessionFrames {
         data object DropIpv6 : PayloadParseOutcome
         data object DropOtherProto : PayloadParseOutcome
         data object DropBadIpv4 : PayloadParseOutcome
+        data object DropBadChecksum : PayloadParseOutcome
     }
 
     private fun parseDecryptedOrEapolPayload(
@@ -1545,6 +1599,10 @@ object Mt7601uSessionFrames {
         chipMac: ByteArray,
         ourIpBytes: ByteArray?,
         allowUnencryptedData: Boolean = false,
+        hwCsumFlagged: Boolean = false,
+        rxInfo: Int = 0,
+        fceInfo: Int = 0,
+        csumCollector: CsumEvalCollector? = null,
     ): PayloadParseOutcome? {
         val usableLen = minOf(bodyLen, mpduAvailRemaining)
         if (usableLen < 8 || bodyOffset < 0 || bodyOffset + usableLen > buffer.size) return null
@@ -1568,7 +1626,18 @@ object Mt7601uSessionFrames {
         }
 
         if (bytesEqual(buffer, bodyOffset, Mt7601uDhcpFrames.LLC_SNAP_IPV4)) {
-            return parseSessionIpv4At(buffer, bodyOffset, usableLen, isToUs, isBroadcast, flags)
+            return parseSessionIpv4At(
+                buffer = buffer,
+                bodyOffset = bodyOffset,
+                usableLen = usableLen,
+                isToUs = isToUs,
+                isBroadcast = isBroadcast,
+                flags = flags,
+                hwCsumFlagged = hwCsumFlagged,
+                rxInfo = rxInfo,
+                fceInfo = fceInfo,
+                csumCollector = csumCollector,
+            )
         }
 
         if (bytesEqual(buffer, bodyOffset, LLC_SNAP_IPV6)) {
@@ -1679,6 +1748,10 @@ object Mt7601uSessionFrames {
         isToUs: Boolean,
         isBroadcast: Boolean,
         flags: Mt7601uWpa2CompleteFrames.RxFrameFlags,
+        hwCsumFlagged: Boolean = false,
+        rxInfo: Int = 0,
+        fceInfo: Int = 0,
+        csumCollector: CsumEvalCollector? = null,
     ): PayloadParseOutcome {
         val ipOff = bodyOffset + Mt7601uDhcpFrames.LLC_SNAP_IPV4.size
         val ipAvail = usableLen - Mt7601uDhcpFrames.LLC_SNAP_IPV4.size
@@ -1699,6 +1772,33 @@ object Mt7601uSessionFrames {
         val flagsFrag = decodeBe16(buffer, ipOff + 6)
         val fragOffset = flagsFrag and 0x1FFF
         val proto = buffer[ipOff + 9].toInt() and 0xFF
+
+        if (hwCsumFlagged) {
+            val verify = verifyIpv4PacketChecksums(
+                buffer = buffer,
+                ipOff = ipOff,
+                ipTotalLen = ipTotalLen,
+                ihlBytes = ihlBytes,
+                flagsFrag = flagsFrag,
+                proto = proto,
+            )
+            val isCorrupt = !verify.ipOk || (verify.l4Checked && !verify.l4Ok)
+            val sample = formatRedactedCsumSample(
+                buffer = buffer,
+                ipOff = ipOff,
+                ipTotalLen = ipTotalLen,
+                ihlBytes = ihlBytes,
+                proto = proto,
+                rxInfo = rxInfo,
+                fceInfo = fceInfo,
+                verify = verify,
+                isCorrupt = isCorrupt,
+            )
+            csumCollector?.onEvaluated(CsumEvalVerdict(isCorrupt = isCorrupt, sampleLine = sample))
+            if (isCorrupt) {
+                return PayloadParseOutcome.DropBadChecksum
+            }
+        }
 
         var matchedEvent: SessionRxEvent? = null
 
@@ -1978,5 +2078,205 @@ object Mt7601uSessionFrames {
     private fun writeLe16(dest: ByteArray, offset: Int, value: Int) {
         dest[offset] = (value and 0xFF).toByte()
         dest[offset + 1] = ((value ushr 8) and 0xFF).toByte()
+    }
+
+    data class ChecksumVerifyResult(
+        val ipOk: Boolean,
+        val pktIpCsum: Int,
+        val calcIpCsum: Int,
+        val l4Checked: Boolean,
+        val l4Ok: Boolean,
+        val pktL4Csum: Int,
+        val calcL4Csum: Int,
+        val note: String,
+    )
+
+    fun verifyIpv4PacketChecksums(
+        buffer: ByteArray,
+        ipOff: Int,
+        ipTotalLen: Int,
+        ihlBytes: Int,
+        flagsFrag: Int,
+        proto: Int,
+    ): ChecksumVerifyResult {
+        val pktIpCsum = decodeBe16(buffer, ipOff + 10)
+        var ipSum = 0
+        var i = ipOff
+        val ipHdrEnd = ipOff + ihlBytes
+        while (i + 1 < ipHdrEnd) {
+            if (i != ipOff + 10) {
+                ipSum += decodeBe16(buffer, i)
+            }
+            i += 2
+        }
+        while ((ipSum ushr 16) != 0) ipSum = (ipSum and 0xFFFF) + (ipSum ushr 16)
+        val calcIpCsum = ipSum.inv() and 0xFFFF
+        val ipOk = pktIpCsum == calcIpCsum
+
+        val fragOffset = flagsFrag and 0x1FFF
+        val moreFrags = (flagsFrag and 0x2000) != 0
+        if (fragOffset != 0 || moreFrags) {
+            return ChecksumVerifyResult(
+                ipOk = ipOk,
+                pktIpCsum = pktIpCsum,
+                calcIpCsum = calcIpCsum,
+                l4Checked = false,
+                l4Ok = true,
+                pktL4Csum = 0,
+                calcL4Csum = 0,
+                note = "frag",
+            )
+        }
+
+        val l4Off = ipOff + ihlBytes
+        val l4Len = ipTotalLen - ihlBytes
+
+        return when (proto) {
+            Mt7601uDhcpFrames.IP_PROTO_UDP -> {
+                if (l4Len < 8) {
+                    ChecksumVerifyResult(ipOk, pktIpCsum, calcIpCsum, true, false, 0, 0, "udp-short")
+                } else {
+                    val udpLen = decodeBe16(buffer, l4Off + 4)
+                    val pktL4 = decodeBe16(buffer, l4Off + 6)
+                    if (udpLen < 8 || udpLen > l4Len) {
+                        ChecksumVerifyResult(ipOk, pktIpCsum, calcIpCsum, true, false, pktL4, 0, "udp-len")
+                    } else if (pktL4 == 0) {
+                        ChecksumVerifyResult(ipOk, pktIpCsum, calcIpCsum, false, true, 0, 0, "udp-csum0")
+                    } else {
+                        val calc = computeIpv4PseudoHeaderChecksum(
+                            buffer = buffer,
+                            ipOff = ipOff,
+                            proto = proto,
+                            l4Off = l4Off,
+                            l4Len = udpLen,
+                            csumFieldRelOffset = 6,
+                        ).let { if (it == 0) 0xFFFF else it }
+                        ChecksumVerifyResult(ipOk, pktIpCsum, calcIpCsum, true, pktL4 == calc, pktL4, calc, "udp")
+                    }
+                }
+            }
+            6 /* TCP */ -> {
+                if (l4Len < 20) {
+                    ChecksumVerifyResult(ipOk, pktIpCsum, calcIpCsum, true, false, 0, 0, "tcp-short")
+                } else {
+                    val tcpDataOff = ((buffer[l4Off + 12].toInt() ushr 4) and 0x0F) * 4
+                    val pktL4 = decodeBe16(buffer, l4Off + 16)
+                    if (tcpDataOff < 20 || tcpDataOff > l4Len) {
+                        ChecksumVerifyResult(ipOk, pktIpCsum, calcIpCsum, true, false, pktL4, 0, "tcp-doff")
+                    } else {
+                        val calc = computeIpv4PseudoHeaderChecksum(
+                            buffer = buffer,
+                            ipOff = ipOff,
+                            proto = proto,
+                            l4Off = l4Off,
+                            l4Len = l4Len,
+                            csumFieldRelOffset = 16,
+                        )
+                        ChecksumVerifyResult(ipOk, pktIpCsum, calcIpCsum, true, pktL4 == calc, pktL4, calc, "tcp")
+                    }
+                }
+            }
+            Mt7601uDhcpPingFrames.IP_PROTO_ICMP -> {
+                if (l4Len < 8) {
+                    ChecksumVerifyResult(ipOk, pktIpCsum, calcIpCsum, true, false, 0, 0, "icmp-short")
+                } else {
+                    val pktL4 = decodeBe16(buffer, l4Off + 2)
+                    var sum = 0
+                    var p = l4Off
+                    val end = l4Off + l4Len
+                    while (p + 1 < end) {
+                        if (p != l4Off + 2) {
+                            sum += decodeBe16(buffer, p)
+                        }
+                        p += 2
+                    }
+                    if (p < end) {
+                        sum += (buffer[p].toInt() and 0xFF) shl 8
+                    }
+                    while ((sum ushr 16) != 0) sum = (sum and 0xFFFF) + (sum ushr 16)
+                    val calc = sum.inv() and 0xFFFF
+                    ChecksumVerifyResult(ipOk, pktIpCsum, calcIpCsum, true, pktL4 == calc, pktL4, calc, "icmp")
+                }
+            }
+            else -> ChecksumVerifyResult(ipOk, pktIpCsum, calcIpCsum, false, true, 0, 0, "proto-$proto")
+        }
+    }
+
+    private fun computeIpv4PseudoHeaderChecksum(
+        buffer: ByteArray,
+        ipOff: Int,
+        proto: Int,
+        l4Off: Int,
+        l4Len: Int,
+        csumFieldRelOffset: Int,
+    ): Int {
+        var sum = 0
+        sum += decodeBe16(buffer, ipOff + 12)
+        sum += decodeBe16(buffer, ipOff + 14)
+        sum += decodeBe16(buffer, ipOff + 16)
+        sum += decodeBe16(buffer, ipOff + 18)
+        sum += proto and 0xFF
+        sum += l4Len and 0xFFFF
+        var p = l4Off
+        val end = l4Off + l4Len
+        val skipOff = l4Off + csumFieldRelOffset
+        while (p + 1 < end) {
+            if (p != skipOff) {
+                sum += decodeBe16(buffer, p)
+            }
+            p += 2
+        }
+        if (p < end) {
+            sum += (buffer[p].toInt() and 0xFF) shl 8
+        }
+        while ((sum ushr 16) != 0) sum = (sum and 0xFFFF) + (sum ushr 16)
+        return sum.inv() and 0xFFFF
+    }
+
+    private fun formatRedactedCsumSample(
+        buffer: ByteArray,
+        ipOff: Int,
+        ipTotalLen: Int,
+        ihlBytes: Int,
+        proto: Int,
+        rxInfo: Int,
+        fceInfo: Int,
+        verify: ChecksumVerifyResult,
+        isCorrupt: Boolean,
+    ): String {
+        val tag = if (isCorrupt) "[SW_CORRUPT]" else "[HW_FALSE_POS]"
+        val protoLabel = when (proto) {
+            6 -> "TCP"
+            Mt7601uDhcpFrames.IP_PROTO_UDP -> "UDP"
+            Mt7601uDhcpPingFrames.IP_PROTO_ICMP -> "ICMP"
+            else -> "P$proto"
+        }
+        // Mask bytes 12..19 (src/dst IPv4 addresses) to protect user privacy
+        val ipHdrHex = StringBuilder()
+        val hdrCount = minOf(ihlBytes, 24)
+        for (idx in 0 until hdrCount) {
+            if (idx in 12..19) {
+                if (idx == 12) ipHdrHex.append("******** ")
+                if (idx == 16) ipHdrHex.append("******** ")
+            } else {
+                ipHdrHex.append("%02x".format(buffer[ipOff + idx].toInt() and 0xFF))
+                if (idx % 2 == 1) ipHdrHex.append(' ')
+            }
+        }
+        val l4Off = ipOff + ihlBytes
+        val l4Avail = (ipTotalLen - ihlBytes).coerceAtLeast(0)
+        val l4Cap = minOf(l4Avail, 20)
+        val l4Hex = StringBuilder()
+        for (idx in 0 until l4Cap) {
+            l4Hex.append("%02x".format(buffer[l4Off + idx].toInt() and 0xFF))
+            if (idx % 2 == 1) l4Hex.append(' ')
+        }
+        val l4Summary = if (verify.l4Checked) {
+            "l4=0x%04x/0x%04x".format(verify.pktL4Csum, verify.calcL4Csum)
+        } else {
+            "l4=skip(${verify.note})"
+        }
+        return "$tag $protoLabel len=$ipTotalLen ip=0x%04x/0x%04x $l4Summary rx=0x%08x fce=0x%08x | ipHdr=[${ipHdrHex.toString().trim()}] l4Hdr=[${l4Hex.toString().trim()}]"
+            .format(verify.pktIpCsum, verify.calcIpCsum, rxInfo, fceInfo)
     }
 }
