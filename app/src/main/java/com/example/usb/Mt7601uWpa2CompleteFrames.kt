@@ -445,15 +445,19 @@ object Mt7601uWpa2CompleteFrames {
         pktId: Int = 11,
         rateCtl: Int = 0x0000,
         wiv: Boolean = false,
+        hdrLen: Int = 24,
+        ackCtl: Int = Mt7601uActiveScanner.MT_TXWI_ACK_CTL_REQ or Mt7601uActiveScanner.MT_TXWI_ACK_CTL_NSEQ,
+        flags: Int = 0,
     ): ByteArray = Mt7601uMgmtFrames.buildTxPacketWithAck(
         mpdu = mpdu,
-        hdrLen = 24,
+        hdrLen = hdrLen,
         rateCtl = rateCtl,
-        ackCtl = Mt7601uActiveScanner.MT_TXWI_ACK_CTL_REQ or Mt7601uActiveScanner.MT_TXWI_ACK_CTL_NSEQ,
+        ackCtl = ackCtl,
         wcid = wcid,
         pktId = pktId,
         wiv = wiv,
         qsel = Mt7601uActiveScanner.MT_QSEL_EDCA,
+        flags = flags,
     )
 
     /**

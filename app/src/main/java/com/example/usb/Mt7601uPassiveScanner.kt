@@ -201,12 +201,15 @@ object Mt7601uPassiveScanner {
     const val REPLUG_AND_RELOAD_MESSAGE =
         "Unplug and replug the dongle, then run Steps 1..11 again."
 
-    fun buildUsbDmaConfigValue(inMaxPacket: Int): Int {
+    fun buildUsbDmaConfigValue(
+        inMaxPacket: Int,
+        rxAggregationEnabled: Boolean = true,
+    ): Int {
         var cfg = (MT_USB_AGGR_TIMEOUT and 0xFF) or
             ((MT_USB_AGGR_SIZE_LIMIT and 0xFF) shl MT_USB_DMA_CFG_RX_BULK_AGG_LMT_SHIFT) or
             MT_USB_DMA_CFG_RX_BULK_EN or
             MT_USB_DMA_CFG_TX_BULK_EN
-        if (inMaxPacket == 512) {
+        if (inMaxPacket == 512 && rxAggregationEnabled) {
             cfg = cfg or MT_USB_DMA_CFG_RX_BULK_AGG_EN
         }
         return cfg

@@ -13,6 +13,7 @@ data class SpeedDebugSettings(
     val mtu1500: Boolean = false,
     val htRatesEnabled: Boolean = true,
     val txAggregationEnabled: Boolean = true,
+    val ampduAggregationEnabled: Boolean = true,
     val speedTestTargetUrl: String = DEFAULT_SPEED_TEST_URL,
 ) {
     val activeMtu: Int
@@ -112,6 +113,12 @@ data class SpeedDebugTelemetry(
     val sustainedTxCriticalDrops: Long = 0L,
     val sustainedTxPacketsPerTransferAvg: Double = 0.0,
     val sustainedUsbFailures: Long = 0L,
+    val dnsFailCount: Long = 0L,
+    val tcpResetOrTimeoutCount: Long = 0L,
+    val ipv6RejectedCount: Long = 0L,
+    val ampduTxActive: Boolean = false,
+    val ampduTxWindow: Int = 0,
+    val ampduRxActive: Boolean = false,
 )
 
 private class LatencyWindowAccumulator {
@@ -263,6 +270,16 @@ object SpeedDebugController {
     private val rxFragReassembledCount = AtomicLong(0L)
     private val rxFragDropCount = AtomicLong(0L)
     private val rxDupDropCount = AtomicLong(0L)
+    private val dnsFailTotalCount = AtomicLong(0L)
+    private val tcpResetOrTimeoutTotalCount = AtomicLong(0L)
+    private val ipv6RejectedTotalCount = AtomicLong(0L)
+
+    @Volatile
+    private var currentAmpduTxActive: Boolean = false
+    @Volatile
+    private var currentAmpduTxWindow: Int = 0
+    @Volatile
+    private var currentAmpduRxActive: Boolean = false
 
     // USB Health counters (cumulative + 1s delta windows)
     private val usbRxFailureCount = AtomicLong(0L)
@@ -366,6 +383,10 @@ object SpeedDebugController {
 
     fun setTxAggregationEnabled(enabled: Boolean) {
         _settings.update { it.copy(txAggregationEnabled = enabled) }
+    }
+
+    fun setAmpduAggregationEnabled(enabled: Boolean) {
+        _settings.update { it.copy(ampduAggregationEnabled = enabled) }
     }
 
     fun setSpeedTestTargetUrl(url: String) {
@@ -509,6 +530,48 @@ object SpeedDebugController {
         if (count <= 0L) return
         txDropIpv6Count.addAndGet(count)
         dropCount.addAndGet(count)
+    }
+
+    fun recordDnsFailure(count: Long = 1L) {
+        if (count <= 0L) return
+        val total = dnsFailTotalCount.addAndGet(count)
+        _telemetry.update { it.copy(dnsFailCount = total) }
+    }
+
+    fun recordTcpResetOrTimeout(count: Long = 1L) {
+        if (count <= 0L) return
+        val total = tcpResetOrTimeoutTotalCount.addAndGet(count)
+        _telemetry.update { it.copy(tcpResetOrTimeoutCount = total) }
+    }
+
+    fun recordIpv6Rejected(count: Long = 1L) {
+        if (count <= 0L) return
+        val total = ipv6RejectedTotalCount.addAndGet(count)
+        _telemetry.update { it.copy(ipv6RejectedCount = total) }
+    }
+
+    fun updateAmpduStatus(
+        txActive: Boolean = currentAmpduTxActive,
+        txWindow: Int = currentAmpduTxWindow,
+        rxActive: Boolean = currentAmpduRxActive,
+    ) {
+        currentAmpduTxActive = txActive
+        currentAmpduTxWindow = txWindow.coerceAtLeast(0)
+        currentAmpduRxActive = rxActive
+        _telemetry.update {
+            if (it.ampduTxActive == txActive &&
+                it.ampduTxWindow == currentAmpduTxWindow &&
+                it.ampduRxActive == rxActive
+            ) {
+                it
+            } else {
+                it.copy(
+                    ampduTxActive = txActive,
+                    ampduTxWindow = currentAmpduTxWindow,
+                    ampduRxActive = rxActive,
+                )
+            }
+        }
     }
 
     fun recordRxPacketInspectionCounters(
@@ -844,6 +907,12 @@ object SpeedDebugController {
                 sustainedTxCriticalDrops = sustCritDrops,
                 sustainedTxPacketsPerTransferAvg = sustPktsPerXfer,
                 sustainedUsbFailures = sustUsbFail,
+                dnsFailCount = dnsFailTotalCount.get(),
+                tcpResetOrTimeoutCount = tcpResetOrTimeoutTotalCount.get(),
+                ipv6RejectedCount = ipv6RejectedTotalCount.get(),
+                ampduTxActive = currentAmpduTxActive,
+                ampduTxWindow = currentAmpduTxWindow,
+                ampduRxActive = currentAmpduRxActive,
             )
             updatedSnapshot = next
             next
@@ -934,6 +1003,9 @@ object SpeedDebugController {
         deauthOrHandshakeFailedFlag = false
         lastAuthFailureDetailText = null
         currentPerRateTxStats = "none"
+        dnsFailTotalCount.set(0L)
+        tcpResetOrTimeoutTotalCount.set(0L)
+        ipv6RejectedTotalCount.set(0L)
         _telemetry.update {
             SpeedDebugTelemetry(
                 activePhyLabel = currentPhyLabel,

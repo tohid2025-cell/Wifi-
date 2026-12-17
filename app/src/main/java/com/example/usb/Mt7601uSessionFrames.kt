@@ -64,6 +64,15 @@ object Mt7601uSessionFrames {
     const val MT_RXD_PKT_INFO_L3L4_DONE = 1 shl 20
     const val MT_TXD_PKT_INFO_NEXT_VLD = 1 shl 16
     const val DEFAULT_TX_AGGR_MAX_BYTES = 16384
+    const val MT_TXWI_FLAGS_AMPDU = 1 shl 4
+    const val MT_TXWI_FLAGS_MPDU_DENSITY_SHIFT = 5
+    const val MT_TXWI_ACK_CTL_BA_WINDOW_SHIFT = 2
+    const val MT_MAX_LEN_CFG_AMPDU_64K = 0x000A3FFF
+    const val IEEE80211_STYPE_ACTION = 0x0D
+    const val WLAN_CATEGORY_BACK = 3
+    const val WLAN_ACTION_ADDBA_REQ = 0
+    const val WLAN_ACTION_ADDBA_RESP = 1
+    const val WLAN_ACTION_DELBA = 2
 
     data class PackedTxBatch(
         val transferBytes: ByteArray,
@@ -924,6 +933,32 @@ object Mt7601uSessionFrames {
         val answersIpv4: List<String>,
     )
 
+    data class AddbaRequestInfo(
+        val dialogToken: Int,
+        val tid: Int,
+        val amsduSupported: Boolean,
+        val immediatePolicy: Boolean,
+        val bufSize: Int,
+        val timeout: Int,
+        val startSeqNum: Int,
+    )
+
+    data class AddbaResponseInfo(
+        val dialogToken: Int,
+        val statusCode: Int,
+        val tid: Int,
+        val amsduSupported: Boolean,
+        val immediatePolicy: Boolean,
+        val bufSize: Int,
+        val timeout: Int,
+    )
+
+    data class DelbaInfo(
+        val isInitiator: Boolean,
+        val tid: Int,
+        val reasonCode: Int,
+    )
+
     sealed interface SessionRxEvent {
         data class DeauthOrDisassoc(val reason: Int) : SessionRxEvent
         data class GroupM1(val eapol: Mt7601uWpa2Frames.ParsedEapolKey) : SessionRxEvent
@@ -933,6 +968,9 @@ object Mt7601uSessionFrames {
         data class DhcpReply(val reply: SessionDhcpReply) : SessionRxEvent
         data class IcmpEchoReply(val reply: IncomingIcmpEchoReply) : SessionRxEvent
         data class DnsResponse(val reply: DnsReplyMatch) : SessionRxEvent
+        data class AddbaRequest(val info: AddbaRequestInfo) : SessionRxEvent
+        data class AddbaResponse(val info: AddbaResponseInfo) : SessionRxEvent
+        data class Delba(val info: DelbaInfo) : SessionRxEvent
     }
 
     data class TunIpv4Candidate(
@@ -1225,6 +1263,18 @@ object Mt7601uSessionFrames {
                             0
                         }
                         events += SessionRxEvent.DeauthOrDisassoc(reason)
+                    } else if (fType == Mt7601uWpa2Frames.IEEE80211_FTYPE_MGMT &&
+                        isToUs &&
+                        (isFromApTa || bytesEqual(buffer, mpduOffset + 16, apBssid)) &&
+                        fSubtype == IEEE80211_STYPE_ACTION
+                    ) {
+                        val hdrLen = 24 + if ((fc and 0x8000) != 0) 4 else 0
+                        val padBytes = if (hasL2Pad) 2 else 0
+                        val bodyOffset = mpduOffset + hdrLen + padBytes
+                        val bodyLen = trueLen - hdrLen
+                        parseBlockAckActionBody(buffer, bodyOffset, minOf(bodyLen, mpduAvail - hdrLen - padBytes))?.let {
+                            events += it
+                        }
                     } else if (fType == Mt7601uWpa2Frames.IEEE80211_FTYPE_MGMT &&
                         fSubtype == 8 &&
                         (isFromApTa || bytesEqual(buffer, mpduOffset + 16, apBssid))
@@ -2278,5 +2328,155 @@ object Mt7601uSessionFrames {
         }
         return "$tag $protoLabel len=$ipTotalLen ip=0x%04x/0x%04x $l4Summary rx=0x%08x fce=0x%08x | ipHdr=[${ipHdrHex.toString().trim()}] l4Hdr=[${l4Hex.toString().trim()}]"
             .format(verify.pktIpCsum, verify.calcIpCsum, rxInfo, fceInfo)
+    }
+
+    /**
+     * Builds an IEEE 802.11 Block Ack ADDBA Request Management Action MPDU (33 bytes).
+     */
+    fun buildAddbaRequestMpdu(
+        apBssid: ByteArray,
+        chipMac: ByteArray,
+        dialogToken: Int = 1,
+        tid: Int = 0,
+        bufSize: Int = 16,
+        amsduSupported: Boolean = true,
+        startSeqNum: Int = 0,
+    ): ByteArray {
+        require(apBssid.size == 6 && chipMac.size == 6) { "MAC must be 6 bytes" }
+        val mpdu = ByteArray(24 + 9)
+        writeLe16(mpdu, 0, 0x00D0) // Mgmt Action
+        writeLe16(mpdu, 2, 0x0000)
+        apBssid.copyInto(mpdu, 4)
+        chipMac.copyInto(mpdu, 10)
+        apBssid.copyInto(mpdu, 16)
+        writeLe16(mpdu, 22, 0x0000)
+        mpdu[24] = WLAN_CATEGORY_BACK.toByte()
+        mpdu[25] = WLAN_ACTION_ADDBA_REQ.toByte()
+        mpdu[26] = (dialogToken and 0xFF).toByte()
+        val paramSet = (if (amsduSupported) 1 else 0) or
+            (1 shl 1) or // Immediate BA policy
+            ((tid and 0x0F) shl 2) or
+            ((bufSize.coerceIn(1, 64) and 0x3FF) shl 6)
+        writeLe16(mpdu, 27, paramSet)
+        writeLe16(mpdu, 29, 0x0000) // timeout = 0
+        writeLe16(mpdu, 31, (startSeqNum and 0x0FFF) shl 4)
+        return mpdu
+    }
+
+    /**
+     * Builds an IEEE 802.11 Block Ack ADDBA Response Management Action MPDU (33 bytes).
+     */
+    fun buildAddbaResponseMpdu(
+        apBssid: ByteArray,
+        chipMac: ByteArray,
+        dialogToken: Int,
+        statusCode: Int,
+        tid: Int,
+        bufSize: Int,
+        amsduSupported: Boolean = true,
+    ): ByteArray {
+        require(apBssid.size == 6 && chipMac.size == 6) { "MAC must be 6 bytes" }
+        val mpdu = ByteArray(24 + 9)
+        writeLe16(mpdu, 0, 0x00D0) // Mgmt Action
+        writeLe16(mpdu, 2, 0x0000)
+        apBssid.copyInto(mpdu, 4)
+        chipMac.copyInto(mpdu, 10)
+        apBssid.copyInto(mpdu, 16)
+        writeLe16(mpdu, 22, 0x0000)
+        mpdu[24] = WLAN_CATEGORY_BACK.toByte()
+        mpdu[25] = WLAN_ACTION_ADDBA_RESP.toByte()
+        mpdu[26] = (dialogToken and 0xFF).toByte()
+        writeLe16(mpdu, 27, statusCode and 0xFFFF)
+        val paramSet = (if (amsduSupported) 1 else 0) or
+            (1 shl 1) or // Immediate BA policy
+            ((tid and 0x0F) shl 2) or
+            ((bufSize.coerceIn(0, 64) and 0x3FF) shl 6)
+        writeLe16(mpdu, 29, paramSet)
+        writeLe16(mpdu, 31, 0x0000) // timeout = 0
+        return mpdu
+    }
+
+    /**
+     * Builds an IEEE 802.11 Block Ack DELBA Management Action MPDU (30 bytes).
+     */
+    fun buildDelbaMpdu(
+        apBssid: ByteArray,
+        chipMac: ByteArray,
+        isInitiator: Boolean = true,
+        tid: Int = 0,
+        reasonCode: Int = 37,
+    ): ByteArray {
+        require(apBssid.size == 6 && chipMac.size == 6) { "MAC must be 6 bytes" }
+        val mpdu = ByteArray(24 + 6)
+        writeLe16(mpdu, 0, 0x00D0) // Mgmt Action
+        writeLe16(mpdu, 2, 0x0000)
+        apBssid.copyInto(mpdu, 4)
+        chipMac.copyInto(mpdu, 10)
+        apBssid.copyInto(mpdu, 16)
+        writeLe16(mpdu, 22, 0x0000)
+        mpdu[24] = WLAN_CATEGORY_BACK.toByte()
+        mpdu[25] = WLAN_ACTION_DELBA.toByte()
+        val delbaParam = ((if (isInitiator) 1 else 0) shl 11) or ((tid and 0x0F) shl 12)
+        writeLe16(mpdu, 26, delbaParam)
+        writeLe16(mpdu, 28, reasonCode and 0xFFFF)
+        return mpdu
+    }
+
+    fun parseBlockAckActionBody(buffer: ByteArray, bodyOffset: Int, bodyLen: Int): SessionRxEvent? {
+        if (bodyLen < 6 || bodyOffset < 0 || bodyOffset + bodyLen > buffer.size) return null
+        val category = buffer[bodyOffset].toInt() and 0xFF
+        if (category != WLAN_CATEGORY_BACK) return null
+        val action = buffer[bodyOffset + 1].toInt() and 0xFF
+        return when (action) {
+            WLAN_ACTION_ADDBA_REQ -> {
+                if (bodyLen < 9) return null
+                val dialogToken = buffer[bodyOffset + 2].toInt() and 0xFF
+                val capab = Mt7601uProtocol.decodeLe16(buffer, bodyOffset + 3)
+                val timeout = Mt7601uProtocol.decodeLe16(buffer, bodyOffset + 5)
+                val ssnRaw = Mt7601uProtocol.decodeLe16(buffer, bodyOffset + 7)
+                SessionRxEvent.AddbaRequest(
+                    AddbaRequestInfo(
+                        dialogToken = dialogToken,
+                        tid = (capab ushr 2) and 0x0F,
+                        amsduSupported = (capab and 0x01) != 0,
+                        immediatePolicy = (capab and 0x02) != 0,
+                        bufSize = (capab ushr 6) and 0x03FF,
+                        timeout = timeout,
+                        startSeqNum = (ssnRaw ushr 4) and 0x0FFF,
+                    ),
+                )
+            }
+            WLAN_ACTION_ADDBA_RESP -> {
+                if (bodyLen < 9) return null
+                val dialogToken = buffer[bodyOffset + 2].toInt() and 0xFF
+                val statusCode = Mt7601uProtocol.decodeLe16(buffer, bodyOffset + 3)
+                val capab = Mt7601uProtocol.decodeLe16(buffer, bodyOffset + 5)
+                val timeout = Mt7601uProtocol.decodeLe16(buffer, bodyOffset + 7)
+                SessionRxEvent.AddbaResponse(
+                    AddbaResponseInfo(
+                        dialogToken = dialogToken,
+                        statusCode = statusCode,
+                        tid = (capab ushr 2) and 0x0F,
+                        amsduSupported = (capab and 0x01) != 0,
+                        immediatePolicy = (capab and 0x02) != 0,
+                        bufSize = (capab ushr 6) and 0x03FF,
+                        timeout = timeout,
+                    ),
+                )
+            }
+            WLAN_ACTION_DELBA -> {
+                if (bodyLen < 6) return null
+                val params = Mt7601uProtocol.decodeLe16(buffer, bodyOffset + 2)
+                val reason = Mt7601uProtocol.decodeLe16(buffer, bodyOffset + 4)
+                SessionRxEvent.Delba(
+                    DelbaInfo(
+                        isInitiator = (params and (1 shl 11)) != 0,
+                        tid = (params ushr 12) and 0x0F,
+                        reasonCode = reason,
+                    ),
+                )
+            }
+            else -> null
+        }
     }
 }

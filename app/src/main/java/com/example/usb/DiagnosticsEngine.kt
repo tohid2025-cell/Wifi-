@@ -323,10 +323,12 @@ object DiagnosticsAnalyzer {
         val fallbackText = session.rateFallbackReason ?: telemetry.rateFallbackReason
         val htEnabledText = (session.htRatesEnabledRuntime ?: settings.htRatesEnabled).toString()
         val perRateText = session.perRateTxStats?.takeIf { it.isNotBlank() && it != "none" } ?: telemetry.perRateTxStats
+        val ampduText = "tx=${if (telemetry.ampduTxActive) "active(win=${telemetry.ampduTxWindow})" else "off"} | rx=${if (telemetry.ampduRxActive) "active" else "off"} | enabled=${settings.ampduAggregationEnabled}"
         sb.appendLine("Network: $ssid | Signal: $rssi | TX Rate: $txRate | Uptime: ${uptimeSec}s")
         sb.appendLine(
             "Tag 45 sent: $tag45Text | apHtSummary: $apHtText | assoc status: $assocText | rate_ctl: $rateCtlText | fallback reason: $fallbackText | htRatesEnabled: $htEnabledText",
         )
+        sb.appendLine("A-MPDU / Block Ack: $ampduText")
         sb.appendLine("Per-rate TX stats: $perRateText")
         sb.appendLine()
         sb.appendLine("5. Counters")
@@ -354,6 +356,9 @@ object DiagnosticsAnalyzer {
             "Sustained ${telemetry.sustainedWindowSec}s window: qDepthAvg=${formatDecimal(telemetry.sustainedQueueDepthAvg)} max=${telemetry.sustainedQueueDepthMax} | qDrops=${telemetry.sustainedTxQueueDrops} | ack/dnsDrops=${telemetry.sustainedTxCriticalDrops} | pkts/xfer=${formatDecimal(telemetry.sustainedTxPacketsPerTransferAvg)} | usbFail=${telemetry.sustainedUsbFailures}",
         )
         val txIpv6Drop = maxOf(telemetry.txDropIpv6, vpn.txDropIpv6)
+        sb.appendLine(
+            "Connection failures: DNS fail=${telemetry.dnsFailCount} | TCP reset/timeout=${telemetry.tcpResetOrTimeoutCount} | IPv6 rejected=${telemetry.ipv6RejectedCount}",
+        )
         sb.appendLine(
             "Web/MTU & RX details: txAckOrDnsDrops=${telemetry.txAckOrDnsDrops} | DNS tx/rx=${telemetry.txDnsPackets}/${telemetry.rxDnsPackets} | QUIC(443) tx/rx=${telemetry.txQuicUdp443}/${telemetry.rxQuicUdp443} | MSS clamped tx/rx=${telemetry.txMssClamped}/${telemetry.rxMssClamped} | IPv4 frags tx/rx=${telemetry.txIpv4Fragmented}/${telemetry.rxIpv4Fragments} | ICMP FragNeeded=${telemetry.txIcmpFragNeededSent} | TX IPv6 drops=$txIpv6Drop | RX csumErr=${telemetry.rxChecksumErrors} | RX csum (hwFlag/falsePos/swDrop)=${telemetry.rxChecksumHwFlagged}/${telemetry.rxChecksumHwFalsePositives}/${telemetry.rxChecksumSwCorruptDrops} | RX A-MSDU=${telemetry.rxAmsduDecoded}(${telemetry.rxAmsduSubframes} sub) | RX fragReasm=${telemetry.rxFragReassembled} fragDrops=${telemetry.rxFragDrops} dupDrops=${telemetry.rxDupDrops}",
         )
@@ -701,6 +706,7 @@ object DiagnosticsRunner {
         if (Mt7601uSessionController.isDataPathReady()) {
             val res = Mt7601uSessionController.runDiagnosticsDnsLookup(domain)
             if (res != null) {
+                if (!res.first) SpeedDebugController.recordDnsFailure(1)
                 return DiagnosticsDnsResult(
                     status = if (res.first) PingTargetStatus.PASS else PingTargetStatus.FAIL,
                     detail = res.second,
@@ -715,12 +721,14 @@ object DiagnosticsRunner {
                     detail = "$domain resolved (${addrs.size} address${if (addrs.size == 1) "" else "es"})",
                 )
             } else {
+                SpeedDebugController.recordDnsFailure(1)
                 DiagnosticsDnsResult(
                     status = PingTargetStatus.FAIL,
                     detail = "No DNS records returned for $domain",
                 )
             }
         }.getOrElse { e ->
+            SpeedDebugController.recordDnsFailure(1)
             DiagnosticsDnsResult(
                 status = PingTargetStatus.FAIL,
                 detail = e.message ?: e::class.java.simpleName,

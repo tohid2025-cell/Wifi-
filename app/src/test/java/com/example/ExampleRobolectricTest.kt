@@ -23,9 +23,9 @@ class ExampleRobolectricTest {
   }
 
   @Test
-  fun `app version is v1_36 and shown in first log line`() {
-    assertEquals("1.36", BuildConfig.VERSION_NAME)
-    assertEquals(37, BuildConfig.VERSION_CODE)
+  fun `app version is v1_37 and shown in first log line`() {
+    assertEquals("1.37", BuildConfig.VERSION_NAME)
+    assertEquals(38, BuildConfig.VERSION_CODE)
     assertEquals(true, com.example.usb.FirmwareLoaderKnownGood.DEFAULT_SKIP_VENDOR_RESET)
     assertEquals(4096, com.example.usb.FirmwareLoaderKnownGood.DEFAULT_CHUNK_PAYLOAD_BYTES)
 
@@ -35,6 +35,7 @@ class ExampleRobolectricTest {
     assertEquals(false, speedDefaults.vpnFastLoop)
     assertEquals(false, speedDefaults.mtu1500)
     assertEquals(true, speedDefaults.htRatesEnabled)
+    assertEquals(true, speedDefaults.ampduAggregationEnabled)
     assertEquals(true, speedDefaults.txAggregationEnabled)
     assertEquals("https://speed.cloudflare.com/__down?bytes=25000000", speedDefaults.speedTestTargetUrl)
     assertEquals(1400, speedDefaults.activeMtu)
@@ -42,7 +43,7 @@ class ExampleRobolectricTest {
     val app = ApplicationProvider.getApplicationContext<Application>()
     val viewModel = UsbSwitcherViewModel(app)
     val firstLog = viewModel.uiState.value.logs.firstOrNull()
-    assertTrue("First log entry must exist and include v1.36", firstLog != null && firstLog.title.contains("v1.36"))
+    assertTrue("First log entry must exist and include v1.37", firstLog != null && firstLog.title.contains("v1.37"))
 
     assertEquals(true, viewModel.uiState.value.firmwareState.skipVendorReset)
     assertEquals(4096, viewModel.uiState.value.firmwareState.chunkPayloadBytes)
@@ -60,9 +61,9 @@ class ExampleRobolectricTest {
     val lastLogs = viewModel.buildPlainTextLogs(lastN = 40)
     val fullLogs = viewModel.buildFullDetailedTextLogs()
     val summaryLogs = viewModel.buildCopySummaryLogs()
-    assertTrue(keyLogs.contains("v1.36"))
-    assertTrue(lastLogs.contains("v1.36"))
-    assertTrue(fullLogs.contains("v1.36"))
+    assertTrue(keyLogs.contains("v1.37"))
+    assertTrue(lastLogs.contains("v1.37"))
+    assertTrue(fullLogs.contains("v1.37"))
     assertTrue(!keyLogs.contains(secretPassphrase))
     assertTrue(!lastLogs.contains(secretPassphrase))
     assertTrue(!fullLogs.contains(secretPassphrase))

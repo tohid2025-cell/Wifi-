@@ -22,6 +22,7 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.LockSupport
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -161,7 +162,8 @@ class Mt7601uVpnService : VpnService() {
         const val ACTION_START_VPN = "com.example.usb.ACTION_START_MT7601U_VPN"
         const val ACTION_STOP_VPN = "com.example.usb.ACTION_STOP_MT7601U_VPN"
         const val VPN_HARD_CAP_MS = 600_000L // 10-minute hard cap
-        private const val TX_QUEUE_CAPACITY = 128
+        private const val TX_QUEUE_CAPACITY = 192
+        private const val RX_TO_TUN_QUEUE_CAPACITY = 384
         private const val CHANNEL_ID = "mt7601u_vpn_channel"
         private const val NOTIFICATION_ID = 1702
     }
@@ -195,7 +197,13 @@ class Mt7601uVpnService : VpnService() {
         isProtected = { item -> Mt7601uVpnPackets.isCriticalNonDroppableIpv4(item.buf, 0, item.len) },
         criticalOverflowSlack = 128,
     )
-    private val bufferPool = Mt7601uVpnPackets.PacketBufferPool(capacity = 256, bufferSize = 2048)
+    private val rxToTunQueue = Mt7601uVpnPackets.PrioritizedTxQueue<ByteArray>(
+        capacity = RX_TO_TUN_QUEUE_CAPACITY,
+        isProtected = { pkt -> Mt7601uVpnPackets.isCriticalNonDroppableIpv4(pkt) },
+        criticalOverflowSlack = 128,
+    )
+    private val connFailureTracker = Mt7601uVpnPackets.ConnectionFailureTracker()
+    private val bufferPool = Mt7601uVpnPackets.PacketBufferPool(capacity = 320, bufferSize = 2048)
     private val arpCache = Mt7601uVpnPackets.ArpResolutionCache()
     @Volatile
     private var activeMtu: Int = Mt7601uVpnPackets.TUN_MTU
@@ -233,6 +241,7 @@ class Mt7601uVpnService : VpnService() {
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var tunReaderThread: Thread? = null
     private var tunTxThread: Thread? = null
+    private var tunWriterThread: Thread? = null
 
     private var logFn: (LogLevel, String, String?) -> Unit = { _, _, _ -> }
     private var fullLogFn: (LogLevel, String, String?) -> Unit = { _, _, _ -> }
@@ -330,6 +339,7 @@ class Mt7601uVpnService : VpnService() {
                 activeMtu = SpeedDebugController.currentSettings().activeMtu
                 BlockedAppsStore.ensureInitialized(this@Mt7601uVpnService)
                 appTrafficMonitor?.reset()
+                connFailureTracker.clear()
 
                 val pfd = establishTunInterface(link)
                 if (pfd == null) {
@@ -353,6 +363,7 @@ class Mt7601uVpnService : VpnService() {
 
                 registerVpnNetworkObserver()
                 attachSessionBridgeListener()
+                startTunWriterThread()
                 startTunWorkerThreads(pfd)
 
                 val fastLoopOn = SpeedDebugController.currentSettings().vpnFastLoop
@@ -360,7 +371,7 @@ class Mt7601uVpnService : VpnService() {
                 emitBoth(
                     LogLevel.STEP,
                     "Step 17b: VPN TUN started (${tunAddress}/${tunPrefixLength}, MTU=$activeMtu, fastLoop=${if (fastLoopOn) "ON" else "OFF"}, $capLabel)",
-                    "IPv4-only route=0.0.0.0/0 | Privacy: counters-only logging",
+                    "IPv4 route=0.0.0.0/0 | IPv6 fail-fast ICMPv6 | Unmetered | Privacy: counters-only logging",
                 )
                 publishLiveSnapshot()
 
@@ -370,6 +381,7 @@ class Mt7601uVpnService : VpnService() {
                         requestStop("10-minute hard cap reached")
                         break
                     }
+                    recordConnFailureDelta(connFailureTracker.expireStale(now))
                     val sessionState = Mt7601uSessionController.snapshot.value.state
                     val dataReady = Mt7601uSessionController.isDataPathReady()
                     failClosed = !dataReady || sessionState != SessionConnectionState.CONNECTED
@@ -404,7 +416,9 @@ class Mt7601uVpnService : VpnService() {
                 }
 
                 arpCache.clear()
+                connFailureTracker.clear()
                 txQueue.clearAndCollect()
+                rxToTunQueue.clearAndCollect()
                 for (item in fastTxQueue.clearAndCollect()) {
                     bufferPool.release(item.buf)
                 }
@@ -439,24 +453,90 @@ class Mt7601uVpnService : VpnService() {
             .addRoute("0.0.0.0", 0)
             .setMtu(activeMtu)
             .setBlocking(true)
-            .setUnderlyingNetworks(null)
-
-        var addedDnsCount = 0
-        for (dns in link.dnsServers) {
-            val trimmed = dns.trim()
-            if (trimmed.isNotEmpty() && trimmed != "0.0.0.0" &&
-                Mt7601uWpa2CompleteFrames.parseIpv4Address(trimmed) != null
-            ) {
-                if (runCatching { builder.addDnsServer(trimmed) }.isSuccess) {
-                    addedDnsCount++
-                }
-            }
+            .setUnderlyingNetworks(emptyArray())
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            builder.setMetered(false)
         }
-        if (addedDnsCount == 0) {
-            runCatching { builder.addDnsServer("1.1.1.1") }
-            runCatching { builder.addDnsServer("8.8.8.8") }
+
+        val validDhcpDns = link.dnsServers
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it != "0.0.0.0" && Mt7601uWpa2CompleteFrames.parseIpv4Address(it) != null }
+            .distinct()
+        val publicDhcpDns = validDhcpDns.filter { !isPrivateIpv4String(it) }
+        val privateDhcpDns = validDhcpDns.filter { isPrivateIpv4String(it) }
+
+        val finalDns = linkedSetOf<String>()
+        finalDns.addAll(publicDhcpDns)
+        finalDns.add("1.1.1.1")
+        finalDns.add("8.8.8.8")
+        finalDns.addAll(privateDhcpDns)
+
+        for (dns in finalDns) {
+            runCatching { builder.addDnsServer(dns) }
         }
         return builder.establish()
+    }
+
+    private fun isPrivateIpv4String(ip: String): Boolean {
+        val b = Mt7601uWpa2CompleteFrames.parseIpv4Address(ip) ?: return false
+        val b0 = b[0].toInt() and 0xFF
+        val b1 = b[1].toInt() and 0xFF
+        return b0 == 10 ||
+            b0 == 127 ||
+            (b0 == 192 && b1 == 168) ||
+            (b0 == 172 && b1 in 16..31) ||
+            (b0 == 169 && b1 == 254)
+    }
+
+    private fun recordConnFailureDelta(delta: Mt7601uVpnPackets.ConnectionFailureTracker.Delta) {
+        if (delta.dnsFail > 0L) {
+            SpeedDebugController.recordDnsFailure(delta.dnsFail)
+        }
+        if (delta.tcpResetOrTimeout > 0L) {
+            SpeedDebugController.recordTcpResetOrTimeout(delta.tcpResetOrTimeout)
+        }
+    }
+
+    private fun startTunWriterThread() {
+        val writer = Thread({
+            val batch = ArrayList<ByteArray>(16)
+            while (!stopRequested.get()) {
+                val first = try {
+                    rxToTunQueue.poll(100L)
+                } catch (_: InterruptedException) {
+                    break
+                } ?: continue
+                batch.clear()
+                batch.add(first)
+                rxToTunQueue.drainUpTo(15, batch)
+                val out = tunOutStream ?: continue
+                val monitor = appTrafficMonitor
+                synchronized(tunWriteLock) {
+                    if (stopRequested.get()) return@synchronized
+                    for (i in 0 until batch.size) {
+                        if (stopRequested.get()) break
+                        val pkt = batch[i]
+                        try {
+                            val t0Ns = System.nanoTime()
+                            out.write(pkt)
+                            SpeedDebugController.recordVpnTunLatencyNs(System.nanoTime() - t0Ns)
+                            rxPackets.incrementAndGet()
+                            val rxLen = pkt.size.toLong()
+                            rxBytes.addAndGet(rxLen)
+                            monitor?.recordPreparedRxSuccess(rxLen)
+                        } catch (_: Exception) {
+                            if (!stopRequested.get()) {
+                                rxErrors.incrementAndGet()
+                            }
+                        }
+                    }
+                }
+            }
+        }, "mt7601u-tun-writer").apply {
+            isDaemon = true
+        }
+        tunWriterThread = writer
+        writer.start()
     }
 
     private fun injectLocalIcmpToTun(icmpPacket: ByteArray) {
@@ -497,26 +577,26 @@ class Mt7601uVpnService : VpnService() {
                             ipv4Fragments = if (meta.isFragment) 1L else 0L,
                         )
                     }
+                    recordConnFailureDelta(
+                        connFailureTracker.onRxIpv4(
+                            packet = rawIpv4Packet,
+                            offset = 0,
+                            len = rawIpv4Packet.size,
+                        ),
+                    )
                     val monitor = appTrafficMonitor
                     if (monitor != null && monitor.prepareRxAndCheckBlocked(rawIpv4Packet, rawIpv4Packet.size)) {
                         return
                     }
-                    val out = tunOutStream ?: return
-                    synchronized(tunWriteLock) {
-                        if (stopRequested.get()) return
-                        try {
-                            val t0Ns = System.nanoTime()
-                            out.write(rawIpv4Packet)
-                            SpeedDebugController.recordVpnTunLatencyNs(System.nanoTime() - t0Ns)
-                            rxPackets.incrementAndGet()
-                            val rxLen = rawIpv4Packet.size.toLong()
-                            rxBytes.addAndGet(rxLen)
-                            monitor?.recordPreparedRxSuccess(rxLen)
-                        } catch (_: Exception) {
-                            if (!stopRequested.get()) {
-                                rxErrors.incrementAndGet()
-                            }
-                        }
+                    val priority = Mt7601uVpnPackets.classifyIpv4PacketPriority(rawIpv4Packet, 0, rawIpv4Packet.size)
+                    val outcome = rxToTunQueue.offer(rawIpv4Packet, priority)
+                    if (outcome.evictedOldest) {
+                        SpeedDebugController.recordRxDropBreakdown(rxQueue = 1L)
+                        SpeedDebugController.recordDrops(1L)
+                    }
+                    if (!outcome.accepted) {
+                        SpeedDebugController.recordRxDropBreakdown(rxQueue = 1L)
+                        SpeedDebugController.recordDrops(1L)
                     }
                 }
 
@@ -603,8 +683,17 @@ class Mt7601uVpnService : VpnService() {
 
                 when (val inspection = Mt7601uVpnPackets.inspectTunPacket(buf, readLen)) {
                     is Mt7601uVpnPackets.TunPacketInspection.DropIpv6 -> {
+                        val icmpv6 = Mt7601uVpnPackets.buildIcmpv6DestUnreachablePacket(
+                            originalIpv6Packet = buf,
+                            offset = 0,
+                            len = readLen,
+                        )
+                        if (icmpv6 != null) {
+                            injectLocalIcmpToTun(icmpv6)
+                        }
                         txDropIpv6.incrementAndGet()
                         SpeedDebugController.recordTxIpv6Drop(1)
+                        SpeedDebugController.recordIpv6Rejected(1)
                     }
                     is Mt7601uVpnPackets.TunPacketInspection.DropNonIpv4,
                     is Mt7601uVpnPackets.TunPacketInspection.DropBadLength -> {
@@ -713,6 +802,7 @@ class Mt7601uVpnService : VpnService() {
                                 dstMac = res.macBytes,
                                 rawIpv4Packet = pkt,
                                 protectedBit = !link.isOpenNetwork,
+                                qosTid = if (link.useAmpduQos) 0 else null,
                             )
                             if (Mt7601uSessionController.transmitProtectedVpnMpdu(mpdu)) {
                                 txPackets.incrementAndGet()
@@ -767,8 +857,17 @@ class Mt7601uVpnService : VpnService() {
                 if (ipLen < 0) {
                     when (ipLen) {
                         Mt7601uVpnPackets.META_DROP_IPV6 -> {
+                            val icmpv6 = Mt7601uVpnPackets.buildIcmpv6DestUnreachablePacket(
+                                originalIpv6Packet = readBuf,
+                                offset = 0,
+                                len = readLen,
+                            )
+                            if (icmpv6 != null) {
+                                injectLocalIcmpToTun(icmpv6)
+                            }
                             txDropIpv6.incrementAndGet()
                             SpeedDebugController.recordTxIpv6Drop(1)
+                            SpeedDebugController.recordIpv6Rejected(1)
                         }
                         else -> {
                             txDropOther.incrementAndGet()
@@ -880,6 +979,7 @@ class Mt7601uVpnService : VpnService() {
                                     rawIpv4Packet = item.buf,
                                     packetLen = item.len,
                                     protectedBit = !link.isOpenNetwork,
+                                    qosTid = if (link.useAmpduQos) 0 else null,
                                 )
                                 if (Mt7601uSessionController.transmitProtectedVpnMpdu(mpdu)) {
                                     txPackets.incrementAndGet()
@@ -965,11 +1065,27 @@ class Mt7601uVpnService : VpnService() {
                 mssClamped = mssClamped,
             )
         }
+        recordConnFailureDelta(
+            connFailureTracker.onTxIpv4(
+                packet = rawPacket,
+                offset = 0,
+                len = rawPacket.size,
+                nowMs = System.currentTimeMillis(),
+            ),
+        )
         enqueueIntoTxQueue(rawPacket)
     }
 
     private fun enqueueIntoTxQueue(pkt: ByteArray) {
         val priority = Mt7601uVpnPackets.classifyIpv4PacketPriority(pkt)
+        if (priority == Mt7601uVpnPackets.TxPacketPriority.NORMAL) {
+            var retries = 0
+            val threshold = (TX_QUEUE_CAPACITY * 3) / 4
+            while (txQueue.size() >= threshold && retries < 2 && !stopRequested.get()) {
+                LockSupport.parkNanos(750_000L)
+                retries++
+            }
+        }
         val outcome = txQueue.offer(pkt, priority)
         SpeedDebugController.recordQueueDepth(outcome.newDepth)
         if (outcome.evictedOldest) {
@@ -1045,6 +1161,14 @@ class Mt7601uVpnService : VpnService() {
                 mssClamped = mssClamped,
             )
         }
+        recordConnFailureDelta(
+            connFailureTracker.onTxIpv4(
+                packet = srcBuf,
+                offset = 0,
+                len = ipLen,
+                nowMs = System.currentTimeMillis(),
+            ),
+        )
         val pooled = bufferPool.acquire(ipLen)
         System.arraycopy(srcBuf, 0, pooled, 0, ipLen)
         enqueueIntoFastTxQueue(pooled, ipLen)
@@ -1052,6 +1176,14 @@ class Mt7601uVpnService : VpnService() {
 
     private fun enqueueIntoFastTxQueue(pooled: ByteArray, len: Int) {
         val priority = Mt7601uVpnPackets.classifyIpv4PacketPriority(pooled, 0, len)
+        if (priority == Mt7601uVpnPackets.TxPacketPriority.NORMAL) {
+            var retries = 0
+            val threshold = (TX_QUEUE_CAPACITY * 3) / 4
+            while (fastTxQueue.size() >= threshold && retries < 2 && !stopRequested.get()) {
+                LockSupport.parkNanos(750_000L)
+                retries++
+            }
+        }
         val outcome = fastTxQueue.offer(PooledTunPacket(pooled, len), priority)
         SpeedDebugController.recordQueueDepth(outcome.newDepth)
         if (outcome.evictedOldest) {
@@ -1083,10 +1215,13 @@ class Mt7601uVpnService : VpnService() {
         }
         tunReaderThread?.interrupt()
         tunTxThread?.interrupt()
+        tunWriterThread?.interrupt()
         runCatching { tunReaderThread?.join(500L) }
         runCatching { tunTxThread?.join(500L) }
+        runCatching { tunWriterThread?.join(500L) }
         tunReaderThread = null
         tunTxThread = null
+        tunWriterThread = null
         return pfd == null || closedOk
     }
 

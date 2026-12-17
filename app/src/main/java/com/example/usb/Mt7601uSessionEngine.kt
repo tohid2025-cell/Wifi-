@@ -68,12 +68,12 @@ class Mt7601uSessionEngine(
         const val BEACON_LOSS_TIMEOUT_MS = 10_000L
         const val NO_RX_TIMEOUT_MS = 10_000L
         const val RX_BULK_TIMEOUT_MS = 250
-        const val TX_QUEUE_CAPACITY = 128
+        const val TX_QUEUE_CAPACITY = 192
         const val TX_URGENT_QUEUE_CAPACITY = 256
         const val TX_URB_IN_FLIGHT_COUNT = 4
         const val TX_VO_URB_IN_FLIGHT_COUNT = 2
-        const val TX_URB_BUFFER_BYTES = 4096
-        const val TX_VO_URB_BUFFER_BYTES = 2048
+        const val TX_URB_BUFFER_BYTES = 16384
+        const val TX_VO_URB_BUFFER_BYTES = 4096
         const val PING_COUNT_17A = 10
         const val PING_PAYLOAD_BYTES_17A = 1000
         const val PING_WAIT_MS = 1200L
@@ -110,6 +110,7 @@ class Mt7601uSessionEngine(
         val chipMacBytes: ByteArray,
         val connected: Boolean,
         val isOpenNetwork: Boolean = false,
+        val useAmpduQos: Boolean = false,
     )
 
     data class VpnSessionTelemetry(
@@ -159,6 +160,7 @@ class Mt7601uSessionEngine(
         var wcid126Attr: Int? = null,
         var skeyMode0: Int? = null,
         var agcSave: Int? = null,
+        var maxLenCfg: Int? = null,
     )
 
     private val trimmedSsid = targetSsid.trim()
@@ -212,6 +214,17 @@ class Mt7601uSessionEngine(
     private var assocStatusText: String? = null
     @Volatile
     private var htRatesEnabledRuntime: Boolean? = null
+    @Volatile
+    private var ampduTxActive = false
+    @Volatile
+    private var ampduTxWindow = 0
+    @Volatile
+    private var ampduRxActive = false
+    @Volatile
+    private var wcid1BaMask = 0
+    @Volatile
+    private var addbaReqSent = false
+    private val addbaDialogCounter = AtomicInteger(1)
     private val installedGtkKeyIds = linkedSetOf<Int>()
     @Volatile
     private var currentPtk: Wpa2Ptk? = null
@@ -454,6 +467,9 @@ class Mt7601uSessionEngine(
             chipMacBytes = txPowerCfg.chipMac.copyOf(),
             connected = isDataPathReady(),
             isOpenNetwork = isOpenSession,
+            useAmpduQos = ampduTxActive &&
+                SpeedDebugController.currentSettings().ampduAggregationEnabled &&
+                rateController.isUsingHt(),
         )
     }
 
@@ -470,18 +486,42 @@ class Mt7601uSessionEngine(
         sessionUptimeSec = computeUptimeSeconds(),
     )
 
+    private fun buildTxPacketParams(mpdu: ByteArray): Triple<Int, Int, Int> {
+        val isQosData = mpdu.size >= 26 && (mpdu[0].toInt() and 0x8C) == 0x88
+        val hdrLen = if (isQosData) 26 else 24
+        val ampduOn = isQosData &&
+            ampduTxActive &&
+            SpeedDebugController.currentSettings().ampduAggregationEnabled &&
+            rateController.isUsingHt()
+        val flags = if (ampduOn) {
+            Mt7601uSessionFrames.MT_TXWI_FLAGS_AMPDU or
+                (4 shl Mt7601uSessionFrames.MT_TXWI_FLAGS_MPDU_DENSITY_SHIFT)
+        } else {
+            0
+        }
+        val baWin = if (ampduOn) ampduTxWindow.coerceIn(1, 32) else 0
+        val ackCtl = Mt7601uActiveScanner.MT_TXWI_ACK_CTL_REQ or
+            Mt7601uActiveScanner.MT_TXWI_ACK_CTL_NSEQ or
+            ((baWin shl Mt7601uSessionFrames.MT_TXWI_ACK_CTL_BA_WINDOW_SHIFT) and 0x00FC)
+        return Triple(hdrLen, ackCtl, flags)
+    }
+
     fun transmitProtectedVpnMpdu(mpdu: ByteArray): Boolean {
         if (!isDataPathReady()) return false
         val priority = Mt7601uVpnPackets.classifyProtectedMpduPriority(mpdu)
         val rc = rateController.currentRateCtl()
         val pid = rateController.currentPktId()
         lastTxRateCtl.set(rc)
+        val (hdrLen, ackCtl, flags) = buildTxPacketParams(mpdu)
         val pkt = Mt7601uWpa2CompleteFrames.buildProtectedTxPacketWithAck(
             mpdu = mpdu,
+            hdrLen = hdrLen,
             wcid = Mt7601uWpa2Connector.STA_WCID,
             pktId = pid,
             rateCtl = rc,
+            ackCtl = ackCtl,
             wiv = isOpenSession,
+            flags = flags,
         )
         return enqueueDataTxPacket(pkt = pkt, priority = priority, ackDeferred = null)
     }
@@ -778,6 +818,7 @@ class Mt7601uSessionEngine(
         savedRegs.wcid126Attr = readReg(conn, Mt7601uWpa2Connector.wcidAttrAddr(Mt7601uWpa2Connector.GROUP_WCID_0))
         savedRegs.skeyMode0 = readReg(conn, Mt7601uWpa2Connector.skeyModeAddr(Mt7601uWpa2Connector.VIF_IDX_0))
         savedRegs.agcSave = readBbpSerial(conn, 66)
+        savedRegs.maxLenCfg = readReg(conn, Mt7601uMacInitializer.MT_MAX_LEN_CFG)
     }
 
     private suspend fun runSessionLifecycleLoop() {
@@ -874,6 +915,7 @@ class Mt7601uSessionEngine(
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val workerJob = scope.launch { processRxAsyncEvents() }
         try {
+            sendAddbaRequestIfNeeded()
             if (!initialProbesRan) {
                 initialProbesRan = true
                 runInitialValidationProbes()
@@ -951,9 +993,119 @@ class Mt7601uSessionEngine(
                     runCatching { handleIncomingArpRequest(ev.req) }
                         .onFailure { emitBoth(LogLevel.WARN, "ARP reply TX error: ${it.message}", null) }
                 }
+                is Mt7601uSessionFrames.SessionRxEvent.AddbaRequest -> {
+                    runCatching { handleIncomingAddbaRequest(ev.info) }
+                        .onFailure { fullLog(LogLevel.WARN, "ADDBA Req handle error: ${it.message}", null) }
+                }
+                is Mt7601uSessionFrames.SessionRxEvent.AddbaResponse -> {
+                    runCatching { handleIncomingAddbaResponse(ev.info) }
+                        .onFailure { fullLog(LogLevel.WARN, "ADDBA Resp handle error: ${it.message}", null) }
+                }
+                is Mt7601uSessionFrames.SessionRxEvent.Delba -> {
+                    runCatching { handleIncomingDelba(ev.info) }
+                        .onFailure { fullLog(LogLevel.WARN, "DELBA handle error: ${it.message}", null) }
+                }
                 else -> Unit
             }
         }
+    }
+
+    private fun sendAddbaRequestIfNeeded() {
+        val ap = currentAp ?: return
+        val s = SpeedDebugController.currentSettings()
+        if (addbaReqSent || !s.ampduAggregationEnabled || !s.htRatesEnabled || !ap.apSupportsHt || !rateController.isUsingHt()) {
+            return
+        }
+        addbaReqSent = true
+        val dialog = addbaDialogCounter.getAndIncrement() and 0xFF
+        val mpdu = Mt7601uSessionFrames.buildAddbaRequestMpdu(
+            apBssid = ap.bssidBytes,
+            chipMac = txPowerCfg.chipMac,
+            dialogToken = dialog,
+            tid = 0,
+            bufSize = 16,
+            amsduSupported = true,
+            startSeqNum = 0,
+        )
+        val pkt = Mt7601uMgmtFrames.buildTxPacketWithAck(
+            mpdu = mpdu,
+            wcid = Mt7601uWpa2Connector.STA_WCID,
+            pktId = nextPktId(),
+        )
+        if (sendBulkTxAndUpdateRate(pkt, priority = Mt7601uVpnPackets.TxPacketPriority.SMALL_CONTROL)) {
+            fullLog(LogLevel.INFO, "Step 17a: Sent ADDBA Request (TID=0, win=16)", null)
+        }
+    }
+
+    private fun handleIncomingAddbaRequest(info: Mt7601uSessionFrames.AddbaRequestInfo) {
+        val ap = currentAp ?: return
+        val s = SpeedDebugController.currentSettings()
+        val accept = s.ampduAggregationEnabled && rateController.isUsingHt() && info.tid in 0..7
+        if (accept) {
+            val newMask = wcid1BaMask or (1 shl (16 + info.tid))
+            synchronized(ctrlLock) {
+                val baseDw1 = Mt7601uMgmtFrames.macBytesToBssidDw1(ap.bssidBytes) and 0xFFFF
+                writeReg32(stepConn, Mt7601uWpa2Authenticator.MT_WCID_1_ADDR_DW1, baseDw1 or newMask)
+            }
+            wcid1BaMask = newMask
+            ampduRxActive = true
+        }
+        val respMpdu = Mt7601uSessionFrames.buildAddbaResponseMpdu(
+            apBssid = ap.bssidBytes,
+            chipMac = txPowerCfg.chipMac,
+            dialogToken = info.dialogToken,
+            statusCode = if (accept) 0 else 37,
+            tid = info.tid,
+            bufSize = if (accept) info.bufSize.coerceIn(1, 64) else 0,
+            amsduSupported = info.amsduSupported,
+        )
+        val pkt = Mt7601uMgmtFrames.buildTxPacketWithAck(
+            mpdu = respMpdu,
+            wcid = Mt7601uWpa2Connector.STA_WCID,
+            pktId = nextPktId(),
+        )
+        sendBulkTxAndUpdateRate(pkt, priority = Mt7601uVpnPackets.TxPacketPriority.SMALL_CONTROL)
+        SpeedDebugController.updateAmpduStatus(ampduTxActive, ampduTxWindow, ampduRxActive)
+        fullLog(
+            LogLevel.INFO,
+            "Step 17a: AP ADDBA Req TID=${info.tid} buf=${info.bufSize} -> ${if (accept) "ACCEPTED" else "DECLINED"}",
+            null,
+        )
+    }
+
+    private fun handleIncomingAddbaResponse(info: Mt7601uSessionFrames.AddbaResponseInfo) {
+        if (info.tid != 0) return
+        val s = SpeedDebugController.currentSettings()
+        if (info.statusCode == 0 && s.ampduAggregationEnabled && rateController.isUsingHt()) {
+            ampduTxActive = true
+            ampduTxWindow = info.bufSize.coerceIn(1, 32)
+            fullLog(LogLevel.SUCCESS, "Step 17a: TX A-MPDU Block Ack active (TID=0, win=$ampduTxWindow)", null)
+        } else {
+            ampduTxActive = false
+            ampduTxWindow = 0
+            fullLog(LogLevel.INFO, "Step 17a: AP ADDBA Resp status=${info.statusCode} (A-MPDU TX off)", null)
+        }
+        SpeedDebugController.updateAmpduStatus(ampduTxActive, ampduTxWindow, ampduRxActive)
+    }
+
+    private fun handleIncomingDelba(info: Mt7601uSessionFrames.DelbaInfo) {
+        val ap = currentAp ?: return
+        if (info.isInitiator) {
+            if (info.tid in 0..7) {
+                val newMask = wcid1BaMask and (1 shl (16 + info.tid)).inv()
+                synchronized(ctrlLock) {
+                    val baseDw1 = Mt7601uMgmtFrames.macBytesToBssidDw1(ap.bssidBytes) and 0xFFFF
+                    writeReg32(stepConn, Mt7601uWpa2Authenticator.MT_WCID_1_ADDR_DW1, baseDw1 or newMask)
+                }
+                wcid1BaMask = newMask
+                ampduRxActive = newMask != 0
+            }
+        } else if (info.tid == 0) {
+            ampduTxActive = false
+            ampduTxWindow = 0
+        }
+        SpeedDebugController.updateAmpduStatus(ampduTxActive, ampduTxWindow, ampduRxActive)
+        fullLog(LogLevel.INFO, "Step 17a: DELBA TID=${info.tid} init=${info.isInitiator} reason=${info.reasonCode}", null)
     }
 
     private suspend fun runInitialValidationProbes() {
@@ -1356,12 +1508,16 @@ class Mt7601uSessionEngine(
         val rc = rateController.currentRateCtl()
         val pid = rateController.currentPktId()
         lastTxRateCtl.set(rc)
+        val (hdrLen, ackCtl, flags) = buildTxPacketParams(mpdu)
         val pkt = Mt7601uWpa2CompleteFrames.buildProtectedTxPacketWithAck(
             mpdu = mpdu,
+            hdrLen = hdrLen,
             wcid = Mt7601uWpa2Connector.STA_WCID,
             pktId = pid,
             rateCtl = rc,
+            ackCtl = ackCtl,
             wiv = isOpenSession,
+            flags = flags,
         )
         return sendBulkTxAndUpdateRate(pkt, priority = priority)
     }
@@ -1377,9 +1533,11 @@ class Mt7601uSessionEngine(
             stage == "GTK_UNWRAP"
 
     private fun isPacketDnsOrControl(pkt: ByteArray): Boolean {
-        // TXINFO(4) + TXWI(20) + 802.11 hdr(24) + LLC/SNAP(8) = 56 bytes before IPv4 payload
+        // TXINFO(4) + TXWI(20) + 802.11 hdr(24, or 26+2=28 for QoS) + LLC/SNAP(8) + IPv4(20)
         if (pkt.size < 56) return true
-        val llcOff = 24 + 24
+        val isQosData = (pkt[24].toInt() and 0x8C) == 0x88
+        val llcOff = 24 + (if (isQosData) 28 else 24)
+        if (pkt.size < llcOff + 8) return true
         val etherType = ((pkt[llcOff + 6].toInt() and 0xFF) shl 8) or (pkt[llcOff + 7].toInt() and 0xFF)
         if (etherType == 0x0806 || etherType == 0x888E) return true
         if (etherType == 0x0800) {
@@ -1501,10 +1659,13 @@ class Mt7601uSessionEngine(
 
                     val aggEnabled = SpeedDebugController.currentSettings().txAggregationEnabled
                     if (aggEnabled) {
+                        if (dataTxQueue.size() == 0 && inFlightTxUrbs.get() > 0 && dataTxRunning && !disconnectRequested.get()) {
+                            LockSupport.parkNanos(350_000L)
+                        }
                         val firstSegBudget = TX_URB_BUFFER_BYTES - first.pkt.size
                         if (first.pkt.size >= 28 && (first.pkt.size and 0x03) == 0 && firstSegBudget > 0) {
                             dataTxQueue.drainWhileFits(
-                                maxAdditionalItems = 15,
+                                maxAdditionalItems = 23,
                                 remainingSegmentBudget = firstSegBudget,
                                 segmentSizeOf = { pktItem ->
                                     val sz = pktItem.pkt.size
@@ -2119,11 +2280,12 @@ class Mt7601uSessionEngine(
         val ap = currentAp ?: return
         val urbCount = 8
         val urbSize = rxBuffer.size
-        val freePool = ArrayBlockingQueue<ByteBuffer>(urbCount * 2)
-        repeat(urbCount * 2) {
+        val poolCapacity = 48
+        val freePool = ArrayBlockingQueue<ByteBuffer>(poolCapacity)
+        repeat(poolCapacity) {
             freePool.offer(ByteBuffer.wrap(ByteArray(urbSize)))
         }
-        val parseQueue = ArrayBlockingQueue<ParsedRxChunk>(urbCount * 2)
+        val parseQueue = ArrayBlockingQueue<ParsedRxChunk>(poolCapacity)
         activeRxFreePool = freePool
         activeRxParseQueue = parseQueue
 
@@ -2232,6 +2394,11 @@ class Mt7601uSessionEngine(
                         consumed += ev
                     }
                 }
+                is Mt7601uSessionFrames.SessionRxEvent.AddbaRequest,
+                is Mt7601uSessionFrames.SessionRxEvent.AddbaResponse,
+                is Mt7601uSessionFrames.SessionRxEvent.Delba -> {
+                    rxAsyncQueue.trySend(ev)
+                }
             }
         }
         return consumed
@@ -2272,7 +2439,8 @@ class Mt7601uSessionEngine(
     }
 
     private suspend fun discoverTargetAp(): Pair<Mt7601uWpa2Frames.Wpa2ApCandidate, ByteArray?> {
-        val dmaCfg = Mt7601uPassiveScanner.buildUsbDmaConfigValue(epRx.maxPacketSize)
+        val rxAggOn = SpeedDebugController.currentSettings().txAggregationEnabled
+        val dmaCfg = Mt7601uPassiveScanner.buildUsbDmaConfigValue(epRx.maxPacketSize, rxAggregationEnabled = rxAggOn)
         synchronized(ctrlLock) {
             writeReg32(stepConn, Mt7601uPassiveScanner.MT_USB_DMA_CFG, dmaCfg)
             writeReg32(stepConn, Mt7601uPassiveScanner.MT_USB_DMA_CFG, dmaCfg or Mt7601uPassiveScanner.MT_USB_DMA_CFG_UDMA_RX_WL_DROP)
@@ -2412,7 +2580,27 @@ class Mt7601uSessionEngine(
             txPowerCfg.ch0DynPwrCfg0,
         )
 
+        ampduTxActive = false
+        ampduTxWindow = 0
+        ampduRxActive = false
+        wcid1BaMask = 0
+        addbaReqSent = false
+        SpeedDebugController.updateAmpduStatus(false, 0, false)
+
         synchronized(ctrlLock) {
+            val settingsNow = SpeedDebugController.currentSettings()
+            val staDmaCfg = Mt7601uPassiveScanner.buildUsbDmaConfigValue(
+                inMaxPacket = epRx.maxPacketSize,
+                rxAggregationEnabled = settingsNow.txAggregationEnabled,
+            )
+            writeReg32(stepConn, Mt7601uPassiveScanner.MT_USB_DMA_CFG, staDmaCfg)
+            val maxLenVal = if (settingsNow.ampduAggregationEnabled && settingsNow.htRatesEnabled && targetAp.apSupportsHt) {
+                Mt7601uSessionFrames.MT_MAX_LEN_CFG_AMPDU_64K
+            } else {
+                savedRegs.maxLenCfg ?: 0x00003FFF
+            }
+            writeReg32(stepConn, Mt7601uMacInitializer.MT_MAX_LEN_CFG, maxLenVal)
+
             writeReg32(stepConn, Mt7601uWpa2Authenticator.MT_LEGACY_BASIC_RATE, targetAp.basicRatesMask)
             writeReg32(stepConn, Mt7601uWpa2Authenticator.MT_HT_FBK_CFG0, Mt7601uWpa2Authenticator.HT_FBK_CFG0_DEFAULT)
             writeReg32(stepConn, Mt7601uWpa2Authenticator.MT_HT_FBK_CFG1, Mt7601uWpa2Authenticator.HT_FBK_CFG1_DEFAULT)
@@ -2482,8 +2670,16 @@ class Mt7601uSessionEngine(
         var matchedAssoc: Mt7601uMgmtFrames.AssocResponseMatch? = null
         var htRejectedStatus: Int? = null
 
+        val ampduToggleRuntime = SpeedDebugController.currentSettings().ampduAggregationEnabled
+
         for (phaseAttempt in 0..1) {
-            val htIe = if (useHtThisAssoc) Mt7601uWpa2Frames.buildStaHtCapabilitiesIe20Mhz() else null
+            val htIe = if (useHtThisAssoc) {
+                Mt7601uWpa2Frames.buildStaHtCapabilitiesIe20Mhz(
+                    noAggregation = !ampduToggleRuntime,
+                )
+            } else {
+                null
+            }
             val assocMpdu = Mt7601uWpa2Frames.buildWpa2AssocRequestMpdu(
                 apBssid = targetAp.bssidBytes,
                 chipMac = txPowerCfg.chipMac,
@@ -2720,6 +2916,12 @@ class Mt7601uSessionEngine(
         isOpenSession = false
         ptkInstalled = false
         gtkInstalled = false
+        ampduTxActive = false
+        ampduTxWindow = 0
+        ampduRxActive = false
+        wcid1BaMask = 0
+        addbaReqSent = false
+        SpeedDebugController.updateAmpduStatus(false, 0, false)
         currentPtk?.let { p ->
             p.kck.fill(0); p.kek.fill(0); p.tk.fill(0); p.raw48.fill(0)
         }
@@ -2843,6 +3045,7 @@ class Mt7601uSessionEngine(
             put(Mt7601uActiveScanner.MT_TX_PWR_CFG_9, savedRegs.txPwrCfg9)
             put(Mt7601uWpa2Authenticator.MT_AUTO_RSP_CFG, savedRegs.autoRspCfg)
             put(Mt7601uPassiveScanner.MT_RX_FILTR_CFG, savedRegs.rxFilter)
+            put(Mt7601uMacInitializer.MT_MAX_LEN_CFG, savedRegs.maxLenCfg)
             savedRegs.agcSave?.let { agc -> runCatching { writeBbpSerial(stepConn, 66, agc) } }
         }
     }

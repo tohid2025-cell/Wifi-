@@ -268,37 +268,73 @@ fun DiagnosticsScreen(
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
                     ) {
-                        Row(
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 16.dp, vertical = 10.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Column(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .padding(end = 12.dp),
-                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text(
-                                    text = stringResource(R.string.toggle_tx_aggregation),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.Medium,
-                                )
-                                Text(
-                                    text = "Packs multiple TX frames into one USB bulk-out transfer (turn off if link stalls).",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = 12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.toggle_tx_aggregation),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                    Text(
+                                        text = "Packs multiple TX frames into one USB bulk-out transfer (turn off if link stalls).",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Switch(
+                                    checked = settings.txAggregationEnabled,
+                                    onCheckedChange = SpeedDebugController::setTxAggregationEnabled,
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("diagnostics_tx_aggregation_switch"),
                                 )
                             }
-                            Switch(
-                                checked = settings.txAggregationEnabled,
-                                onCheckedChange = SpeedDebugController::setTxAggregationEnabled,
-                                modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .testTag("diagnostics_tx_aggregation_switch"),
-                            )
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = 12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.toggle_ampdu_aggregation),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                    Text(
+                                        text = "Uses 802.11n Block Ack (A-MPDU) aggregation for higher HT throughput (reconnect to apply).",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Switch(
+                                    checked = settings.ampduAggregationEnabled,
+                                    onCheckedChange = SpeedDebugController::setAmpduAggregationEnabled,
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("diagnostics_ampdu_aggregation_switch"),
+                                )
+                            }
                         }
                     }
                 }
@@ -783,6 +819,10 @@ private fun DiagnosticsLinkInfoCard(
             KeyValueLine("rate_ctl", rateCtlText)
             KeyValueLine("Fallback reason", fallbackReasonText)
             KeyValueLine("htRatesEnabled", htEnabledRuntimeText)
+            KeyValueLine(
+                "A-MPDU / Block Ack",
+                "TX=${if (telemetry.ampduTxActive) "active(win=${telemetry.ampduTxWindow})" else "off"} / RX=${if (telemetry.ampduRxActive) "active" else "off"}",
+            )
             KeyValueLine("Per-rate TX stats", perRateText)
         }
     }
@@ -859,6 +899,9 @@ private fun DiagnosticsCountersCard(
             )
             val txIpv6Drops = maxOf(telemetry.txDropIpv6, vpn.txDropIpv6)
             KeyValueLine("  TX ACK/DNS drops", telemetry.txAckOrDnsDrops.toString())
+            KeyValueLine("  DNS fail", telemetry.dnsFailCount.toString())
+            KeyValueLine("  TCP reset / timeout", telemetry.tcpResetOrTimeoutCount.toString())
+            KeyValueLine("  IPv6 rejected (fail-fast)", telemetry.ipv6RejectedCount.toString())
             KeyValueLine("  DNS pkts (TX / RX)", "${telemetry.txDnsPackets} / ${telemetry.rxDnsPackets}")
             KeyValueLine("  QUIC UDP 443 (TX / RX)", "${telemetry.txQuicUdp443} / ${telemetry.rxQuicUdp443}")
             KeyValueLine("  TCP MSS clamped (TX / RX)", "${telemetry.txMssClamped} / ${telemetry.rxMssClamped}")

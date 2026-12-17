@@ -427,6 +427,12 @@ private fun OptimizationTogglesCard(settings: SpeedDebugSettings) {
                 testTag = "toggle_tx_aggregation",
             )
             ToggleOptionRow(
+                label = stringResource(R.string.toggle_ampdu_aggregation),
+                checked = settings.ampduAggregationEnabled,
+                onCheckedChange = SpeedDebugController::setAmpduAggregationEnabled,
+                testTag = "toggle_ampdu_aggregation",
+            )
+            ToggleOptionRow(
                 label = stringResource(R.string.toggle_parallel_rx_urbs),
                 checked = settings.parallelRxUrbs,
                 onCheckedChange = SpeedDebugController::setParallelRxUrbs,
