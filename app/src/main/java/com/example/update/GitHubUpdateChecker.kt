@@ -485,6 +485,57 @@ object GitHubRepoConfig {
 
 object ApkUpdateInstaller {
 
+    const val UPDATE_CACHE_DIR_NAME = "apk_updates"
+
+    fun updateCacheDir(context: Context): File = File(context.cacheDir, UPDATE_CACHE_DIR_NAME)
+
+    fun getUpdateCacheSizeBytes(context: Context): Long {
+        val dir = updateCacheDir(context)
+        if (!dir.exists() || !dir.isDirectory) return 0L
+        return dir.walkTopDown()
+            .filter { it.isFile }
+            .sumOf { it.length().coerceAtLeast(0L) }
+    }
+
+    /**
+     * Deletes any cached update APK files in cacheDir/apk_updates and returns bytes freed.
+     */
+    fun cleanupUpdateCache(context: Context): Long {
+        val dir = updateCacheDir(context)
+        if (!dir.exists() || !dir.isDirectory) return 0L
+        var freed = 0L
+        dir.listFiles()?.forEach { child ->
+            freed += deleteRecursivelyAndCount(child)
+        }
+        return freed
+    }
+
+    private fun deleteRecursivelyAndCount(target: File): Long {
+        var bytes = 0L
+        if (target.isDirectory) {
+            target.listFiles()?.forEach { child ->
+                bytes += deleteRecursivelyAndCount(child)
+            }
+            runCatching { target.delete() }
+        } else if (target.isFile) {
+            val len = target.length().coerceAtLeast(0L)
+            if (runCatching { target.delete() }.getOrDefault(false)) {
+                bytes += len
+            }
+        }
+        return bytes
+    }
+
+    fun formatCacheSizeBytes(bytes: Long): String {
+        val safe = bytes.coerceAtLeast(0L)
+        return when {
+            safe == 0L -> "0 B"
+            safe < 1024L -> "$safe B"
+            safe < 1024L * 1024L -> String.format(Locale.US, "%.1f KB", safe / 1024.0)
+            else -> String.format(Locale.US, "%.2f MB", safe / (1024.0 * 1024.0))
+        }
+    }
+
     suspend fun downloadApk(
         context: Context,
         downloadUrl: String,
@@ -492,7 +543,7 @@ object ApkUpdateInstaller {
         onProgressPercent: (Int) -> Unit,
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
-            val dir = File(context.cacheDir, "apk_updates").apply { mkdirs() }
+            val dir = updateCacheDir(context).apply { mkdirs() }
             dir.listFiles()?.forEach { old ->
                 if (old.isFile && old.name.endsWith(".apk")) {
                     old.delete()
@@ -676,4 +727,5 @@ data class UpdateUiState(
     val lastInstallerStatusCode: Int? = null,
     val lastInstallerStatusMessage: String? = null,
     val installFailureReport: FailureDiagnosticsReport? = null,
+    val updateCacheSizeBytes: Long = 0L,
 )

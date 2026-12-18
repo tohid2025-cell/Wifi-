@@ -40,7 +40,6 @@ import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.VpnLock
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material.icons.rounded.WifiFind
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
@@ -78,6 +77,7 @@ import androidx.core.content.ContextCompat
 import com.example.R
 import com.example.ui.theme.GlassCard
 import com.example.ui.theme.GlassCardFill
+import com.example.ui.theme.GlassDialog
 import com.example.ui.theme.GlassSurface
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.usb.QuickConnectStatus
@@ -775,86 +775,100 @@ private fun WifiPasswordPromptDialog(
 
     val canConnect = ssidInput.trim().isNotEmpty() && passInput.length in 8..63
 
-    AlertDialog(
+    GlassDialog(
         onDismissRequest = onDismiss,
-        containerColor = GlassCardFill.copy(alpha = 0.94f),
         modifier = Modifier.testTag("wifi_password_dialog"),
-        title = {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Lock,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                )
-                Text(
-                    text = if (isHidden) "Connect to Hidden Wi-Fi" else network.ssid,
-                )
-            }
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    text = if (isHidden) "Enter exact SSID & WPA2 passphrase" else "Ch ${network.channel} · ${network.rssiDbm} dBm · Secured",
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                if (isHidden) {
-                    OutlinedTextField(
-                        value = ssidInput,
-                        onValueChange = { ssidInput = it },
-                        singleLine = true,
-                        label = { Text(stringResource(R.string.label_target_ssid)) },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-                OutlinedTextField(
-                    value = passInput,
-                    onValueChange = { passInput = it },
-                    singleLine = true,
-                    label = { Text("Wi-Fi Password") },
-                    placeholder = { Text("8..63 characters") },
-                    visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.Password,
-                        autoCorrectEnabled = false,
-                    ),
-                    trailingIcon = {
-                        IconButton(
-                            onClick = { showPass = !showPass },
-                            modifier = Modifier.minimumInteractiveComponentSize(),
-                        ) {
-                            Icon(
-                                imageVector = if (showPass) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                contentDescription = if (showPass) "Hide password" else "Show password",
-                            )
-                        }
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("dialog_password_input"),
-                )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .minimumInteractiveComponentSize()
-                        .clickable { rememberChecked = !rememberChecked },
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Lock,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+            )
+            Text(
+                text = if (isHidden) "Connect to Hidden Wi-Fi" else network.ssid,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+        }
+
+        Text(
+            text = if (isHidden) "Enter exact SSID & WPA2 passphrase" else "Ch ${network.channel} · ${network.rssiDbm} dBm · Secured",
+            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+
+        if (isHidden) {
+            OutlinedTextField(
+                value = ssidInput,
+                onValueChange = { ssidInput = it },
+                singleLine = true,
+                label = { Text(stringResource(R.string.label_target_ssid)) },
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+
+        OutlinedTextField(
+            value = passInput,
+            onValueChange = { passInput = it },
+            singleLine = true,
+            label = { Text("Wi-Fi Password") },
+            placeholder = { Text("8..63 characters") },
+            visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(
+                keyboardType = KeyboardType.Password,
+                autoCorrectEnabled = false,
+            ),
+            trailingIcon = {
+                IconButton(
+                    onClick = { showPass = !showPass },
+                    modifier = Modifier.minimumInteractiveComponentSize(),
                 ) {
-                    Checkbox(
-                        checked = rememberChecked,
-                        onCheckedChange = { rememberChecked = it },
-                    )
-                    Text(
-                        text = stringResource(R.string.label_save_credentials),
-                        style = MaterialTheme.typography.labelMedium,
+                    Icon(
+                        imageVector = if (showPass) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                        contentDescription = if (showPass) "Hide password" else "Show password",
                     )
                 }
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("dialog_password_input"),
+        )
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .minimumInteractiveComponentSize()
+                .clickable { rememberChecked = !rememberChecked },
+        ) {
+            Checkbox(
+                checked = rememberChecked,
+                onCheckedChange = { rememberChecked = it },
+            )
+            Text(
+                text = stringResource(R.string.label_save_credentials),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.minimumInteractiveComponentSize(),
+            ) {
+                Text("Cancel")
             }
-        },
-        confirmButton = {
+            Spacer(Modifier.width(8.dp))
             Button(
                 onClick = { onConfirmConnect(ssidInput.trim(), passInput, rememberChecked) },
                 enabled = canConnect,
@@ -864,16 +878,8 @@ private fun WifiPasswordPromptDialog(
             ) {
                 Text(stringResource(R.string.action_quick_connect))
             }
-        },
-        dismissButton = {
-            TextButton(
-                onClick = onDismiss,
-                modifier = Modifier.minimumInteractiveComponentSize(),
-            ) {
-                Text("Cancel")
-            }
-        },
-    )
+        }
+    }
 }
 
 private data class Quad<A, B, C, D>(

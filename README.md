@@ -1,6 +1,6 @@
 # USB Switcher
 
-**Version:** 1.42 (`versionCode 43`)  
+**Version:** 1.43 (`versionCode 44`)  
 **Platform:** Android 7.0+ (`minSdk 24`, `targetSdk 36`) — No root required
 
 **USB Switcher** drives a MediaTek **MT7601U** USB Wi-Fi dongle directly from an unrooted Android device using Android's `UsbManager` host APIs, connects to Open or WPA2-PSK Wi-Fi networks in userspace, and routes phone internet traffic through an Android `VpnService` TUN interface.
@@ -28,7 +28,23 @@
 
 ---
 
-## Key Features (v1.42)
+## Key Features (v1.43)
+
+- **Layered iOS-Style Glass UI & Clean Tile Home Layout (`GlassTheme.kt`, `HomeAndStartupUi.kt`, `UsbSwitcherScreen.kt`, `Mt7601uQuickConnectCard.kt`):**
+  - Two-layer glassmorphism (`GlassCard` base + `GlassTopCard` elevated + `GlassDialog` frosted modals) with `RenderEffect` blur on Android 12+ and rich translucent fallback on Android 7–11.
+  - Streamlined **Home** layout: Top Dongle/Wi-Fi Status Hero card → compact live **"Dongle speed"** meter → grid of 8 app-style tiles (**Speed**, **Apps**, **Diagnostics**, **Update**, **Dongle Info**, **Settings**, **Driver Lab**, **Speed Debug**) that open dedicated full in-app pages with back navigation → Wi-Fi Quick Connect list.
+- **Dedicated Dongle Speed Page & History (`SpeedPage.kt`, `SpeedDebugConfig.kt`, `SpeedTestRunner.kt`):**
+  - Speed tests bind directly to `Mt7601uVpnController.currentVpnNetwork()` so measurements reflect only **Dongle speed** (never bypassing over phone Wi-Fi or mobile data), with real-time RX/TX readouts, Start/Stop controls, and persistent test **History** with Clear.
+- **Per-App VPN Split-Tunnel Control (`VpnAppRoutingStore.kt`, `Mt7601uVpnService.kt`, `Mt7601uAppsTab.kt`):**
+  - Toggle between **All apps** and **Selected apps only**, filter installed apps with real icons and search, and choose per app whether traffic routes through the dongle VPN or uses the phone's normal network (`addAllowedApplication` / `addDisallowedApplication`), with one-tap reconnect when VPN is active.
+- **Signal-Only Notification & Floating Signal Bubble (`BackgroundPersistencePrefs.kt`, `Mt7601uSessionService.kt`, `FloatingSignalBubbleManager.kt`):**
+  - Persistent foreground notification displays signal tier (`Very close`, `Good`, `Medium`, `Weak`) and bars alongside live RX/TX Mbps—never showing the Wi-Fi SSID.
+  - Optional draggable circular **Floating Signal Bubble** (green/yellow/red signal ring + dBm) with edge-snapping and guided overlay + MIUI/HyperOS pop-up permission controls in **Settings**.
+- **Detach Ranking, Auto-Scrolling Step Lists & APK Cache Cleanup:**
+  - `FailureDiagnosticsEngine` ranks `"Insufficient USB OTG power, loose connector, or faulty OTG cable"` (`usb_otg_power_cable`) `#1` when `"USB DETACHED"` or detach-linked `controlTransfer ret=-1` is seen; passive/active scan `MAC_SYS_CTRL` verify failures caused by USB detach become non-fatal warnings (`detachWarning`).
+  - Startup and scan/connect Matrix step lists auto-scroll to keep the active bottom step card unclipped; `ApkUpdateInstaller` cleans `cacheDir/apk_updates` on startup and after install/failure and shows cache size + **Clear** in **Settings**.
+
+### Preserved from v1.42 & Earlier
 
 - **Permanent Release Signing, Single-Repo Updater & PackageInstaller Session Flow:**
   - Configured permanent `app/release.keystore` + `keystore.properties` for release builds (`tohid2025-cell/Wifi-`) with a CI guardrail verifying the expected SHA-256 certificate fingerprint on every workflow run.
@@ -62,11 +78,11 @@
 ├── docs/DEVELOPMENT.md                     # Bring-up Steps 1–17 engineering notes
 ├── reference/linux-mt7601u/                # Upstream Linux mt7601u reference driver
 └── app/
-    ├── build.gradle.kts                    # App config (versionCode 43, versionName "1.42", release signing)
+    ├── build.gradle.kts                    # App config (versionCode 44, versionName "1.43", release signing)
     ├── release.keystore                    # Permanent RSA-2048 release keystore (alias "usbswitcher")
     ├── release.keystore.sha256             # Expected certificate SHA-256 verified in CI
     └── src/main/
-        ├── AndroidManifest.xml             # USB host, VPN, PackageInstaller status receiver
+        ├── AndroidManifest.xml             # USB host, VPN, overlay bubble, PackageInstaller receiver
         ├── assets/
         │   ├── mt7601u.bin                 # Bundled MT7601U firmware (45,412 B)
         │   └── LICENCE.ralink-a-mediatek-company-firmware
@@ -76,20 +92,21 @@
         └── java/com/example/
             ├── MainActivity.kt             # Edge-to-edge host activity & installer hooks
             ├── update/
-            │   ├── GitHubUpdateChecker.kt  # Wifi--only GitHub Releases checker & PackageInstaller session flow
+            │   ├── GitHubUpdateChecker.kt  # Wifi--only GitHub Releases checker, APK cache cleanup & installer
             │   ├── ApkInstallVerifier.kt   # Pre-install checks (size, SHA-256, cert, versionCode, storage) & error ranking
             │   └── ApkInstallStatusReceiver.kt # BroadcastReceiver for PackageInstaller session status callbacks
             ├── ui/
-            │   ├── theme/                  # Color.kt, Theme.kt, GlassTheme.kt
-            │   ├── HomeAndStartupUi.kt     # Matrix startup, bring-up overlay, Home hero & Speed card
-            │   ├── UsbSwitcherScreen.kt    # Home / Advanced shell, Step 1–17b cards, update dialog & logs
-            │   ├── Mt7601uQuickConnectCard.kt # Inline expandable Wi-Fi list & Hidden network modal
+            │   ├── theme/                  # Color.kt, Theme.kt, GlassTheme.kt (GlassCard, GlassTopCard, GlassDialog)
+            │   ├── HomeAndStartupUi.kt     # Auto-scrolling Matrix steps, Home hero, Dongle speed card & app tiles
+            │   ├── UsbSwitcherScreen.kt    # Home / Tile Full Pages / Advanced shell, Step 1–17b cards & logs
+            │   ├── SpeedPage.kt            # Dedicated Dongle speed test page, live meters, history & toggles
+            │   ├── Mt7601uQuickConnectCard.kt # Inline expandable Wi-Fi list & frosted Hidden network dialog
             │   ├── DiagnosticsScreen.kt    # Web Health HTTPS probe, speed, TCP breakdown & agg switches
             │   ├── DebugSpeedScreen.kt     # Glassmorphic TX/RX/A-MPDU/AAAA/QUIC toggles & speed test
             │   ├── DongleInfoScreen.kt     # USB descriptor, ChipDriverFramework Stage-1 probe & lookup cache
-            │   ├── Mt7601uAppsTab.kt       # Per-app traffic stats & VPN blocklist
-            │   └── SettingsScreen.kt       # Auto-update toggle, dismissible status line & persistence
-            └── usb/                        # MT7601U driver, ChipDriverFramework, FailureDiagnosticsEngine, VPN
+            │   ├── Mt7601uAppsTab.kt       # Per-app VPN split-tunnel controls & live traffic stats
+            │   └── SettingsScreen.kt       # Auto-update, floating signal bubble settings & APK cache clear
+            └── usb/                        # MT7601U driver, VpnAppRoutingStore, FloatingSignalBubbleManager, VPN
 ```
 
 ---
@@ -117,8 +134,8 @@ JAVA_TOOL_OPTIONS="-Drobolectric.offline=true -Drobolectric.dependency.dir=/home
 ## Known Issues & Physical Phone Test Checklist
 
 - **2.4 GHz 20 MHz only:** MT7601U hardware supports 2.4 GHz 802.11b/g/n channels 1–13 only (no 5 GHz).
-- **Physical OTG & Update Verification (v1.42):**
-  1. Uninstall any prior debug/re-signed build once, install **v1.42** signed with `FA:3E:80:DF:63:92:93:15:CF:44:82:D1:41:7E:5B:04:88:0E:66:31:19:1C:30:DB:DD:A3:C9:11:9B:15:55:34`, and confirm subsequent updates install in-app without `"App not installed"`.
-  2. Launch offline in airplane mode → verify **zero** error cards on **Home**, a compact dismissible line inside **Advanced → Settings**, and full filtered causes only on manual update checks.
-  3. Test an in-app install with `"Install unknown apps"` granted vs denied → verify permission cause only shows when `canRequestPackageInstalls()` is `false`, and verify pre-install checks + `PackageInstaller` status ranking.
-  4. Connect over WPA2/VPN → verify MT7601U scan, connect, VPN routing, Web Health (`Google`, `YouTube`, `YouTube Search`), and Speed test remain unchanged.
+- **Physical OTG & Update Verification (v1.43):**
+  1. Verify Home displays two-layer frosted glass cards, the compact **Dongle speed** meter, and the 8 app tiles opening dedicated pages with back navigation.
+  2. Open **Speed** tile → run **Dongle speed** test while VPN is active and verify test history updates & persists.
+  3. Open **Apps** tile → switch between **All apps** / **Selected apps only**, toggle an app off VPN bypass, tap **Reconnect** if VPN is running, and confirm bypass traffic uses phone internet.
+  4. Enable **Floating signal bubble** in **Settings** (grant overlay permission), connect, and confirm both notification and bubble show signal strength only (never the SSID).

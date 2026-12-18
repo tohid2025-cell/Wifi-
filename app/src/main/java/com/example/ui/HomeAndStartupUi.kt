@@ -1,9 +1,7 @@
 package com.example.ui
 
-import android.content.Intent
 import android.graphics.Paint
 import android.graphics.Typeface
-import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
@@ -14,8 +12,10 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -26,28 +26,39 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.Apps
+import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.ArrowForwardIos
+import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Lan
-import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Sensors
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SignalWifi4Bar
 import androidx.compose.material.icons.rounded.Speed
-import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material.icons.rounded.Troubleshoot
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material.icons.rounded.VpnLock
 import androidx.compose.material.icons.rounded.Wifi
@@ -56,6 +67,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -77,9 +90,8 @@ import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -91,15 +103,11 @@ import com.example.ui.theme.FailureDiagnosticsCard
 import com.example.ui.theme.GlassCard
 import com.example.ui.theme.GlassCardFill
 import com.example.ui.theme.GlassSurface
+import com.example.ui.theme.GlassTopCard
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.MatrixCodeBg
 import com.example.ui.theme.MatrixCodeBright
 import com.example.ui.theme.MatrixCodeTail
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.SystemUpdate
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import com.example.update.UpdateErrorKind
 import com.example.update.UpdateUiState
 import com.example.usb.BringupOverlayState
@@ -111,12 +119,12 @@ import com.example.usb.QuickConnectStatus
 import com.example.usb.ScannedWifiNetwork
 import com.example.usb.SessionConnectionState
 import com.example.usb.SpeedDebugController
-import com.example.usb.SpeedTestRunner
 import com.example.usb.StartupInitState
 import com.example.usb.StartupInitStep
 import com.example.usb.StartupStepStatus
 import com.example.usb.SwitchPhase
 import com.example.usb.UsbSwitcherUiState
+import com.example.usb.VpnAppRoutingMode
 import com.example.usb.VpnBridgeState
 import com.example.usb.sanitizeUsbDescriptorText
 import java.util.Locale
@@ -132,6 +140,31 @@ fun StartupInitScreen(
     modifier: Modifier = Modifier,
 ) {
     val animationActive = !startupState.completed
+    val visibleSteps = remember(startupState.steps) {
+        startupState.steps.filterIndexed { index, step ->
+            index == 0 ||
+                step.status != StartupStepStatus.PENDING ||
+                startupState.steps.getOrNull(index - 1)?.status == StartupStepStatus.DONE ||
+                startupState.steps.getOrNull(index - 1)?.status == StartupStepStatus.ERROR
+        }
+    }
+    val stepListState = rememberLazyListState()
+    val targetScrollIdx = remember(visibleSteps) {
+        val activeOrFailed = visibleSteps.indexOfLast {
+            it.status == StartupStepStatus.RUNNING || it.status == StartupStepStatus.ERROR
+        }
+        if (activeOrFailed >= 0) activeOrFailed else (visibleSteps.size - 1).coerceAtLeast(0)
+    }
+
+    LaunchedEffect(
+        visibleSteps.size,
+        targetScrollIdx,
+        visibleSteps.lastOrNull()?.status,
+    ) {
+        if (visibleSteps.isNotEmpty()) {
+            stepListState.animateScrollToItem(targetScrollIdx)
+        }
+    }
 
     Box(
         modifier = modifier
@@ -149,16 +182,15 @@ fun StartupInitScreen(
         Column(
             modifier = Modifier
                 .widthIn(max = 520.dp)
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
+                .fillMaxSize()
                 .padding(horizontal = 20.dp, vertical = 20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            GlassCard(
+            GlassTopCard(
                 shape = RoundedCornerShape(18.dp),
                 accentBorderColor = MaterialTheme.colorScheme.tertiary,
-                accentBorderAlpha = 0.55f,
-                containerColor = GlassCardFill.copy(alpha = 0.78f),
+                accentBorderAlpha = 0.58f,
+                containerColor = GlassCardFill.copy(alpha = 0.80f),
             ) {
                 Row(
                     modifier = Modifier
@@ -213,21 +245,27 @@ fun StartupInitScreen(
                 }
             }
 
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                startupState.steps.forEachIndexed { index, step ->
-                    val shouldReveal = index == 0 ||
-                        step.status != StartupStepStatus.PENDING ||
-                        startupState.steps.getOrNull(index - 1)?.status == StartupStepStatus.DONE ||
-                        startupState.steps.getOrNull(index - 1)?.status == StartupStepStatus.ERROR
-
+            LazyColumn(
+                state = stepListState,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .testTag("startup_step_list"),
+                contentPadding = PaddingValues(vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                itemsIndexed(
+                    items = visibleSteps,
+                    key = { _, step -> step.id },
+                ) { _, step ->
                     AnimatedVisibility(
-                        visible = shouldReveal,
+                        visible = true,
                         enter = slideInVertically(
                             animationSpec = spring(
                                 dampingRatio = 0.86f,
                                 stiffness = Spring.StiffnessMediumLow,
                             ),
-                            initialOffsetY = { fullHeight -> fullHeight / 2 + 40 },
+                            initialOffsetY = { fullHeight -> fullHeight / 2 + 32 },
                         ) + fadeIn(),
                     ) {
                         StartupStepCard(step = step)
@@ -364,18 +402,18 @@ private fun StartupStepCard(step: StartupInitStep) {
         StartupStepStatus.PENDING -> MaterialTheme.colorScheme.outline
     }
     val containerColor = when (step.status) {
-        StartupStepStatus.ERROR -> Color(0xFF33141E).copy(alpha = 0.80f)
-        StartupStepStatus.DONE -> GlassCardFill.copy(alpha = 0.78f)
-        else -> GlassCardFill.copy(alpha = 0.70f)
+        StartupStepStatus.ERROR -> Color(0xFF33141E).copy(alpha = 0.84f)
+        StartupStepStatus.DONE -> GlassCardFill.copy(alpha = 0.80f)
+        else -> GlassCardFill.copy(alpha = 0.72f)
     }
 
-    GlassCard(
+    GlassTopCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("startup_step_${step.id}"),
         shape = RoundedCornerShape(14.dp),
         accentBorderColor = borderColor,
-        accentBorderAlpha = if (step.status == StartupStepStatus.PENDING) 0.25f else 0.72f,
+        accentBorderAlpha = if (step.status == StartupStepStatus.PENDING) 0.28f else 0.72f,
         containerColor = containerColor,
     ) {
         Row(
@@ -487,9 +525,16 @@ fun HomeScreenContent(
     onDownloadUpdate: () -> Unit,
     onOpenUpdateDetails: () -> Unit = {},
     onDismissUpdatedBanner: () -> Unit = {},
-    onOpenFastComError: (String) -> Unit,
-    onCopySummaryLogs: () -> Unit,
-    onDismissFailureReport: () -> Unit,
+    onOpenFastComError: (String) -> Unit = {},
+    onCopySummaryLogs: () -> Unit = {},
+    onDismissFailureReport: () -> Unit = {},
+    onOpenSpeedPage: () -> Unit = {},
+    onOpenAppsPage: () -> Unit = {},
+    onOpenDiagnosticsPage: () -> Unit = {},
+    onOpenDongleInfoPage: () -> Unit = {},
+    onOpenSettingsPage: () -> Unit = {},
+    onOpenDriverLabPage: () -> Unit = {},
+    onOpenSpeedDebugPage: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -501,7 +546,7 @@ fun HomeScreenContent(
     ) {
         Column(
             modifier = Modifier
-                .widthIn(max = 680.dp)
+                .widthIn(max = 720.dp)
                 .fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
@@ -521,12 +566,13 @@ fun HomeScreenContent(
                 }
             }
 
+            // 1. Top Dongle & Wi-Fi Status Hero Card (Top glass layer)
             HomeConnectedHeroCard(
                 state = state,
                 onDisconnectAll = onQuickDisconnectAll,
             )
 
-            // One small update card directly under dongle status (never shows stale errors after success)
+            // Optional active failure/update banner directly below status
             HomeCompactUpdateCard(
                 updateState = state.updateState,
                 onPrimaryAction = onDownloadUpdate,
@@ -543,6 +589,26 @@ fun HomeScreenContent(
                 )
             }
 
+            // 2. Compact Live Dongle Speed Meter (tap opens full SpeedPage)
+            HomeSpeedCard(
+                state = state,
+                onOpenSpeedPage = onOpenSpeedPage,
+            )
+
+            // 3. App-Style Frosted Tile Grid (Speed, Apps, Diagnostics, Update, Dongle Info, Settings, Driver Lab, Speed Debug)
+            HomeAppTilesGrid(
+                state = state,
+                onOpenSpeedPage = onOpenSpeedPage,
+                onOpenAppsPage = onOpenAppsPage,
+                onOpenDiagnosticsPage = onOpenDiagnosticsPage,
+                onOpenUpdate = onOpenUpdateDetails,
+                onOpenDongleInfoPage = onOpenDongleInfoPage,
+                onOpenSettingsPage = onOpenSettingsPage,
+                onOpenDriverLabPage = onOpenDriverLabPage,
+                onOpenSpeedDebugPage = onOpenSpeedDebugPage,
+            )
+
+            // 4. Wi-Fi Network Quick Connect card
             Mt7601uQuickConnectCard(
                 state = state,
                 isOtherUsbBusy = isBaseOtherUsbBusy,
@@ -559,12 +625,227 @@ fun HomeScreenContent(
                 onReportFailure = onReportQuickConnectFailure,
             )
 
-            HomeSpeedCard(
-                state = state,
-                onOpenFastComError = onOpenFastComError,
-            )
-
             Spacer(Modifier.height(6.dp))
+        }
+    }
+}
+
+private data class HomeTileItem(
+    val id: String,
+    val title: String,
+    val subtitle: String,
+    val icon: ImageVector,
+    val accent: Color,
+    val highlightBadge: Boolean = false,
+    val onClick: () -> Unit,
+)
+
+@Composable
+private fun HomeAppTilesGrid(
+    state: UsbSwitcherUiState,
+    onOpenSpeedPage: () -> Unit,
+    onOpenAppsPage: () -> Unit,
+    onOpenDiagnosticsPage: () -> Unit,
+    onOpenUpdate: () -> Unit,
+    onOpenDongleInfoPage: () -> Unit,
+    onOpenSettingsPage: () -> Unit,
+    onOpenDriverLabPage: () -> Unit,
+    onOpenSpeedDebugPage: () -> Unit,
+) {
+    val speedSettings by SpeedDebugController.settings.collectAsStateWithLifecycle()
+    val speedTelemetry by SpeedDebugController.telemetry.collectAsStateWithLifecycle()
+    val isConnected = state.sessionSnapshot.state == SessionConnectionState.CONNECTED ||
+        state.quickConnectStatus is QuickConnectStatus.Connected
+
+    val appsSubtitle = when (state.vpnAppRouting.mode) {
+        VpnAppRoutingMode.ALL_APPS -> {
+            val bypassed = state.vpnAppRouting.bypassedPackages.size
+            if (bypassed > 0) "All apps · $bypassed bypassed" else "All apps via dongle"
+        }
+        VpnAppRoutingMode.SELECTED_APPS_ONLY -> {
+            "${state.vpnAppRouting.selectedPackages.size} selected for dongle"
+        }
+    }
+
+    val dongleSubtitle = when {
+        state.targetWifiDevice != null -> "MT7601U · 148F:7601"
+        state.targetMassStorageDevice != null -> "Storage · 148F:2878"
+        state.connectedDevices.isNotEmpty() -> "${state.connectedDevices.size} USB detected"
+        else -> "No adapter attached"
+    }
+
+    val updateSubtitle = when {
+        state.updateState.updateAvailable ->
+            "New v${state.updateState.cleanVersionLabel ?: state.updateState.releaseTag ?: "release"}"
+        state.updateState.isDownloadingApk -> "${state.updateState.downloadProgressPercent}% downloading"
+        else -> "v${BuildConfig.VERSION_NAME} (Up to date)"
+    }
+
+    val tiles = listOf(
+        HomeTileItem(
+            id = "speed",
+            title = stringResource(R.string.tile_speed),
+            subtitle = "↓${formatShortMbps(speedTelemetry.rxMbps)} / ↑${formatShortMbps(speedTelemetry.txMbps)} Mbps",
+            icon = Icons.Rounded.Speed,
+            accent = MaterialTheme.colorScheme.primary,
+            onClick = onOpenSpeedPage,
+        ),
+        HomeTileItem(
+            id = "apps",
+            title = stringResource(R.string.tile_apps),
+            subtitle = appsSubtitle,
+            icon = Icons.Rounded.Apps,
+            accent = MaterialTheme.colorScheme.secondary,
+            highlightBadge = state.vpnAppRouting.needsReconnectToApply,
+            onClick = onOpenAppsPage,
+        ),
+        HomeTileItem(
+            id = "diagnostics",
+            title = stringResource(R.string.tile_diagnostics),
+            subtitle = if (isConnected) "Ping, DNS & HTTP" else "Health & counters",
+            icon = Icons.Rounded.Troubleshoot,
+            accent = MaterialTheme.colorScheme.tertiary,
+            onClick = onOpenDiagnosticsPage,
+        ),
+        HomeTileItem(
+            id = "update",
+            title = stringResource(R.string.tile_update),
+            subtitle = updateSubtitle,
+            icon = Icons.Rounded.SystemUpdate,
+            accent = if (state.updateState.updateAvailable) {
+                MaterialTheme.colorScheme.tertiary
+            } else {
+                MaterialTheme.colorScheme.primary
+            },
+            highlightBadge = state.updateState.updateAvailable,
+            onClick = onOpenUpdate,
+        ),
+        HomeTileItem(
+            id = "dongle_info",
+            title = stringResource(R.string.tile_dongle_info),
+            subtitle = dongleSubtitle,
+            icon = Icons.Rounded.Memory,
+            accent = MaterialTheme.colorScheme.primary,
+            onClick = onOpenDongleInfoPage,
+        ),
+        HomeTileItem(
+            id = "settings",
+            title = stringResource(R.string.tile_settings),
+            subtitle = if (state.floatingSignalBubbleEnabled) "Bubble ON · Background" else "Background · Cache",
+            icon = Icons.Rounded.Settings,
+            accent = MaterialTheme.colorScheme.secondary,
+            onClick = onOpenSettingsPage,
+        ),
+        HomeTileItem(
+            id = "driver_lab",
+            title = stringResource(R.string.tile_driver_lab),
+            subtitle = "Steps 1–17 & Logs",
+            icon = Icons.Rounded.Tune,
+            accent = MaterialTheme.colorScheme.tertiary,
+            onClick = onOpenDriverLabPage,
+        ),
+        HomeTileItem(
+            id = "speed_debug",
+            title = stringResource(R.string.tile_speed_debug),
+            subtitle = "MTU ${speedSettings.activeMtu} · ${if (speedSettings.htRatesEnabled) "HT" else "OFDM"}",
+            icon = Icons.Rounded.Sensors,
+            accent = MaterialTheme.colorScheme.primary,
+            onClick = onOpenSpeedDebugPage,
+        ),
+    )
+
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        val columnCount = if (maxWidth >= 560.dp) 4 else 2
+        val rows = tiles.chunked(columnCount)
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            rows.forEach { rowTiles ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    rowTiles.forEach { tile ->
+                        HomeAppTileCard(
+                            tile = tile,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    repeat(columnCount - rowTiles.size) {
+                        Spacer(Modifier.weight(1f))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HomeAppTileCard(
+    tile: HomeTileItem,
+    modifier: Modifier = Modifier,
+) {
+    GlassTopCard(
+        modifier = modifier
+            .minimumInteractiveComponentSize()
+            .testTag("home_tile_${tile.id}"),
+        shape = RoundedCornerShape(18.dp),
+        accentBorderColor = tile.accent,
+        accentBorderAlpha = if (tile.highlightBadge) 0.72f else 0.36f,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = tile.onClick)
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.Top,
+            ) {
+                GlassSurface(
+                    shape = RoundedCornerShape(12.dp),
+                    containerColor = tile.accent.copy(alpha = 0.18f),
+                    borderColor = tile.accent.copy(alpha = 0.45f),
+                ) {
+                    Icon(
+                        imageVector = tile.icon,
+                        contentDescription = tile.title,
+                        tint = tile.accent,
+                        modifier = Modifier
+                            .padding(8.dp)
+                            .size(20.dp),
+                    )
+                }
+                if (tile.highlightBadge) {
+                    Box(
+                        modifier = Modifier
+                            .size(9.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.tertiary),
+                    )
+                }
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = tile.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = tile.subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
     }
 }
@@ -868,12 +1149,12 @@ fun HomeConnectedHeroCard(
         it.supportLevel == ChipDriverSupportLevel.STAGE1_STUB
     }
 
-    GlassCard(
+    GlassTopCard(
         modifier = modifier
             .fillMaxWidth()
             .testTag("home_connected_hero_card"),
         accentBorderColor = accentColor,
-        accentBorderAlpha = if (isConnected || isFailed) 0.72f else 0.42f,
+        accentBorderAlpha = if (isConnected || isFailed) 0.72f else 0.44f,
     ) {
         Column(
             modifier = Modifier
@@ -924,7 +1205,6 @@ fun HomeConnectedHeroCard(
                         color = accentColor,
                     )
 
-                    // Full connected SSID — NO truncation or ellipsis
                     val isSwitchingMassStorage = state.isQuickScanOrConnectRunning ||
                         state.phase is SwitchPhase.Switching ||
                         state.phase is SwitchPhase.AwaitingReenumeration
@@ -1034,12 +1314,10 @@ fun HomeConnectedHeroCard(
                         icon = Icons.Rounded.VpnLock,
                         label = "VPN",
                         value = vpnLabel,
-                        accent = if (vpn.state == VpnBridgeState.ACTIVE) {
-                            MaterialTheme.colorScheme.tertiary
-                        } else if (vpn.state == VpnBridgeState.FAIL_CLOSED) {
-                            MaterialTheme.colorScheme.error
-                        } else {
-                            MaterialTheme.colorScheme.secondary
+                        accent = when (vpn.state) {
+                            VpnBridgeState.ACTIVE -> MaterialTheme.colorScheme.tertiary
+                            VpnBridgeState.FAIL_CLOSED -> MaterialTheme.colorScheme.error
+                            else -> MaterialTheme.colorScheme.secondary
                         },
                     )
                 }
@@ -1088,13 +1366,15 @@ private fun HeroMetricPill(
     }
 }
 
+/**
+ * Compact live "Dongle speed" meter on Home. Measures traffic routed through the dongle only;
+ * tapping opens the dedicated full SpeedPage (test, history, debug toggles).
+ */
 @Composable
 fun HomeSpeedCard(
     state: UsbSwitcherUiState,
-    onOpenFastComError: (String) -> Unit,
+    onOpenSpeedPage: () -> Unit = {},
 ) {
-    val context = LocalContext.current
-    val settings by SpeedDebugController.settings.collectAsStateWithLifecycle()
     val telemetry by SpeedDebugController.telemetry.collectAsStateWithLifecycle()
     val latestSessionState by rememberUpdatedState(state.sessionSnapshot.state)
 
@@ -1113,12 +1393,14 @@ fun HomeSpeedCard(
     GlassCard(
         modifier = Modifier
             .fillMaxWidth()
+            .minimumInteractiveComponentSize()
+            .clickable(onClick = onOpenSpeedPage)
             .testTag("home_speed_card"),
         accentBorderColor = if (dongleVpnReady) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary,
-        accentBorderAlpha = if (dongleVpnReady) 0.55f else 0.30f,
+        accentBorderAlpha = if (dongleVpnReady) 0.55f else 0.34f,
     ) {
         Column(
-            modifier = Modifier.padding(16.dp),
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Row(
@@ -1136,39 +1418,56 @@ fun HomeSpeedCard(
                         tint = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.size(20.dp),
                     )
-                    Text(
-                        text = "Speed",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
+                    Column {
+                        Text(
+                            text = stringResource(R.string.title_dongle_speed),
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = if (dongleVpnReady) {
+                                "Live · ${state.sessionSnapshot.currentTxRateMbps ?: telemetry.activeRateMbps} Mbps PHY"
+                            } else {
+                                "Dongle VPN standby · tap for speed test"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
-                val linkBadge = if (dongleVpnReady) {
-                    "Live · ${state.sessionSnapshot.currentTxRateMbps ?: 0} Mbps"
-                } else {
-                    "Idle"
-                }
-                GlassSurface(
-                    shape = RoundedCornerShape(8.dp),
-                    containerColor = if (dongleVpnReady) {
-                        MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.65f)
-                    } else {
-                        GlassCardFill.copy(alpha = 0.5f)
-                    },
-                    borderColor = if (dongleVpnReady) {
-                        MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f)
-                    } else {
-                        MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
-                    },
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Text(
-                        text = linkBadge,
-                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
-                        color = if (dongleVpnReady) {
-                            MaterialTheme.colorScheme.onTertiaryContainer
+                    GlassSurface(
+                        shape = RoundedCornerShape(8.dp),
+                        containerColor = if (dongleVpnReady) {
+                            MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.65f)
                         } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
+                            GlassCardFill.copy(alpha = 0.5f)
                         },
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        borderColor = if (dongleVpnReady) {
+                            MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f)
+                        } else {
+                            MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+                        },
+                    ) {
+                        Text(
+                            text = if (telemetry.speedTestRunning) "Testing..." else if (dongleVpnReady) "Live" else "Idle",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                            color = if (dongleVpnReady) {
+                                MaterialTheme.colorScheme.onTertiaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.Rounded.ArrowForwardIos,
+                        contentDescription = "Open Dongle Speed page",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(14.dp),
                     )
                 }
             }
@@ -1178,100 +1477,21 @@ fun HomeSpeedCard(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 HomeSpeedTile(
+                    icon = Icons.Rounded.ArrowDownward,
                     label = "Download",
                     value = formatHomeMbps(telemetry.rxMbps),
-                    sub = "Test: ${formatHomeMbps(telemetry.speedTestDownloadMbps)}",
+                    sub = "Peak ${formatShortMbps(telemetry.peakRxMbps)} Mbps",
+                    accentColor = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.weight(1f),
                 )
                 HomeSpeedTile(
+                    icon = Icons.Rounded.ArrowUpward,
                     label = "Upload",
                     value = formatHomeMbps(telemetry.txMbps),
-                    sub = "Test: ${formatHomeMbps(telemetry.speedTestUploadMbps)}",
+                    sub = "Peak ${formatShortMbps(telemetry.peakTxMbps)} Mbps",
+                    accentColor = MaterialTheme.colorScheme.tertiary,
                     modifier = Modifier.weight(1f),
                 )
-            }
-
-            Text(
-                text = telemetry.speedTestSummary,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Button(
-                    onClick = {
-                        if (telemetry.speedTestRunning) {
-                            SpeedTestRunner.stop()
-                        } else {
-                            SpeedTestRunner.start(settings.speedTestTargetUrl)
-                        }
-                    },
-                    enabled = dongleVpnReady || telemetry.speedTestRunning,
-                    colors = if (telemetry.speedTestRunning) {
-                        ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.error,
-                            contentColor = MaterialTheme.colorScheme.onError,
-                        )
-                    } else {
-                        ButtonDefaults.buttonColors()
-                    },
-                    modifier = Modifier
-                        .weight(1f)
-                        .minimumInteractiveComponentSize()
-                        .testTag("home_speed_test_button"),
-                    shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                ) {
-                    Icon(
-                        imageVector = if (telemetry.speedTestRunning) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = stringResource(
-                            if (telemetry.speedTestRunning) {
-                                R.string.action_stop_speed_test
-                            } else {
-                                R.string.action_start_speed_test
-                            },
-                        ),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-
-                OutlinedButton(
-                    onClick = {
-                        runCatching {
-                            context.startActivity(
-                                Intent(Intent.ACTION_VIEW, Uri.parse(SpeedTestRunner.FAST_COM_URL)),
-                            )
-                        }.onFailure { err ->
-                            onOpenFastComError("Could not open fast.com: ${err.message}")
-                        }
-                    },
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .testTag("open_fast_com_button"),
-                    shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = stringResource(R.string.action_open_fast_com),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
             }
         }
     }
@@ -1279,26 +1499,39 @@ fun HomeSpeedCard(
 
 @Composable
 private fun HomeSpeedTile(
+    icon: ImageVector,
     label: String,
     value: String,
     sub: String,
+    accentColor: Color,
     modifier: Modifier = Modifier,
 ) {
     GlassSurface(
         modifier = modifier,
         shape = RoundedCornerShape(12.dp),
         containerColor = GlassCardFill.copy(alpha = 0.52f),
-        borderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.28f),
+        borderColor = accentColor.copy(alpha = 0.28f),
     ) {
         Column(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = accentColor,
+                    modifier = Modifier.size(14.dp),
+                )
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             Text(
                 text = value,
                 style = MaterialTheme.typography.titleMedium.copy(fontFamily = JetBrainsMonoFontFamily),
@@ -1308,13 +1541,16 @@ private fun HomeSpeedTile(
             Text(
                 text = sub,
                 style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
-                color = MaterialTheme.colorScheme.primary,
+                color = accentColor,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
         }
     }
 }
+
+private fun formatShortMbps(value: Double): String =
+    String.format(Locale.US, "%.1f", value)
 
 private fun formatHomeMbps(value: Double): String =
     String.format(Locale.US, "%.2f Mbps", value)
@@ -1342,7 +1578,27 @@ fun BringupMatrixOverlay(
         modifier = modifier,
     ) {
         val animationActive = overlayState.visible && !overlayState.completed && !overlayState.hasError
-        Box(
+        val stepListState = rememberLazyListState()
+        val targetScrollIdx = remember(overlayState.steps) {
+            val activeOrErr = overlayState.steps.indexOfLast {
+                it.status == StartupStepStatus.RUNNING || it.status == StartupStepStatus.ERROR
+            }
+            if (activeOrErr >= 0) activeOrErr else (overlayState.steps.size - 1).coerceAtLeast(0)
+        }
+
+        LaunchedEffect(
+            overlayState.steps.size,
+            targetScrollIdx,
+            overlayState.steps.lastOrNull()?.status,
+            overlayState.hasError,
+        ) {
+            if (overlayState.steps.isNotEmpty()) {
+                val extra = if (overlayState.hasError && overlayState.errorReport != null) 1 else 0
+                stepListState.animateScrollToItem((targetScrollIdx + extra).coerceAtLeast(0))
+            }
+        }
+
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color(0xB8060D16))
@@ -1350,17 +1606,20 @@ fun BringupMatrixOverlay(
                 .testTag("bringup_matrix_overlay"),
             contentAlignment = Alignment.BottomCenter,
         ) {
+            val maxCardHeight = (maxHeight * 0.82f).coerceAtLeast(280.dp)
+
             MatrixCodeRainBackground(
                 running = animationActive,
                 modifier = Modifier.fillMaxSize(),
             )
 
-            GlassCard(
+            GlassTopCard(
                 modifier = Modifier
                     .widthIn(max = 560.dp)
                     .fillMaxWidth()
+                    .heightIn(max = maxCardHeight)
                     .padding(horizontal = 16.dp, vertical = 14.dp),
-                shape = RoundedCornerShape(20.dp),
+                shape = RoundedCornerShape(22.dp),
                 accentBorderColor = if (overlayState.hasError) {
                     MaterialTheme.colorScheme.error
                 } else {
@@ -1372,8 +1631,6 @@ fun BringupMatrixOverlay(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 560.dp)
-                        .verticalScroll(rememberScrollState())
                         .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
@@ -1430,28 +1687,46 @@ fun BringupMatrixOverlay(
                         }
                     }
 
-                    overlayState.steps.forEach { step ->
-                        AnimatedVisibility(
-                            visible = true,
-                            enter = slideInVertically(
-                                animationSpec = spring(
-                                    dampingRatio = 0.86f,
-                                    stiffness = Spring.StiffnessMediumLow,
-                                ),
-                                initialOffsetY = { h -> h / 2 + 24 },
-                            ) + fadeIn(),
-                        ) {
-                            StartupStepCard(step = step)
+                    LazyColumn(
+                        state = stepListState,
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .fillMaxWidth()
+                            .testTag("bringup_overlay_step_list"),
+                        contentPadding = PaddingValues(vertical = 2.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        itemsIndexed(
+                            items = overlayState.steps,
+                            key = { _, step -> step.id },
+                        ) { _, step ->
+                            AnimatedVisibility(
+                                visible = true,
+                                enter = slideInVertically(
+                                    animationSpec = spring(
+                                        dampingRatio = 0.86f,
+                                        stiffness = Spring.StiffnessMediumLow,
+                                    ),
+                                    initialOffsetY = { h -> h / 2 + 24 },
+                                ) + fadeIn(),
+                            ) {
+                                StartupStepCard(step = step)
+                            }
+                        }
+
+                        if (overlayState.hasError) {
+                            overlayState.errorReport?.let { report ->
+                                item(key = "overlay_error_report") {
+                                    FailureDiagnosticsCard(
+                                        report = report,
+                                        onCopySummary = onCopySummaryLogs,
+                                    )
+                                }
+                            }
                         }
                     }
 
                     if (overlayState.hasError) {
-                        overlayState.errorReport?.let { report ->
-                            FailureDiagnosticsCard(
-                                report = report,
-                                onCopySummary = onCopySummaryLogs,
-                            )
-                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),

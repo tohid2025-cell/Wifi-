@@ -46,6 +46,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -72,7 +73,6 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material.icons.rounded.Wifi
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
@@ -133,6 +133,7 @@ import com.example.ui.theme.FailureDiagnosticsCard
 import com.example.ui.theme.GlassCard
 import com.example.ui.theme.GlassCardElevatedFill
 import com.example.ui.theme.GlassCardFill
+import com.example.ui.theme.GlassDialog
 import com.example.ui.theme.GlassMeshBackground
 import com.example.ui.theme.GlassSurface
 import com.example.ui.theme.JetBrainsMonoFontFamily
@@ -157,6 +158,7 @@ import com.example.usb.SwitchPhase
 import com.example.usb.UsbDeviceSummary
 import com.example.usb.UsbSwitcherUiState
 import com.example.usb.UsbTargetConstants
+import com.example.usb.VpnAppRoutingMode
 import com.example.usb.VpnBridgeState
 import java.util.Locale
 import kotlinx.coroutines.launch
@@ -253,9 +255,15 @@ fun UsbSwitcherScreen(
     onDismissFailureReport: () -> Unit,
     onRequestDriverStage1Probe: (String) -> Unit,
     onSetKeepRunningInBackground: (Boolean) -> Unit,
+    onSetFloatingSignalBubbleEnabled: (Boolean) -> Unit = {},
     onToggleAppBlocked: (String, Int, Boolean) -> Unit,
     onUnblockAllApps: () -> Unit,
     onRefreshAppsTraffic: () -> Unit,
+    onSetVpnRoutingMode: (VpnAppRoutingMode) -> Unit = {},
+    onToggleAppVpnRouting: (String, Boolean) -> Unit = { _, _ -> },
+    onResetVpnRouting: () -> Unit = {},
+    onReconnectToApplyRouting: () -> Unit = {},
+    onClearUpdateApkCache: () -> Unit = {},
     onDismissUpdateNotice: () -> Unit = {},
     onDismissUpdatedBanner: () -> Unit = {},
     onRetryBringupOverlay: () -> Unit = {},
@@ -356,6 +364,8 @@ fun UsbSwitcherScreen(
 
     var activeDestination by rememberSaveable { mutableStateOf(AppDestination.HOME) }
     var advancedSection by rememberSaveable { mutableStateOf(AdvancedSection.CONTROLS_AND_LOGS) }
+    var tileOpenedDirect by rememberSaveable { mutableStateOf(false) }
+    var showSpeedPage by rememberSaveable { mutableStateOf(false) }
     var showHiddenDebugSpeed by rememberSaveable { mutableStateOf(false) }
     var showDiagnosticsScreen by rememberSaveable { mutableStateOf(false) }
     var titleTapCount by remember { mutableIntStateOf(0) }
@@ -401,13 +411,15 @@ fun UsbSwitcherScreen(
         state.firmwareState.isUploading
 
     BackHandler(
-        enabled = !showHiddenDebugSpeed && !showDiagnosticsScreen &&
+        enabled = !showSpeedPage && !showHiddenDebugSpeed && !showDiagnosticsScreen &&
             (activeDestination != AppDestination.HOME || advancedSection != AdvancedSection.CONTROLS_AND_LOGS),
     ) {
-        if (activeDestination == AppDestination.ADVANCED && advancedSection != AdvancedSection.CONTROLS_AND_LOGS) {
+        if (tileOpenedDirect || activeDestination != AppDestination.ADVANCED || advancedSection == AdvancedSection.CONTROLS_AND_LOGS) {
+            tileOpenedDirect = false
             advancedSection = AdvancedSection.CONTROLS_AND_LOGS
-        } else {
             activeDestination = AppDestination.HOME
+        } else {
+            advancedSection = AdvancedSection.CONTROLS_AND_LOGS
         }
     }
 
@@ -418,7 +430,13 @@ fun UsbSwitcherScreen(
         }
     }
 
-    if (showDiagnosticsScreen) {
+    if (showSpeedPage) {
+        SpeedPage(
+            state = state,
+            onBack = { showSpeedPage = false },
+            onOpenFastComError = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
+        )
+    } else if (showDiagnosticsScreen) {
         DiagnosticsScreen(
             sessionSnapshot = state.sessionSnapshot,
             vpnSnapshot = state.vpnSnapshot,
@@ -460,7 +478,10 @@ fun UsbSwitcherScreen(
                             ) {
                                 NavigationBarItem(
                                     selected = activeDestination == AppDestination.HOME,
-                                    onClick = { activeDestination = AppDestination.HOME },
+                                    onClick = {
+                                        tileOpenedDirect = false
+                                        activeDestination = AppDestination.HOME
+                                    },
                                     icon = {
                                         Icon(
                                             imageVector = Icons.Rounded.Home,
@@ -472,7 +493,10 @@ fun UsbSwitcherScreen(
                                 )
                                 NavigationBarItem(
                                     selected = activeDestination == AppDestination.ADVANCED,
-                                    onClick = { activeDestination = AppDestination.ADVANCED },
+                                    onClick = {
+                                        tileOpenedDirect = false
+                                        activeDestination = AppDestination.ADVANCED
+                                    },
                                     icon = {
                                         BadgedBox(
                                             badge = {
@@ -498,6 +522,25 @@ fun UsbSwitcherScreen(
                     },
                     topBar = {
                         TopAppBar(
+                            navigationIcon = {
+                                if (activeDestination == AppDestination.ADVANCED && tileOpenedDirect) {
+                                    IconButton(
+                                        onClick = {
+                                            tileOpenedDirect = false
+                                            advancedSection = AdvancedSection.CONTROLS_AND_LOGS
+                                            activeDestination = AppDestination.HOME
+                                        },
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("nav_page_back_button"),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                            contentDescription = "Back",
+                                        )
+                                    }
+                                }
+                            },
                             title = {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -517,23 +560,34 @@ fun UsbSwitcherScreen(
                                         }
                                         .testTag("top_bar_title_area"),
                                 ) {
-                                    GlassSurface(
-                                        shape = RoundedCornerShape(10.dp),
-                                        containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
-                                        borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.45f),
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Usb,
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.primary,
-                                            modifier = Modifier
-                                                .padding(7.dp)
-                                                .size(20.dp),
-                                        )
+                                    if (!(activeDestination == AppDestination.ADVANCED && tileOpenedDirect)) {
+                                        GlassSurface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+                                            borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.45f),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Usb,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier
+                                                    .padding(7.dp)
+                                                    .size(20.dp),
+                                            )
+                                        }
                                     }
                                     Column {
                                         Text(
-                                            text = stringResource(R.string.app_name),
+                                            text = if (activeDestination == AppDestination.ADVANCED && tileOpenedDirect) {
+                                                when (advancedSection) {
+                                                    AdvancedSection.APPS -> stringResource(R.string.tile_apps)
+                                                    AdvancedSection.DONGLE_INFO -> stringResource(R.string.tile_dongle_info)
+                                                    AdvancedSection.SETTINGS -> stringResource(R.string.tile_settings)
+                                                    AdvancedSection.CONTROLS_AND_LOGS -> stringResource(R.string.tile_driver_lab)
+                                                }
+                                            } else {
+                                                stringResource(R.string.app_name)
+                                            },
                                             style = MaterialTheme.typography.titleMedium,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
@@ -541,6 +595,8 @@ fun UsbSwitcherScreen(
                                         Text(
                                             text = if (activeDestination == AppDestination.HOME) {
                                                 "MT7601U · v${BuildConfig.VERSION_NAME}"
+                                            } else if (tileOpenedDirect) {
+                                                "USB Switcher · v${BuildConfig.VERSION_NAME}"
                                             } else {
                                                 "Advanced · 148F:2878 -> 148F:7601"
                                             },
@@ -626,7 +682,10 @@ fun UsbSwitcherScreen(
                             NavigationRail(containerColor = GlassCardFill.copy(alpha = 0.68f)) {
                                 NavigationRailItem(
                                     selected = activeDestination == AppDestination.HOME,
-                                    onClick = { activeDestination = AppDestination.HOME },
+                                    onClick = {
+                                        tileOpenedDirect = false
+                                        activeDestination = AppDestination.HOME
+                                    },
                                     icon = {
                                         Icon(
                                             imageVector = Icons.Rounded.Home,
@@ -638,7 +697,10 @@ fun UsbSwitcherScreen(
                                 )
                                 NavigationRailItem(
                                     selected = activeDestination == AppDestination.ADVANCED,
-                                    onClick = { activeDestination = AppDestination.ADVANCED },
+                                    onClick = {
+                                        tileOpenedDirect = false
+                                        activeDestination = AppDestination.ADVANCED
+                                    },
                                     icon = {
                                         Icon(
                                             imageVector = Icons.Rounded.Tune,
@@ -680,6 +742,31 @@ fun UsbSwitcherScreen(
                                 onOpenFastComError = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
                                 onCopySummaryLogs = copySummaryWithToast,
                                 onDismissFailureReport = onDismissFailureReport,
+                                onOpenSpeedPage = { showSpeedPage = true },
+                                onOpenAppsPage = {
+                                    onRefreshAppsTraffic()
+                                    advancedSection = AdvancedSection.APPS
+                                    tileOpenedDirect = true
+                                    activeDestination = AppDestination.ADVANCED
+                                },
+                                onOpenDiagnosticsPage = { showDiagnosticsScreen = true },
+                                onOpenDongleInfoPage = {
+                                    onRefreshDevices()
+                                    advancedSection = AdvancedSection.DONGLE_INFO
+                                    tileOpenedDirect = true
+                                    activeDestination = AppDestination.ADVANCED
+                                },
+                                onOpenSettingsPage = {
+                                    advancedSection = AdvancedSection.SETTINGS
+                                    tileOpenedDirect = true
+                                    activeDestination = AppDestination.ADVANCED
+                                },
+                                onOpenDriverLabPage = {
+                                    advancedSection = AdvancedSection.CONTROLS_AND_LOGS
+                                    tileOpenedDirect = true
+                                    activeDestination = AppDestination.ADVANCED
+                                },
+                                onOpenSpeedDebugPage = { showHiddenDebugSpeed = true },
                                 modifier = Modifier
                                     .weight(1f)
                                     .fillMaxHeight(),
@@ -690,27 +777,34 @@ fun UsbSwitcherScreen(
                                     .weight(1f)
                                     .fillMaxHeight(),
                             ) {
-                                AdvancedSectionBar(
-                                    currentSection = advancedSection,
-                                    connectedDeviceCount = state.connectedDevices.size,
-                                    blockedAppCount = state.appsSnapshot.blockedPackages.size,
-                                    onSelectSection = { section ->
-                                        advancedSection = section
-                                        when (section) {
-                                            AdvancedSection.APPS -> onRefreshAppsTraffic()
-                                            AdvancedSection.DONGLE_INFO -> onRefreshDevices()
-                                            else -> Unit
-                                        }
-                                    },
-                                    onOpenDiagnostics = { showDiagnosticsScreen = true },
-                                    onOpenSpeedDebug = { showHiddenDebugSpeed = true },
-                                )
+                                if (!tileOpenedDirect) {
+                                    AdvancedSectionBar(
+                                        currentSection = advancedSection,
+                                        connectedDeviceCount = state.connectedDevices.size,
+                                        blockedAppCount = state.appsSnapshot.blockedPackages.size,
+                                        onSelectSection = { section ->
+                                            advancedSection = section
+                                            when (section) {
+                                                AdvancedSection.APPS -> onRefreshAppsTraffic()
+                                                AdvancedSection.DONGLE_INFO -> onRefreshDevices()
+                                                else -> Unit
+                                            }
+                                        },
+                                        onOpenDiagnostics = { showDiagnosticsScreen = true },
+                                        onOpenSpeedDebug = { showHiddenDebugSpeed = true },
+                                    )
+                                }
 
                                 when (advancedSection) {
                                     AdvancedSection.APPS -> Mt7601uAppsTab(
                                         snapshot = state.appsSnapshot,
                                         onToggleBlockApp = onToggleAppBlocked,
                                         onUnblockAll = onUnblockAllApps,
+                                        routingState = state.vpnAppRouting,
+                                        onSetRoutingMode = onSetVpnRoutingMode,
+                                        onToggleAppVpnRouting = onToggleAppVpnRouting,
+                                        onResetVpnRouting = onResetVpnRouting,
+                                        onReconnectToApplyRouting = onReconnectToApplyRouting,
                                         modifier = Modifier
                                             .weight(1f)
                                             .fillMaxWidth(),
@@ -733,11 +827,14 @@ fun UsbSwitcherScreen(
                                         keepRunningInBackground = state.keepRunningInBackground,
                                         onSetKeepRunningInBackground = onSetKeepRunningInBackground,
                                         onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
+                                        floatingSignalBubbleEnabled = state.floatingSignalBubbleEnabled,
+                                        onSetFloatingSignalBubbleEnabled = onSetFloatingSignalBubbleEnabled,
                                         updateState = state.updateState,
                                         onCheckUpdatesNow = onCheckUpdatesNow,
                                         onSetAutoUpdate = onSetAutoUpdate,
                                         onOpenUpdateDialog = { onOpenUpdateDialog(true) },
                                         onDismissUpdateNotice = onDismissUpdateNotice,
+                                        onClearUpdateCache = onClearUpdateApkCache,
                                         modifier = Modifier
                                             .weight(1f)
                                             .fillMaxWidth(),
@@ -2679,223 +2776,256 @@ private fun GitHubUpdateDialog(
         }
     }
 
-    AlertDialog(
+    GlassDialog(
         onDismissRequest = onDismiss,
-        containerColor = GlassCardFill.copy(alpha = 0.94f),
-        title = {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+        accentBorderColor = if (hasError) {
+            MaterialTheme.colorScheme.error
+        } else {
+            MaterialTheme.colorScheme.primary
+        },
+        modifier = Modifier.testTag("github_update_dialog"),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.SystemUpdate,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+            )
+            Text(
+                text = stringResource(R.string.title_app_updates),
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f, fill = false)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = "Tracked repo: ${GitHubRepoConfig.PRIMARY_REPO}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            Text(
+                text = "Installed: v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})",
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            if (!updateState.updatedToVersionLabel.isNullOrBlank() &&
+                !updateState.updateAvailable &&
+                updateState.errorKind == UpdateErrorKind.NONE
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.SystemUpdate,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                )
                 Text(
-                    text = stringResource(R.string.title_app_updates),
-                    style = MaterialTheme.typography.titleMedium,
+                    text = "Updated to ${updateState.updatedToVersionLabel}",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.tertiary,
                 )
             }
-        },
-        text = {
-            Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+            if (updateState.releaseTag != null) {
+                val vLabel = updateState.cleanVersionLabel?.let { "v$it" } ?: updateState.releaseTag
+                val codePart = updateState.parsedVersionCode?.let { " (code $it)" }.orEmpty()
+                val repoPart = updateState.sourceRepo?.let { " from $it" }.orEmpty()
+                Text(
+                    text = if (updateState.updateAvailable) {
+                        "Update available $vLabel$codePart$repoPart"
+                    } else {
+                        "Latest release: $vLabel$codePart$repoPart"
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (updateState.updateAvailable) {
+                        MaterialTheme.colorScheme.tertiary
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    },
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "Tracked repo: ${GitHubRepoConfig.PRIMARY_REPO}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
+                    text = stringResource(R.string.label_auto_update_enabled),
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.weight(1f).padding(end = 8.dp),
                 )
-                Text(
-                    text = "Installed: v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})",
-                    style = MaterialTheme.typography.bodyMedium,
+                Switch(
+                    checked = updateState.autoCheckEnabled,
+                    onCheckedChange = onToggleAutoCheck,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("auto_update_switch"),
                 )
-                if (!updateState.updatedToVersionLabel.isNullOrBlank() &&
-                    !updateState.updateAvailable &&
-                    updateState.errorKind == UpdateErrorKind.NONE
+            }
+
+            GlassSurface(
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Text(
-                        text = "Updated to ${updateState.updatedToVersionLabel}",
+                        text = updateState.statusMessage ?: "Tap Check Now to check ${GitHubRepoConfig.PRIMARY_REPO}.",
                         style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.tertiary,
-                    )
-                }
-                if (updateState.releaseTag != null) {
-                    val vLabel = updateState.cleanVersionLabel?.let { "v$it" } ?: updateState.releaseTag
-                    val codePart = updateState.parsedVersionCode?.let { " (code $it)" }.orEmpty()
-                    val repoPart = updateState.sourceRepo?.let { " from $it" }.orEmpty()
-                    Text(
-                        text = if (updateState.updateAvailable) {
-                            "Update available $vLabel$codePart$repoPart"
-                        } else {
-                            "Latest release: $vLabel$codePart$repoPart"
-                        },
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = if (updateState.updateAvailable) {
-                            MaterialTheme.colorScheme.tertiary
-                        } else {
-                            MaterialTheme.colorScheme.onSurface
+                        color = when {
+                            updateState.errorKind != UpdateErrorKind.NONE -> MaterialTheme.colorScheme.error
+                            updateState.updateAvailable -> MaterialTheme.colorScheme.tertiary
+                            else -> MaterialTheme.colorScheme.onSurface
                         },
                     )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = stringResource(R.string.label_auto_update_enabled),
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.weight(1f).padding(end = 8.dp),
-                    )
-                    Switch(
-                        checked = updateState.autoCheckEnabled,
-                        onCheckedChange = onToggleAutoCheck,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("auto_update_switch"),
-                    )
-                }
-
-                GlassSurface(
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(
-                        modifier = Modifier.padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
+                    if (updateState.apkSizeBytes > 0L) {
                         Text(
-                            text = updateState.statusMessage ?: "Tap Check Now to check ${GitHubRepoConfig.PRIMARY_REPO}.",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = when {
-                                updateState.errorKind != UpdateErrorKind.NONE -> MaterialTheme.colorScheme.error
-                                updateState.updateAvailable -> MaterialTheme.colorScheme.tertiary
-                                else -> MaterialTheme.colorScheme.onSurface
-                            },
+                            text = "APK size: ${"%.2f".format(Locale.US, updateState.apkSizeBytes / (1024.0 * 1024.0))} MB",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        if (updateState.apkSizeBytes > 0L) {
-                            Text(
-                                text = "APK size: ${"%.2f".format(Locale.US, updateState.apkSizeBytes / (1024.0 * 1024.0))} MB",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        if (!updateState.commitMessage.isNullOrBlank()) {
-                            Text(
-                                text = updateState.commitMessage,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        if (!updateState.publishedAt.isNullOrBlank()) {
-                            Text(
-                                text = "Published: ${updateState.publishedAt}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        if (updateState.isDownloadingApk) {
-                            LinearProgressIndicator(
-                                progress = { (updateState.downloadProgressPercent / 100f).coerceIn(0f, 1f) },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(top = 4.dp),
-                            )
-                            Text(
-                                text = "Downloading APK: ${updateState.downloadProgressPercent}%",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                        } else if (updateState.isInstallingApk) {
-                            LinearProgressIndicator(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(top = 4.dp),
-                            )
-                            Text(
-                                text = "Running PackageInstaller session...",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                        }
+                    }
+                    if (!updateState.commitMessage.isNullOrBlank()) {
+                        Text(
+                            text = updateState.commitMessage,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    if (!updateState.publishedAt.isNullOrBlank()) {
+                        Text(
+                            text = "Published: ${updateState.publishedAt}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    if (updateState.isDownloadingApk) {
+                        LinearProgressIndicator(
+                            progress = { (updateState.downloadProgressPercent / 100f).coerceIn(0f, 1f) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 4.dp),
+                        )
+                        Text(
+                            text = "Downloading APK: ${updateState.downloadProgressPercent}%",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    } else if (updateState.isInstallingApk) {
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 4.dp),
+                        )
+                        Text(
+                            text = "Running PackageInstaller session...",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
                     }
                 }
+            }
 
-                updateState.preInstallVerification?.let { preCheck ->
-                    if (!preCheck.passed) {
-                        GlassSurface(
-                            shape = RoundedCornerShape(10.dp),
-                            containerColor = Color(0xFF28121B).copy(alpha = 0.65f),
-                            borderColor = MaterialTheme.colorScheme.error.copy(alpha = 0.45f),
-                            modifier = Modifier.fillMaxWidth(),
+            updateState.preInstallVerification?.let { preCheck ->
+                if (!preCheck.passed) {
+                    GlassSurface(
+                        shape = RoundedCornerShape(10.dp),
+                        containerColor = Color(0xFF28121B).copy(alpha = 0.65f),
+                        borderColor = MaterialTheme.colorScheme.error.copy(alpha = 0.45f),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            Column(
-                                modifier = Modifier.padding(10.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
+                            Text(
+                                text = "Pre-Install Checks",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            preCheck.checks.forEach { chk ->
                                 Text(
-                                    text = "Pre-Install Checks",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onSurface,
+                                    text = "${if (chk.passed) "PASS" else "FAIL"} · ${chk.label}: ${chk.detail}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (chk.passed) {
+                                        MaterialTheme.colorScheme.tertiary
+                                    } else {
+                                        MaterialTheme.colorScheme.error
+                                    },
                                 )
-                                preCheck.checks.forEach { chk ->
-                                    Text(
-                                        text = "${if (chk.passed) "PASS" else "FAIL"} · ${chk.label}: ${chk.detail}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = if (chk.passed) {
-                                            MaterialTheme.colorScheme.tertiary
-                                        } else {
-                                            MaterialTheme.colorScheme.error
-                                        },
-                                    )
-                                }
                             }
                         }
                     }
                 }
+            }
 
-                if (updateErrorReport != null) {
-                    FailureDiagnosticsCard(
-                        report = updateErrorReport,
-                        onCopySummary = onCopySummaryLogs,
-                    )
-                }
+            if (updateErrorReport != null) {
+                FailureDiagnosticsCard(
+                    report = updateErrorReport,
+                    onCopySummary = onCopySummaryLogs,
+                )
+            }
 
-                if (updateState.needsUnknownSourcesPermission &&
-                    (updateState.updateAvailable || updateState.errorKind == UpdateErrorKind.INSTALLER_PERMISSION)
+            if (updateState.needsUnknownSourcesPermission &&
+                (updateState.updateAvailable || updateState.errorKind == UpdateErrorKind.INSTALLER_PERMISSION)
+            ) {
+                OutlinedButton(
+                    onClick = onOpenUnknownSourcesSettings,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("dialog_allow_install_apps_button"),
                 ) {
-                    OutlinedButton(
-                        onClick = onOpenUnknownSourcesSettings,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .minimumInteractiveComponentSize()
-                            .testTag("dialog_allow_install_apps_button"),
-                    ) {
-                        Text(stringResource(R.string.action_allow_unknown_apps))
-                    }
-                }
-
-                if (updateState.updateAvailable) {
-                    OutlinedButton(
-                        onClick = onOpenReleasePage,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .minimumInteractiveComponentSize()
-                            .testTag("dialog_open_release_page_button"),
-                    ) {
-                        Text("Open Release in Browser")
-                    }
+                    Text(stringResource(R.string.action_allow_unknown_apps))
                 }
             }
-        },
-        confirmButton = {
+
+            if (updateState.updateAvailable) {
+                OutlinedButton(
+                    onClick = onOpenReleasePage,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("dialog_open_release_page_button"),
+                ) {
+                    Text("Open Release in Browser")
+                }
+            }
+        }
+
+        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.22f))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (updateState.updateAvailable) {
+                TextButton(
+                    onClick = onCheckNow,
+                    enabled = !updateState.isChecking && !updateState.isDownloadingApk,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("dialog_check_update_button"),
+                ) {
+                    Text("Recheck")
+                }
+            }
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.minimumInteractiveComponentSize(),
+            ) {
+                Text("Close")
+            }
+            Spacer(Modifier.width(8.dp))
             if (updateState.updateAvailable) {
                 Button(
                     onClick = {
@@ -2947,29 +3077,8 @@ private fun GitHubUpdateDialog(
                     Text("Check Now")
                 }
             }
-        },
-        dismissButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (updateState.updateAvailable) {
-                    TextButton(
-                        onClick = onCheckNow,
-                        enabled = !updateState.isChecking && !updateState.isDownloadingApk,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("dialog_check_update_button"),
-                    ) {
-                        Text("Recheck")
-                    }
-                }
-                TextButton(
-                    onClick = onDismiss,
-                    modifier = Modifier.minimumInteractiveComponentSize(),
-                ) {
-                    Text("Close")
-                }
-            }
-        },
-    )
+        }
+    }
 }
 
 @Composable

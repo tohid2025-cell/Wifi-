@@ -359,6 +359,7 @@ data class Mt7601uPassiveScanResult(
     val summaryHeadline: String,
     val failed: Boolean = false,
     val failureReason: String? = null,
+    val detachWarning: String? = null,
 )
 
 data class Mt7601uActiveScanResponder(
@@ -399,6 +400,7 @@ data class Mt7601uActiveScanResult(
     val summaryHeadline: String,
     val failed: Boolean = false,
     val failureReason: String? = null,
+    val detachWarning: String? = null,
 )
 
 data class Mt7601uTxStatEntry(
@@ -1136,6 +1138,8 @@ data class UsbSwitcherUiState(
     val quickConnectStatus: QuickConnectStatus = QuickConnectStatus.Idle,
     val isQuickScanOrConnectRunning: Boolean = false,
     val keepRunningInBackground: Boolean = true,
+    val floatingSignalBubbleEnabled: Boolean = false,
+    val vpnAppRouting: VpnAppRoutingUiState = VpnAppRoutingUiState(),
     val runAllState: RunAllState = RunAllState(),
     val lastDetachedVidPid: String? = null,
     val lastAttachedVidPid: String? = null,

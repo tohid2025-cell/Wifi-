@@ -132,4 +132,29 @@ class FailureDiagnosticsEngineTest {
         assertFalse(stage1Report.rankedCauses.any { it.id == "apk_install_permission" })
         assertFalse(stage1Report.registerCounterSummary.contains("rate_ctl=0x4007"))
     }
+
+    @Test
+    fun `usb detached ranks otg power or cable first and suppresses mcu calibration and replug causes`() {
+        val report = FailureDiagnosticsEngine.analyze(
+            FailureDiagnosticInput(
+                failingItem = "Step 10 Calibration",
+                errorText = "USB DETACHED while running RXDC calibration (controlTransfer ret=-1 ENODEV)",
+                domain = DiagnosticDomain.WIFI_STEP_OR_LINK,
+                comReg0Hex = "0x00000000",
+                macSysCtrlHex = "0x0000000C",
+                recentLogs = listOf(
+                    LogEntry(1L, "12:02:00", LogLevel.ERROR, "USB DETACHED during controlTransfer ret=-1"),
+                    LogEntry(2L, "12:02:01", LogLevel.ERROR, "Calibration convergence timeout & MAC_SYS_CTRL != 0"),
+                ),
+            ),
+        )
+
+        assertTrue(report.rankedCauses.isNotEmpty())
+        val top = report.rankedCauses.first()
+        assertEquals("usb_otg_power_cable", top.id)
+        assertEquals(CauseLikelihood.HIGH, top.likelihood)
+        assertFalse(report.rankedCauses.any { it.id == "mcu_timeout" })
+        assertFalse(report.rankedCauses.any { it.id == "calibration_converge_fail" })
+        assertFalse(report.rankedCauses.any { it.id == "dongle_needs_replug" })
+    }
 }

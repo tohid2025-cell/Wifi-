@@ -147,6 +147,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             savedSsids = initialSavedSsids,
             quickConnectStatus = QuickConnectStatus.Idle,
             keepRunningInBackground = BackgroundPersistencePrefs.isKeepRunningInBackground(appContext),
+            floatingSignalBubbleEnabled = BackgroundPersistencePrefs.isFloatingBubbleEnabled(appContext),
+            vpnAppRouting = VpnAppRoutingStore.loadUiState(appContext, Mt7601uVpnController.isActive()),
             customHexInput = ScsiBotProtocol.DEFAULT_PRESETS.first().hexPayload,
             secondaryHexInput = ScsiBotProtocol.DEFAULT_PRESETS.first().secondaryHexPayload,
             firmwareState = FirmwareUiState(
@@ -155,6 +157,10 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             updateState = UpdateUiState(
                 autoCheckEnabled = GitHubRepoConfig.isAutoCheckEnabled(appContext),
                 updatedToVersionLabel = GitHubRepoConfig.detectUpdatedVersionBanner(appContext),
+                updateCacheSizeBytes = run {
+                    ApkUpdateInstaller.cleanupUpdateCache(appContext)
+                    ApkUpdateInstaller.getUpdateCacheSizeBytes(appContext)
+                },
             ),
         ),
     )
@@ -524,6 +530,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
         viewModelScope.launch {
             Mt7601uVpnController.snapshot.collect { vSnap ->
+                val isVpnActiveNow = vSnap.state == VpnBridgeState.ACTIVE || vSnap.state == VpnBridgeState.STARTING
+                val needsReconnectNow = VpnAppRoutingStore.needsReconnectToApply(appContext, isVpnActiveNow)
                 _uiState.update { current ->
                     val wifiDev = current.targetWifiDevice
                     val nextPhase = when (vSnap.state) {
@@ -540,6 +548,11 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                             vSnap.statusText
                         } else {
                             current.vpnStatusNote
+                        },
+                        vpnAppRouting = if (current.vpnAppRouting.needsReconnectToApply != needsReconnectNow) {
+                            current.vpnAppRouting.copy(needsReconnectToApply = needsReconnectNow)
+                        } else {
+                            current.vpnAppRouting
                         },
                         phase = nextPhase,
                     )
@@ -4199,6 +4212,77 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         )
     }
 
+    fun setFloatingSignalBubbleEnabled(enabled: Boolean) {
+        BackgroundPersistencePrefs.setFloatingBubbleEnabled(appContext, enabled)
+        _uiState.update { it.copy(floatingSignalBubbleEnabled = enabled) }
+        val refreshIntent = Intent(appContext, Mt7601uSessionService::class.java).apply {
+            action = Mt7601uSessionService.ACTION_REFRESH_BUBBLE
+        }
+        runCatching { appContext.startService(refreshIntent) }
+        appendLog(
+            LogLevel.INFO,
+            "Settings: Floating signal bubble ${if (enabled) "ENABLED" else "DISABLED"}",
+            null,
+        )
+    }
+
+    fun refreshVpnAppRouting() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val routingState = VpnAppRoutingStore.loadUiState(appContext, Mt7601uVpnController.isActive())
+            _uiState.update { it.copy(vpnAppRouting = routingState) }
+        }
+    }
+
+    fun setVpnRoutingMode(mode: VpnAppRoutingMode) {
+        VpnAppRoutingStore.setMode(appContext, mode)
+        refreshVpnAppRouting()
+    }
+
+    fun setAppRoutedThroughDongle(packageName: String, routeThroughDongle: Boolean) {
+        VpnAppRoutingStore.setAppRoutedThroughDongle(appContext, packageName, routeThroughDongle)
+        refreshVpnAppRouting()
+    }
+
+    fun resetVpnAppRouting() {
+        VpnAppRoutingStore.resetRoutingDefaults(appContext)
+        refreshVpnAppRouting()
+    }
+
+    fun reconnectToApplyVpnRouting() {
+        val sessionReady = Mt7601uSessionController.isDataPathReady()
+        val vpnWasActive = Mt7601uVpnController.isActive() ||
+            _uiState.value.vpnSnapshot.state != VpnBridgeState.IDLE
+        if (!sessionReady) {
+            if (vpnWasActive) {
+                disconnectFullSequence()
+            }
+            return
+        }
+        viewModelScope.launch {
+            val prevTransition = supervisorInReconnectOrTransition
+            supervisorInReconnectOrTransition = true
+            try {
+                appendBothDirect(
+                    LogLevel.STEP,
+                    "Applying per-app VPN routing (restarting TUN interface)...",
+                    null,
+                )
+                stopVpnForSupervisorAndAwaitIdle("Apply per-app VPN routing")
+                delay(150L)
+                Mt7601uVpnController.startVpn(
+                    context = appContext,
+                    config = Mt7601uVpnController.PendingVpnConfig(
+                        log = ::appendCompactDirect,
+                        fullLog = ::appendFullOnly,
+                    ),
+                )
+                refreshVpnAppRouting()
+            } finally {
+                supervisorInReconnectOrTransition = prevTransition
+            }
+        }
+    }
+
     fun toggleAppBlocked(packageName: String, uid: Int, blocked: Boolean) {
         Mt7601uVpnController.toggleAppBlocked(
             context = appContext,
@@ -4214,6 +4298,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
     fun refreshAppsTraffic() {
         Mt7601uVpnController.refreshAppsSnapshot(appContext)
+        refreshVpnAppRouting()
     }
 
     // ==================== STEP 17b: ANDROID VPNSERVICE RAW IPV4 BRIDGE ====================
@@ -6062,6 +6147,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             res.fold(
                 onSuccess = { apkFile ->
                     appendLog(LogLevel.SUCCESS, "Update APK downloaded (${apkFile.length()} B)", apkFile.name)
+                    val cacheBytes = ApkUpdateInstaller.getUpdateCacheSizeBytes(appContext)
                     _uiState.update { cur ->
                         cur.copy(
                             updateState = cur.updateState.copy(
@@ -6070,6 +6156,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                                 downloadedApkPath = apkFile.absolutePath,
                                 errorKind = UpdateErrorKind.NONE,
                                 installFailureReport = null,
+                                updateCacheSizeBytes = cacheBytes,
                                 statusMessage = "Verifying APK checks...",
                             ),
                         )
@@ -6079,6 +6166,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 onFailure = { err ->
                     val errMsg = err.message ?: "APK download failed"
                     appendLog(LogLevel.ERROR, "APK download failed", errMsg)
+                    ApkUpdateInstaller.cleanupUpdateCache(appContext)
+                    val remainingCache = ApkUpdateInstaller.getUpdateCacheSizeBytes(appContext)
                     val report = ApkInstallDiagnostics.analyzeInstallFailure(
                         preCheck = null,
                         installerStatus = null,
@@ -6090,6 +6179,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         cur.copy(
                             updateState = cur.updateState.copy(
                                 isDownloadingApk = false,
+                                downloadedApkPath = null,
+                                updateCacheSizeBytes = remainingCache,
                                 errorKind = UpdateErrorKind.DOWNLOAD_FAILED,
                                 lastErrorWasManual = true,
                                 installFailureReport = report,
@@ -6150,6 +6241,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
         if (!preCheck.passed) {
             val failMsg = preCheck.firstFailureMessage ?: "Pre-install verification failed."
+            ApkUpdateInstaller.cleanupUpdateCache(appContext)
+            val remainingCache = ApkUpdateInstaller.getUpdateCacheSizeBytes(appContext)
             val report = ApkInstallDiagnostics.analyzeInstallFailure(
                 preCheck = preCheck,
                 installerStatus = null,
@@ -6163,6 +6256,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     updateState = it.updateState.copy(
                         needsUnknownSourcesPermission = false,
                         isInstallingApk = false,
+                        downloadedApkPath = null,
+                        updateCacheSizeBytes = remainingCache,
                         errorKind = UpdateErrorKind.PRECHECK_FAILED,
                         lastErrorWasManual = true,
                         preInstallVerification = preCheck,
@@ -6204,6 +6299,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 },
                 onFailure = { err ->
                     activeInstallSessionId = -1
+                    ApkUpdateInstaller.cleanupUpdateCache(appContext)
+                    val remainingCache = ApkUpdateInstaller.getUpdateCacheSizeBytes(appContext)
                     val msg = "PackageInstaller failed: ${err.message ?: err::class.java.simpleName}"
                     appendLog(LogLevel.ERROR, msg)
                     val stillCanInstall = ApkUpdateInstaller.canRequestPackageInstalls(appContext)
@@ -6218,6 +6315,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         it.copy(
                             updateState = it.updateState.copy(
                                 isInstallingApk = false,
+                                downloadedApkPath = null,
+                                updateCacheSizeBytes = remainingCache,
                                 needsUnknownSourcesPermission = !stillCanInstall,
                                 errorKind = UpdateErrorKind.INSTALL_FAILED,
                                 lastErrorWasManual = true,
@@ -6251,6 +6350,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         }
                     }.onFailure { err ->
                         activeInstallSessionId = -1
+                        ApkUpdateInstaller.cleanupUpdateCache(appContext)
+                        val remainingCache = ApkUpdateInstaller.getUpdateCacheSizeBytes(appContext)
                         val msg = "Unable to launch system install prompt: ${err.message}"
                         val canInstall = ApkUpdateInstaller.canRequestPackageInstalls(appContext)
                         val report = ApkInstallDiagnostics.analyzeInstallFailure(
@@ -6264,6 +6365,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                             cur.copy(
                                 updateState = cur.updateState.copy(
                                     isInstallingApk = false,
+                                    downloadedApkPath = null,
+                                    updateCacheSizeBytes = remainingCache,
                                     errorKind = UpdateErrorKind.INSTALL_FAILED,
                                     lastErrorWasManual = true,
                                     installFailureReport = report,
@@ -6277,6 +6380,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
             PackageInstaller.STATUS_SUCCESS -> {
                 activeInstallSessionId = -1
+                ApkUpdateInstaller.cleanupUpdateCache(appContext)
+                val remainingCache = ApkUpdateInstaller.getUpdateCacheSizeBytes(appContext)
                 val rawLabel = currentUpd.cleanVersionLabel
                     ?: currentUpd.releaseTag
                     ?: BuildConfig.VERSION_NAME
@@ -6293,6 +6398,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         updateState = cur.updateState.copy(
                             isInstallingApk = false,
                             updateAvailable = false,
+                            downloadedApkPath = null,
+                            updateCacheSizeBytes = remainingCache,
                             updatedToVersionLabel = cleanLabel,
                             errorKind = UpdateErrorKind.NONE,
                             lastErrorWasManual = false,
@@ -6307,6 +6414,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
             else -> {
                 activeInstallSessionId = -1
+                ApkUpdateInstaller.cleanupUpdateCache(appContext)
+                val remainingCache = ApkUpdateInstaller.getUpdateCacheSizeBytes(appContext)
                 val canInstall = ApkUpdateInstaller.canRequestPackageInstalls(appContext)
                 val report = ApkInstallDiagnostics.analyzeInstallFailure(
                     preCheck = currentUpd.preInstallVerification,
@@ -6324,6 +6433,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     cur.copy(
                         updateState = cur.updateState.copy(
                             isInstallingApk = false,
+                            downloadedApkPath = null,
+                            updateCacheSizeBytes = remainingCache,
                             needsUnknownSourcesPermission = !canInstall,
                             errorKind = if (!canInstall) {
                                 UpdateErrorKind.INSTALLER_PERMISSION
@@ -6340,6 +6451,24 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 }
             }
         }
+    }
+
+    fun clearUpdateApkCache() {
+        val freed = ApkUpdateInstaller.cleanupUpdateCache(appContext)
+        val remaining = ApkUpdateInstaller.getUpdateCacheSizeBytes(appContext)
+        _uiState.update { cur ->
+            cur.copy(
+                updateState = cur.updateState.copy(
+                    downloadedApkPath = null,
+                    updateCacheSizeBytes = remaining,
+                ),
+            )
+        }
+        appendLog(
+            LogLevel.INFO,
+            "Cleared update APK cache (${ApkUpdateInstaller.formatCacheSizeBytes(freed)})",
+            null,
+        )
     }
 
     fun markUpdateDownloadOpened() {
@@ -9713,6 +9842,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     is Mt7601uPassiveScanner.PassiveScanOutcome.Completed -> {
                         passiveOk = true
                         val result = passiveOutcome.result
+                        result.detachWarning?.let { appendLog(LogLevel.WARN, it) }
                         _uiState.update { st ->
                             st.copy(
                                 isRunningPassiveScan = false,
@@ -9796,6 +9926,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     is Mt7601uActiveScanner.ActiveScanOutcome.Completed -> {
                         activeOk = true
                         val result = activeOutcome.result
+                        result.detachWarning?.let { appendLog(LogLevel.WARN, it) }
                         _uiState.update { st ->
                             st.copy(
                                 isRunningActiveScan = false,

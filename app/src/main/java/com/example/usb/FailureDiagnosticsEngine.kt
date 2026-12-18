@@ -122,6 +122,14 @@ object FailureDiagnosticsEngine {
         }
         val logTextLower = logStrings.joinToString("\n").lowercase(Locale.US)
         val allTextLower = "$combinedText\n$logTextLower"
+        val hasUsbDetachEvidence = allTextLower.contains("usb detached") ||
+            allTextLower.contains("device detached") ||
+            allTextLower.contains("enodev") ||
+            allTextLower.contains("unplugged") ||
+            (
+                (allTextLower.contains("detached") || allTextLower.contains("replug") || allTextLower.contains("removed")) &&
+                    (allTextLower.contains("controltransfer") || allTextLower.contains("ret=-1") || allTextLower.contains("returned -1"))
+                )
 
         val registerCounterParts = buildList {
             if (isWifiDomain) {
@@ -282,7 +290,7 @@ object FailureDiagnosticsEngine {
         }
 
         // 5. MCU command timeout / EP0 controlTransfer stall (Wi-Fi or Stage-1 USB domain)
-        if (isWifiDomain || isStage1Domain) {
+        if ((isWifiDomain || isStage1Domain) && !hasUsbDetachEvidence) {
             var score = 0
             val evidence = mutableListOf<String>()
             if (allTextLower.contains("mcu") && (allTextLower.contains("timeout") || allTextLower.contains("no response") || allTextLower.contains("fail"))) {
@@ -313,11 +321,19 @@ object FailureDiagnosticsEngine {
         if (isWifiDomain || isStage1Domain) {
             var score = 0
             val evidence = mutableListOf<String>()
+            if (hasUsbDetachEvidence) {
+                score = 120
+                evidence += findMatchingLogLines(logStrings, "usb detached", "detached", "enodev", "controltransfer", "ret=-1", input.errorText)
+                if (evidence.isEmpty()) {
+                    evidence += "USB detached or detach-linked controlTransfer ret=-1 detected"
+                }
+            }
             if (input.usbTxFailures > 0L || input.usbRxFailures > 0L) {
                 score += 55
                 evidence += "usbTxFailures=${input.usbTxFailures}, usbRxFailures=${input.usbRxFailures}"
             }
             if (allTextLower.contains("usb detached") ||
+                allTextLower.contains("device detached") ||
                 allTextLower.contains("bulktransfer") ||
                 allTextLower.contains("claiminterface") ||
                 allTextLower.contains("claim interface") ||
@@ -326,10 +342,14 @@ object FailureDiagnosticsEngine {
                 allTextLower.contains("power") ||
                 allTextLower.contains("otg") ||
                 allTextLower.contains("enodev") ||
-                allTextLower.contains("urb")
+                allTextLower.contains("urb") ||
+                allTextLower.contains("detached")
             ) {
                 score += 45
                 evidence += findMatchingLogLines(logStrings, "detached", "bulk", "claim", "opendevice", "connection", "urb", input.errorText)
+            }
+            if (hasUsbDetachEvidence) {
+                score = maxOf(score, 120)
             }
             if (score >= 25) {
                 candidates += DiagnosedCause(
@@ -344,7 +364,7 @@ object FailureDiagnosticsEngine {
         }
 
         // 7. Dongle stuck / needs replug / Mass Storage mode / MAC_SYS_CTRL not 0 (Wi-Fi domain only)
-        if (isWifiDomain) {
+        if (isWifiDomain && !hasUsbDetachEvidence) {
             var score = 0
             val evidence = mutableListOf<String>()
             if (allTextLower.contains("148f:2878") ||
@@ -440,7 +460,7 @@ object FailureDiagnosticsEngine {
         }
 
         // 10. Calibration / RXDC / BBP convergence failure (Wi-Fi domain only)
-        if (isWifiDomain) {
+        if (isWifiDomain && !hasUsbDetachEvidence) {
             var score = 0
             val evidence = mutableListOf<String>()
             if (itemLower.contains("cal") || itemLower.contains("rxdc") || itemLower.contains("bbp") || itemLower.contains("rf")) {

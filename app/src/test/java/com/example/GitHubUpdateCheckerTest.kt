@@ -5,6 +5,7 @@ import android.content.pm.PackageInstaller
 import androidx.test.core.app.ApplicationProvider
 import com.example.update.ApkInstallDiagnostics
 import com.example.update.ApkInstallVerifier
+import com.example.update.ApkUpdateInstaller
 import com.example.update.GitHubApiFetcher
 import com.example.update.GitHubHttpResponse
 import com.example.update.GitHubRepoConfig
@@ -331,5 +332,30 @@ class GitHubUpdateCheckerTest {
         )
         assertNull(afterClear.installFailureReport)
         assertNotNull(afterClear.updatedToVersionLabel)
+    }
+
+    @Test
+    fun `apkUpdateInstaller computes cache size formats bytes and deletes apk_updates cleanly`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        ApkUpdateInstaller.cleanupUpdateCache(context)
+        assertEquals(0L, ApkUpdateInstaller.getUpdateCacheSizeBytes(context))
+        assertEquals("0 B", ApkUpdateInstaller.formatCacheSizeBytes(0L))
+        assertEquals("512 B", ApkUpdateInstaller.formatCacheSizeBytes(512L))
+        assertEquals("2.0 KB", ApkUpdateInstaller.formatCacheSizeBytes(2048L))
+        assertEquals("1.50 MB", ApkUpdateInstaller.formatCacheSizeBytes((1.5 * 1024 * 1024).toLong()))
+
+        val cacheDir = ApkUpdateInstaller.updateCacheDir(context).apply { mkdirs() }
+        val dummyApk = File(cacheDir, "USB-Switcher-v1.42.apk").apply { writeBytes(ByteArray(4096) { 0x5A }) }
+        val nestedDir = File(cacheDir, "partial").apply { mkdirs() }
+        File(nestedDir, "chunk.tmp").writeBytes(ByteArray(1024) { 0x11 })
+
+        assertTrue(dummyApk.exists())
+        assertEquals(5120L, ApkUpdateInstaller.getUpdateCacheSizeBytes(context))
+
+        val freed = ApkUpdateInstaller.cleanupUpdateCache(context)
+        assertEquals(5120L, freed)
+        assertEquals(0L, ApkUpdateInstaller.getUpdateCacheSizeBytes(context))
+        assertFalse(dummyApk.exists())
+        assertFalse(nestedDir.exists())
     }
 }

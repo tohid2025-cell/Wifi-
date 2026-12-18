@@ -26,13 +26,17 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.SignalWifi4Bar
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -40,6 +44,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.runtime.Composable
@@ -63,20 +68,26 @@ import com.example.BuildConfig
 import com.example.R
 import com.example.ui.theme.GlassCard
 import com.example.ui.theme.GlassSurface
+import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.update.ApkUpdateInstaller
 import com.example.update.GitHubRepoConfig
 import com.example.update.UpdateErrorKind
 import com.example.update.UpdateUiState
+import com.example.usb.FloatingSignalBubbleManager
 
 @Composable
 fun SettingsScreen(
     keepRunningInBackground: Boolean,
     onSetKeepRunningInBackground: (Boolean) -> Unit,
     onShowMessage: (String) -> Unit,
+    floatingSignalBubbleEnabled: Boolean = false,
+    onSetFloatingSignalBubbleEnabled: (Boolean) -> Unit = {},
     updateState: UpdateUiState = UpdateUiState(),
     onCheckUpdatesNow: () -> Unit = {},
     onSetAutoUpdate: (Boolean) -> Unit = {},
     onOpenUpdateDialog: () -> Unit = {},
     onDismissUpdateNotice: () -> Unit = {},
+    onClearUpdateCache: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -88,6 +99,10 @@ fun SettingsScreen(
     var hasNotificationPermission by remember {
         mutableStateOf(readNotificationPermissionGranted(context))
     }
+    var hasOverlayPermission by remember {
+        mutableStateOf(FloatingSignalBubbleManager.canDrawOverlays(context))
+    }
+    val isXiaomiDevice = remember { FloatingSignalBubbleManager.isXiaomiOrHyperOs() }
 
     val notificationPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -103,11 +118,29 @@ fun SettingsScreen(
             if (event == Lifecycle.Event.ON_RESUME) {
                 isIgnoringBatteryOpt = readIsIgnoringBatteryOptimizations(context)
                 hasNotificationPermission = readNotificationPermissionGranted(context)
+                hasOverlayPermission = FloatingSignalBubbleManager.canDrawOverlays(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    val openOverlayPermissionSettings: () -> Unit = {
+        val launched = runCatching {
+            context.startActivity(FloatingSignalBubbleManager.buildOverlayPermissionIntent(context))
+        }.isSuccess
+        if (!launched) {
+            onShowMessage("Unable to open 'Display over other apps' settings on this device.")
+        }
+    }
+
+    val openMiuiPopupSettings: () -> Unit = {
+        val intent = FloatingSignalBubbleManager.buildMiuiPopupPermissionIntent(context)
+        val launched = intent != null && runCatching { context.startActivity(intent) }.isSuccess
+        if (!launched) {
+            openAppSettingsFallback(context, onShowMessage)
         }
     }
 
@@ -289,6 +322,149 @@ fun SettingsScreen(
                     }
                 }
 
+                // Card 1a: Floating Signal Bubble
+                GlassCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_floating_bubble_card"),
+                    shape = RoundedCornerShape(16.dp),
+                    accentBorderColor = if (floatingSignalBubbleEnabled && hasOverlayPermission) {
+                        MaterialTheme.colorScheme.tertiary
+                    } else {
+                        MaterialTheme.colorScheme.primary
+                    },
+                    accentBorderAlpha = if (floatingSignalBubbleEnabled) 0.55f else 0.34f,
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.SignalWifi4Bar,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(24.dp),
+                            )
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.label_floating_signal_bubble),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    text = stringResource(R.string.subtitle_floating_signal_bubble),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = floatingSignalBubbleEnabled,
+                                onCheckedChange = { wantEnabled ->
+                                    onSetFloatingSignalBubbleEnabled(wantEnabled)
+                                    if (wantEnabled && !FloatingSignalBubbleManager.canDrawOverlays(context)) {
+                                        onShowMessage("Enable 'Display over other apps' for USB Switcher to show the floating signal bubble.")
+                                        openOverlayPermissionSettings()
+                                    }
+                                },
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("settings_floating_bubble_switch"),
+                            )
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (hasOverlayPermission) {
+                                MaterialTheme.colorScheme.tertiaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.secondaryContainer
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Icon(
+                                    imageVector = if (hasOverlayPermission) {
+                                        Icons.Rounded.CheckCircle
+                                    } else {
+                                        Icons.Rounded.Layers
+                                    },
+                                    contentDescription = null,
+                                    tint = if (hasOverlayPermission) {
+                                        MaterialTheme.colorScheme.onTertiaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSecondaryContainer
+                                    },
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Text(
+                                    text = if (hasOverlayPermission) {
+                                        stringResource(R.string.status_overlay_permission_granted)
+                                    } else {
+                                        stringResource(R.string.status_overlay_permission_missing)
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (hasOverlayPermission) {
+                                        MaterialTheme.colorScheme.onTertiaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSecondaryContainer
+                                    },
+                                )
+                            }
+                        }
+
+                        if (!hasOverlayPermission) {
+                            Button(
+                                onClick = openOverlayPermissionSettings,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("settings_grant_overlay_button"),
+                            ) {
+                                Text(stringResource(R.string.action_allow_display_over_apps))
+                            }
+                        }
+
+                        if (isXiaomiDevice) {
+                            GlassSurface(
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.body_xiaomi_popup_hint),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    OutlinedButton(
+                                        onClick = openMiuiPopupSettings,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("settings_miui_popup_button"),
+                                    ) {
+                                        Text(stringResource(R.string.action_xiaomi_popup_permission))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Card 1b: App Updates (Dual-Repo GitHub Releases)
                 GlassCard(
                     modifier = Modifier
@@ -447,6 +623,47 @@ fun SettingsScreen(
                                 )
                             }
                         }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = stringResource(R.string.label_update_apk_cache),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    text = ApkUpdateInstaller.formatCacheSizeBytes(updateState.updateCacheSizeBytes),
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                    ),
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.testTag("settings_update_cache_size"),
+                                )
+                            }
+                            TextButton(
+                                onClick = onClearUpdateCache,
+                                enabled = !updateState.isDownloadingApk && !updateState.isInstallingApk,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("settings_clear_update_cache_button"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.DeleteSweep,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    text = stringResource(R.string.action_clear),
+                                    modifier = Modifier.padding(start = 4.dp),
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -544,6 +761,14 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+}
+
+private fun openAppSettingsFallback(context: Context, onShowMessage: (String) -> Unit) {
+    val packageUri = Uri.parse("package:${context.packageName}")
+    val appDetailsIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri)
+    if (runCatching { context.startActivity(appDetailsIntent) }.isFailure) {
+        onShowMessage("Unable to open App Settings on this device.")
     }
 }
 

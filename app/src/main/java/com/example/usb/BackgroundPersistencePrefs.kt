@@ -9,6 +9,23 @@ import java.util.Locale
  */
 object BackgroundPersistencePolicy {
 
+    enum class SignalQualityTier(
+        val label: String,
+        val bars: Int,
+    ) {
+        DISCONNECTED("Disconnected", 0),
+        WEAK("Weak", 1),
+        MEDIUM("Medium", 2),
+        GOOD("Good", 3),
+        VERY_CLOSE("Very close", 4),
+    }
+
+    enum class BubbleSignalColor {
+        GREEN,
+        YELLOW,
+        RED,
+    }
+
     const val NOTIFICATION_CHANNEL_ID = "usb_switcher_session_channel"
     const val LEGACY_NOTIFICATION_CHANNEL_ID = "mt7601u_session_channel"
     const val NOTIFICATION_CHANNEL_NAME = "USB Switcher"
@@ -48,55 +65,64 @@ object BackgroundPersistencePolicy {
         return len in 8..63
     }
 
+    fun classifySignalTier(
+        rssiDbm: Int?,
+        state: SessionConnectionState,
+    ): SignalQualityTier {
+        if (state != SessionConnectionState.CONNECTED) return SignalQualityTier.DISCONNECTED
+        val rssi = rssiDbm ?: return SignalQualityTier.GOOD
+        return when {
+            rssi >= -50 -> SignalQualityTier.VERY_CLOSE
+            rssi >= -65 -> SignalQualityTier.GOOD
+            rssi >= -75 -> SignalQualityTier.MEDIUM
+            else -> SignalQualityTier.WEAK
+        }
+    }
+
+    fun bubbleColorForRssi(
+        rssiDbm: Int?,
+        state: SessionConnectionState,
+    ): BubbleSignalColor = when (classifySignalTier(rssiDbm, state)) {
+        SignalQualityTier.VERY_CLOSE,
+        SignalQualityTier.GOOD,
+        -> BubbleSignalColor.GREEN
+        SignalQualityTier.MEDIUM -> BubbleSignalColor.YELLOW
+        SignalQualityTier.WEAK,
+        SignalQualityTier.DISCONNECTED,
+        -> BubbleSignalColor.RED
+    }
+
+    /**
+     * Formats the persistent notification using ONLY signal strength/quality and rates.
+     * Network names (SSID) are intentionally omitted for privacy and notification clarity.
+     */
     fun formatConnectedNotification(
-        ssid: String,
-        txPhyMbps: Int?,
-        txPhyLabel: String?,
+        rssiDbm: Int?,
+        state: SessionConnectionState,
         liveTxMbps: Double,
         liveRxMbps: Double,
         vpnActive: Boolean,
         lastDropReason: String? = null,
     ): Pair<String, String> {
-        val cleanSsid = ssid.trim().ifBlank { "Wi-Fi" }
-        val title = if (vpnActive) {
-            "$cleanSsid · VPN Active"
-        } else {
-            cleanSsid
-        }
-        val phyPart = buildString {
-            append("Link ")
-            append(txPhyMbps ?: 54)
-            append("M")
-            if (!txPhyLabel.isNullOrBlank()) {
-                append(" (")
-                append(txPhyLabel)
-                append(")")
-            }
-        }
+        val tier = classifySignalTier(rssiDbm, state)
+        val dbmText = rssiDbm?.let { "$it dBm" } ?: "-- dBm"
+        val title = "${tier.label} ($dbmText)"
         val ratePart = String.format(
             Locale.US,
-            "TX %.1f / RX %.1f Mbps",
-            liveTxMbps.coerceAtLeast(0.0),
+            "↓ %.1f / ↑ %.1f Mbps",
             liveRxMbps.coerceAtLeast(0.0),
+            liveTxMbps.coerceAtLeast(0.0),
         )
+        val vpnPart = if (vpnActive) "VPN Active" else "Session Active"
         val dropSuffix = lastDropReason?.takeIf { it.isNotBlank() }?.let { " · Drop: $it" }.orEmpty()
-        val text = "$phyPart · $ratePart$dropSuffix"
+        val text = "$vpnPart · $ratePart$dropSuffix"
         return title to text
     }
 
     fun signalBarsForRssi(
         rssiDbm: Int?,
         state: SessionConnectionState,
-    ): Int {
-        if (state != SessionConnectionState.CONNECTED) return 0
-        val rssi = rssiDbm ?: return 3
-        return when {
-            rssi >= -55 -> 4
-            rssi >= -67 -> 3
-            rssi >= -78 -> 2
-            else -> 1
-        }
-    }
+    ): Int = classifySignalTier(rssiDbm, state).bars
 }
 
 /**
@@ -107,6 +133,7 @@ object BackgroundPersistencePrefs {
 
     private const val PREFS_NAME = "mt7601u_background_prefs"
     private const val KEY_KEEP_RUNNING_IN_BACKGROUND = "keep_running_in_background"
+    private const val KEY_FLOATING_BUBBLE_ENABLED = "floating_signal_bubble_enabled"
     private const val KEY_ACTIVE_RESTORE_PENDING = "active_restore_pending"
     private const val KEY_ACTIVE_RESTORE_SSID = "active_restore_ssid"
     private const val KEY_ACTIVE_RESTORE_VPN_ACTIVE = "active_restore_vpn_active"
@@ -125,6 +152,18 @@ object BackgroundPersistencePrefs {
         if (!enabled) {
             clearActiveSessionState(context)
         }
+    }
+
+    fun isFloatingBubbleEnabled(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_FLOATING_BUBBLE_ENABLED, false)
+    }
+
+    fun setFloatingBubbleEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_FLOATING_BUBBLE_ENABLED, enabled)
+            .apply()
     }
 
     fun saveActiveSessionState(

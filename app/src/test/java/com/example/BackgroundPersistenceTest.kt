@@ -1,6 +1,7 @@
 package com.example
 
 import com.example.usb.BackgroundPersistencePolicy
+import com.example.usb.FloatingBubblePolicy
 import com.example.usb.SessionConnectionState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -86,19 +87,65 @@ class BackgroundPersistenceTest {
     }
 
     @Test
-    fun connectedNotificationFormatsSsidAndLiveRatesWithoutSecrets() {
-        val (title, text) = BackgroundPersistencePolicy.formatConnectedNotification(
-            ssid = "Tawhid",
-            txPhyMbps = 65,
-            txPhyLabel = "HT MCS 7",
+    fun connectedNotificationFormatsSignalStrengthOnlyAndOmitsSsid() {
+        val secretSsid = "TawhidHome5G"
+        val (titleVeryClose, textVeryClose) = BackgroundPersistencePolicy.formatConnectedNotification(
+            rssiDbm = -45,
+            state = SessionConnectionState.CONNECTED,
             liveTxMbps = 12.4,
             liveRxMbps = 28.9,
             vpnActive = true,
             lastDropReason = null,
         )
-        assertEquals("Tawhid · VPN Active", title)
-        assertTrue(text.contains("Link 65M (HT MCS 7)"))
-        assertTrue(text.contains("TX 12.4 / RX 28.9 Mbps"))
+        assertEquals("Very close (-45 dBm)", titleVeryClose)
+        assertTrue(textVeryClose.contains("VPN Active"))
+        assertTrue(textVeryClose.contains("↓ 28.9 / ↑ 12.4 Mbps"))
+        assertFalse(titleVeryClose.contains(secretSsid))
+        assertFalse(textVeryClose.contains(secretSsid))
+
+        assertEquals(
+            "Good (-58 dBm)",
+            BackgroundPersistencePolicy.formatConnectedNotification(-58, SessionConnectionState.CONNECTED, 1.0, 2.0, true).first,
+        )
+        assertEquals(
+            "Medium (-70 dBm)",
+            BackgroundPersistencePolicy.formatConnectedNotification(-70, SessionConnectionState.CONNECTED, 1.0, 2.0, false).first,
+        )
+        assertEquals(
+            "Weak (-82 dBm)",
+            BackgroundPersistencePolicy.formatConnectedNotification(-82, SessionConnectionState.CONNECTED, 1.0, 2.0, true).first,
+        )
+    }
+
+    @Test
+    fun floatingBubbleColorAndSnapPolicyMatchSignalTiers() {
+        assertEquals(
+            BackgroundPersistencePolicy.BubbleSignalColor.GREEN,
+            BackgroundPersistencePolicy.bubbleColorForRssi(-50, SessionConnectionState.CONNECTED),
+        )
+        assertEquals(
+            BackgroundPersistencePolicy.BubbleSignalColor.GREEN,
+            BackgroundPersistencePolicy.bubbleColorForRssi(-65, SessionConnectionState.CONNECTED),
+        )
+        assertEquals(
+            BackgroundPersistencePolicy.BubbleSignalColor.YELLOW,
+            BackgroundPersistencePolicy.bubbleColorForRssi(-70, SessionConnectionState.CONNECTED),
+        )
+        assertEquals(
+            BackgroundPersistencePolicy.BubbleSignalColor.RED,
+            BackgroundPersistencePolicy.bubbleColorForRssi(-80, SessionConnectionState.CONNECTED),
+        )
+        assertEquals(
+            BackgroundPersistencePolicy.BubbleSignalColor.RED,
+            BackgroundPersistencePolicy.bubbleColorForRssi(-42, SessionConnectionState.IDLE),
+        )
+
+        val (line1, line2) = FloatingBubblePolicy.formatBubbleLines(-48, SessionConnectionState.CONNECTED)
+        assertEquals("-48 dBm", line1)
+        assertEquals("4/4", line2)
+
+        assertEquals(24, FloatingBubblePolicy.snapTargetX(currentX = 120, bubbleWidthPx = 128, screenWidthPx = 1080, edgeMarginPx = 24))
+        assertEquals(928, FloatingBubblePolicy.snapTargetX(currentX = 760, bubbleWidthPx = 128, screenWidthPx = 1080, edgeMarginPx = 24))
     }
 
     @Test

@@ -448,6 +448,7 @@ class Mt7601uVpnService : VpnService() {
                     ?: AndroidAppTrafficMonitor.buildOfflineSnapshot(this@Mt7601uVpnService)
                 Mt7601uVpnController.updateAppsSnapshot(endAppsSnap)
                 Mt7601uVpnController.attachService(null)
+                VpnAppRoutingStore.clearAppliedVpnSignature()
                 stopSelfCleanly()
             }
         }
@@ -482,7 +483,21 @@ class Mt7601uVpnService : VpnService() {
         for (dns in finalDns) {
             runCatching { builder.addDnsServer(dns) }
         }
-        return builder.establish()
+        val routing = VpnAppRoutingStore.resolveDirectivesForVpnBuilder(this)
+        if (routing.allowedPackages.isNotEmpty()) {
+            for (pkg in routing.allowedPackages) {
+                runCatching { builder.addAllowedApplication(pkg) }
+            }
+        } else if (routing.disallowedPackages.isNotEmpty()) {
+            for (pkg in routing.disallowedPackages) {
+                runCatching { builder.addDisallowedApplication(pkg) }
+            }
+        }
+        val tunFd = builder.establish()
+        if (tunFd != null) {
+            VpnAppRoutingStore.markAppliedInActiveVpn(this)
+        }
+        return tunFd
     }
 
     private fun isPrivateIpv4String(ip: String): Boolean {

@@ -35,9 +35,9 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `app version is v1_42 bundled firmware loads and aggregations default off`() {
-        assertEquals("1.42", BuildConfig.VERSION_NAME)
-        assertEquals(43, BuildConfig.VERSION_CODE)
+    fun `app version is v1_43 bundled firmware loads and aggregations default off`() {
+        assertEquals("1.43", BuildConfig.VERSION_NAME)
+        assertEquals(44, BuildConfig.VERSION_CODE)
         assertEquals(true, com.example.usb.FirmwareLoaderKnownGood.DEFAULT_SKIP_VENDOR_RESET)
         assertEquals(4096, com.example.usb.FirmwareLoaderKnownGood.DEFAULT_CHUNK_PAYLOAD_BYTES)
 
@@ -70,12 +70,19 @@ class ExampleRobolectricTest {
 
         val viewModel = UsbSwitcherViewModel(app)
         val firstLog = viewModel.uiState.value.logs.firstOrNull()
-        assertTrue("First log entry must exist and include v1.42", firstLog != null && firstLog.title.contains("v1.42"))
+        assertTrue("First log entry must exist and include v1.43", firstLog != null && firstLog.title.contains("v1.43"))
         assertEquals(11, viewModel.uiState.value.startupInitState.steps.size)
         assertTrue(viewModel.uiState.value.firmwareState.isBundled)
         assertTrue(viewModel.uiState.value.firmwareState.bundledLicenseText.isNotBlank())
         assertFalse(viewModel.uiState.value.updateState.showUpdateDialog)
         assertFalse(viewModel.uiState.value.updateState.lastErrorWasManual)
+        assertFalse(viewModel.uiState.value.floatingSignalBubbleEnabled)
+
+        viewModel.setFloatingSignalBubbleEnabled(true)
+        assertTrue(viewModel.uiState.value.floatingSignalBubbleEnabled)
+        assertTrue(com.example.usb.BackgroundPersistencePrefs.isFloatingBubbleEnabled(app))
+        viewModel.setFloatingSignalBubbleEnabled(false)
+        assertFalse(com.example.usb.BackgroundPersistencePrefs.isFloatingBubbleEnabled(app))
 
         viewModel.dismissStartupToHome()
         assertTrue(viewModel.uiState.value.startupInitState.completed)
@@ -96,9 +103,9 @@ class ExampleRobolectricTest {
         val lastLogs = viewModel.buildPlainTextLogs(lastN = 40)
         val fullLogs = viewModel.buildFullDetailedTextLogs()
         val summaryLogs = viewModel.buildCopySummaryLogs()
-        assertTrue(keyLogs.contains("v1.42"))
-        assertTrue(lastLogs.contains("v1.42"))
-        assertTrue(fullLogs.contains("v1.42"))
+        assertTrue(keyLogs.contains("v1.43"))
+        assertTrue(lastLogs.contains("v1.43"))
+        assertTrue(fullLogs.contains("v1.43"))
         assertFalse(keyLogs.contains(secretPassphrase))
         assertFalse(lastLogs.contains(secretPassphrase))
         assertFalse(fullLogs.contains(secretPassphrase))

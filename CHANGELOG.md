@@ -4,6 +4,33 @@ All notable changes to **USB Switcher** (no-root Android MT7601U driver + `VpnSe
 
 ---
 
+## [1.43] - 2026-12-18
+
+### Added & Improved — Glass UI, Tile Home Layout, Dongle Speed Page, Per-App VPN Control & Signal Bubble
+- **Layered iOS-Style Glass UI & Tiles Navigation (`GlassTheme.kt`, `HomeAndStartupUi.kt`, `UsbSwitcherScreen.kt`, `Mt7601uQuickConnectCard.kt`):**
+  - Added two-layer glassmorphism (`GlassCard` bottom layer + `GlassTopCard` elevated top layer + `GlassDialog` modal container) with RenderEffect blur on Android 12+ (`API 31+`) and frosted translucent fallback on Android 7–11, subtle inner specular highlights, hairline gradient borders, and mesh gradient background across screens and dialogs.
+  - Redesigned **Home** to feature the top dongle/Wi-Fi status hero card, a compact live **"Dongle speed"** meter, an app-style tile grid (**Speed**, **Apps**, **Diagnostics**, **Update**, **Dongle Info**, **Settings**, **Driver Lab**, **Speed Debug**) that opens dedicated full in-app pages with back navigation (`TopAppBar` back + `BackHandler`), and the Quick Connect Wi-Fi scanner.
+- **Dedicated Dongle Speed Page & Test History (`SpeedPage.kt`, `SpeedDebugConfig.kt`, `SpeedTestRunner.kt`, `DebugSpeedScreen.kt`):**
+  - Renamed and scoped throughput UI clearly as **"Dongle speed"** (`Mt7601uVpnController.currentVpnNetwork()`), keeping throughput tied exclusively to dongle VPN traffic.
+  - Added a dedicated full **SpeedPage** with live RX/TX meters, interactive Start/Stop test runner, test target URL selector, persistent test **History** (`MAX_SPEED_TEST_HISTORY = 20`, retained across counter resets) with Clear action, and expandable driver speed toggles.
+- **Per-App VPN Split-Tunnel Control (`VpnAppRoutingStore.kt`, `Mt7601uVpnService.kt`, `Mt7601uAppsTab.kt`, `UsbSwitcherViewModel.kt`):**
+  - Replaced `All apps` vs `Selected apps only` VPN routing controls cleanly inside the **Apps** screen with app launcher icons, search filter, per-app switches (dongle VPN vs phone network bypass via `VpnService.Builder.addAllowedApplication` / `addDisallowedApplication`), self-app protection, persistent preferences, and an inline Reconnect banner when changes require VPN restart.
+- **Signal-Only Notification & Floating Signal Bubble (`BackgroundPersistencePrefs.kt`, `Mt7601uSessionService.kt`, `FloatingSignalBubbleManager.kt`, `SettingsScreen.kt`, `AndroidManifest.xml`):**
+  - Updated the persistent foreground notification to show **only** signal strength (`Very close` `-30..-50`, `Good` `-51..-65`, `Medium` `-66..-75`, `Weak` `< -75` dBm), signal bar icon, VPN status, live RX/TX Mbps, and Disconnect action—never the Wi-Fi SSID.
+  - Added an optional edge-snapping draggable floating signal bubble (`SYSTEM_ALERT_WINDOW`, green/yellow/red ring + dBm/bars, never SSID) with guided overlay permission & MIUI/HyperOS pop-up settings controls inside **Settings**.
+- **USB Detach Diagnostics & Scan Restore Warnings (`FailureDiagnosticsEngine.kt`, `Mt7601uPassiveScanner.kt`, `Mt7601uActiveScanner.kt`):**
+  - Prioritized `"Insufficient USB OTG power, loose connector, or faulty OTG cable"` (`usb_otg_power_cable`, `HIGH`) as cause `#1` whenever `"USB DETACHED"` or detach-linked `controlTransfer ret=-1` / `ENODEV` appears, suppressing misleading `mcu_timeout`, `calibration_converge_fail`, and `dongle_needs_replug` causes.
+  - Downgraded `MAC_SYS_CTRL` cleanup verify failure in Step 12/13 due to USB detach to a non-fatal warning (`detachWarning` / `USB_DETACHED_IN_FINALLY`).
+- **Auto-Scrolling Step Lists & Update APK Cache Cleanup (`HomeAndStartupUi.kt`, `GitHubUpdateChecker.kt`, `SettingsScreen.kt`, `UsbSwitcherViewModel.kt`):**
+  - Switched startup and bring-up step overlays to `LazyColumn` with automatic scroll-to-latest-step tracking so the bottom step card never clips or scrolls off-screen.
+  - Added automatic deletion of `cacheDir/apk_updates` on app startup, install completion, and install/download failure, plus a live cache size indicator & **Clear** button in **Settings**.
+
+### Version, Tests & Docs
+- Bumped `versionCode` to `44` and `versionName` to `"1.43"` (preserving `applicationId`, keystore, and working MT7601U driver/VPN pipeline).
+- Updated and expanded unit/Robolectric tests (`ExampleRobolectricTest.kt`, `BackgroundPersistenceTest.kt`, `FailureDiagnosticsEngineTest.kt`, `GitHubUpdateCheckerTest.kt`, `Mt7601uPassiveScannerTest.kt`, `Mt7601uActiveScannerTest.kt`, `VpnAppRoutingTest.kt`, `SpeedTestHistoryTest.kt`), `README.md`, and `CHANGELOG.md`.
+
+---
+
 ## [1.42] - 2026-12-18
 
 ### Fixed & Improved — Permanent Release Signing, Single-Repo Auto-Update & `PackageInstaller` Diagnostics
