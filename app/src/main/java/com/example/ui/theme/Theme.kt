@@ -26,11 +26,11 @@ private val DarkColorScheme = darkColorScheme(
     onErrorContainer = Color(0xFFFECDD3),
     background = ConsoleBgDark,
     onBackground = Color(0xFFE2E8F0),
-    surface = ConsoleSurfaceDark,
+    surface = GlassCardFill.copy(alpha = 0.68f),
     onSurface = Color(0xFFE2E8F0),
-    surfaceVariant = ConsoleSurfaceVariantDark,
+    surfaceVariant = GlassCardElevatedFill.copy(alpha = 0.56f),
     onSurfaceVariant = SlateMutedDark,
-    outline = ConsoleOutlineDark,
+    outline = GlassCardBorderBright.copy(alpha = 0.34f),
 )
 
 private val LightColorScheme = lightColorScheme(
@@ -61,10 +61,10 @@ private val LightColorScheme = lightColorScheme(
 
 @Composable
 fun UsbSwitcherTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
+    darkTheme: Boolean = true,
     content: @Composable () -> Unit,
 ) {
-    val colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme
+    val colorScheme = if (darkTheme) DarkColorScheme else DarkColorScheme
 
     MaterialTheme(
         colorScheme = colorScheme,

@@ -55,6 +55,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -64,6 +65,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.ui.theme.GlassCard
+import com.example.ui.theme.GlassCardFill
+import com.example.ui.theme.GlassMeshBackground
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.usb.DiagnosisItem
 import com.example.usb.DiagnosisSeverity
@@ -78,6 +82,7 @@ import com.example.usb.PingTargetStatus
 import com.example.usb.SessionConnectionState
 import com.example.usb.SpeedDebugController
 import com.example.usb.SpeedDebugTelemetry
+import com.example.usb.WebHealthSiteResult
 import java.util.Locale
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -141,63 +146,64 @@ fun DiagnosticsScreen(
         }
     }
 
-    Scaffold(
-        modifier = modifier.fillMaxSize(),
-        contentWindowInsets = WindowInsets.safeDrawing,
-        containerColor = MaterialTheme.colorScheme.background,
-        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
-        topBar = {
-            TopAppBar(
-                navigationIcon = {
-                    IconButton(
-                        onClick = onClose,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("diagnostics_back_button"),
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                            contentDescription = "Back",
-                        )
-                    }
-                },
-                title = {
-                    Column {
-                        Text(
-                            text = stringResource(R.string.title_speed_diagnosis),
-                            style = MaterialTheme.typography.titleMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = diag.phase,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                },
-                actions = {
-                    IconButton(
-                        onClick = { copyReportAction() },
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("diagnostics_copy_top_button"),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.ContentCopy,
-                            contentDescription = stringResource(R.string.action_copy_report),
-                        )
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background,
-                    titleContentColor = MaterialTheme.colorScheme.onBackground,
-                ),
-            )
-        },
-    ) { innerPadding ->
+    GlassMeshBackground(modifier = modifier) {
+        Scaffold(
+            modifier = Modifier.fillMaxSize(),
+            contentWindowInsets = WindowInsets.safeDrawing,
+            containerColor = Color.Transparent,
+            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+            topBar = {
+                TopAppBar(
+                    navigationIcon = {
+                        IconButton(
+                            onClick = onClose,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("diagnostics_back_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                contentDescription = "Back",
+                            )
+                        }
+                    },
+                    title = {
+                        Column {
+                            Text(
+                                text = stringResource(R.string.title_speed_diagnosis),
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = diag.phase,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    },
+                    actions = {
+                        IconButton(
+                            onClick = { copyReportAction() },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("diagnostics_copy_top_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentCopy,
+                                contentDescription = stringResource(R.string.action_copy_report),
+                            )
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = GlassCardFill.copy(alpha = 0.56f),
+                        titleContentColor = MaterialTheme.colorScheme.onBackground,
+                    ),
+                )
+            },
+        ) { innerPadding ->
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -238,6 +244,12 @@ fun DiagnosticsScreen(
                     DiagnosticsPingAndDnsCard(diag = diag)
                 }
 
+                if (diag.webHealthResults.isNotEmpty()) {
+                    item(key = "web_health_box") {
+                        DiagnosticsWebHealthCard(sites = diag.webHealthResults)
+                    }
+                }
+
                 item(key = "link_info_box") {
                     DiagnosticsLinkInfoCard(
                         session = sessionSnapshot,
@@ -260,13 +272,12 @@ fun DiagnosticsScreen(
                 }
 
                 item(key = "tx_aggr_toggle_box") {
-                    Card(
+                    GlassCard(
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("diagnostics_tx_aggr_card"),
                         shape = RoundedCornerShape(16.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+                        accentBorderAlpha = 0.35f,
                     ) {
                         Column(
                             modifier = Modifier
@@ -317,12 +328,43 @@ fun DiagnosticsScreen(
                                     verticalArrangement = Arrangement.spacedBy(2.dp),
                                 ) {
                                     Text(
+                                        text = stringResource(R.string.toggle_rx_aggregation),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                    Text(
+                                        text = "Enables MT7601U USB DMA RX bulk aggregation (OFF by default for lower latency).",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Switch(
+                                    checked = settings.rxAggregationEnabled,
+                                    onCheckedChange = SpeedDebugController::setRxAggregationEnabled,
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("diagnostics_rx_aggregation_switch"),
+                                )
+                            }
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = 12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
                                         text = stringResource(R.string.toggle_ampdu_aggregation),
                                         style = MaterialTheme.typography.bodyMedium,
                                         fontWeight = FontWeight.Medium,
                                     )
                                     Text(
-                                        text = "Uses 802.11n Block Ack (A-MPDU) aggregation for higher HT throughput (reconnect to apply).",
+                                        text = "Uses 802.11n Block Ack (A-MPDU) aggregation for higher HT throughput (OFF by default; reconnect to apply).",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
@@ -335,10 +377,73 @@ fun DiagnosticsScreen(
                                         .testTag("diagnostics_ampdu_aggregation_switch"),
                                 )
                             }
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = 12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.toggle_block_dns_aaaa),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                    Text(
+                                        text = "Replies with empty NOERROR to IPv6 AAAA DNS queries and strips AAAA answers (ON by default).",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Switch(
+                                    checked = settings.blockDnsAaaaEnabled,
+                                    onCheckedChange = SpeedDebugController::setBlockDnsAaaaEnabled,
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("diagnostics_block_dns_aaaa_switch"),
+                                )
+                            }
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = 12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.toggle_drop_quic_udp443),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                    Text(
+                                        text = "Injects ICMP Port Unreachable on UDP 443 to force TCP HTTPS fallback if QUIC stalls (OFF by default).",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Switch(
+                                    checked = settings.dropQuicUdp443,
+                                    onCheckedChange = SpeedDebugController::setDropQuicUdp443,
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("diagnostics_drop_quic_udp443_switch"),
+                                )
+                            }
                         }
                     }
                 }
             }
+        }
         }
     }
 }
@@ -410,13 +515,13 @@ private fun DiagnosisSummaryCard(issues: List<DiagnosisItem>) {
         MaterialTheme.colorScheme.tertiary.copy(alpha = 0.5f)
     }
 
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("diagnostics_diagnosis_card"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, borderColor),
+        accentBorderColor = borderColor,
+        accentBorderAlpha = 0.65f,
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
@@ -519,13 +624,12 @@ private fun DiagnosisSummaryCard(issues: List<DiagnosisItem>) {
 
 @Composable
 private fun DiagnosticsSpeedCard(diag: DiagnosticsUiState) {
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("diagnostics_speed_card"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+        accentBorderAlpha = 0.35f,
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
@@ -610,13 +714,12 @@ private fun SpeedStatTile(
 
 @Composable
 private fun DiagnosticsPingAndDnsCard(diag: DiagnosticsUiState) {
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("diagnostics_ping_dns_card"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+        accentBorderAlpha = 0.35f,
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
@@ -635,6 +738,59 @@ private fun DiagnosticsPingAndDnsCard(diag: DiagnosticsUiState) {
             PingRow(line = diag.googlePing)
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
             DnsRow(dns = diag.dnsResult)
+        }
+    }
+}
+
+@Composable
+private fun DiagnosticsWebHealthCard(sites: List<WebHealthSiteResult>) {
+    GlassCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("diagnostics_web_health_card"),
+        shape = RoundedCornerShape(16.dp),
+        accentBorderAlpha = 0.35f,
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.title_web_health),
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+            )
+            sites.forEachIndexed { idx, site ->
+                if (idx > 0) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = site.label,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = site.detail,
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    PassFailBadge(status = site.status)
+                }
+            }
         }
     }
 }
@@ -791,13 +947,12 @@ private fun DiagnosticsLinkInfoCard(
     val htEnabledRuntimeText = (session.htRatesEnabledRuntime ?: htRatesEnabledSetting).toString()
     val perRateText = session.perRateTxStats?.takeIf { it.isNotBlank() && it != "none" } ?: telemetry.perRateTxStats
 
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("diagnostics_link_card"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+        accentBorderAlpha = 0.35f,
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
@@ -847,13 +1002,12 @@ private fun DiagnosticsCountersCard(
     )
     val queueDepthText = "${"%.1f".format(Locale.US, telemetry.queueDepthAvg)} / ${telemetry.queueDepthMax}"
 
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("diagnostics_counters_card"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+        accentBorderAlpha = 0.35f,
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
@@ -901,9 +1055,16 @@ private fun DiagnosticsCountersCard(
             KeyValueLine("  TX ACK/DNS drops", telemetry.txAckOrDnsDrops.toString())
             KeyValueLine("  DNS fail", telemetry.dnsFailCount.toString())
             KeyValueLine("  TCP reset / timeout", telemetry.tcpResetOrTimeoutCount.toString())
+            KeyValueLine("    TX / RX RST", "${telemetry.tcpTxRstCount} / ${telemetry.tcpRxRstCount}")
+            KeyValueLine(
+                "    Timeouts (SYN / Data / FIN)",
+                "${telemetry.tcpSynTimeoutCount} / ${telemetry.tcpDataTimeoutCount} / ${telemetry.tcpFinTimeoutCount}",
+            )
+            KeyValueLine("    Fail ports / sizes", "${telemetry.tcpFailPortsSummary} | ${telemetry.tcpFailSizesSummary}")
             KeyValueLine("  IPv6 rejected (fail-fast)", telemetry.ipv6RejectedCount.toString())
             KeyValueLine("  DNS pkts (TX / RX)", "${telemetry.txDnsPackets} / ${telemetry.rxDnsPackets}")
-            KeyValueLine("  QUIC UDP 443 (TX / RX)", "${telemetry.txQuicUdp443} / ${telemetry.rxQuicUdp443}")
+            KeyValueLine("  DNS AAAA (blocked / stripped)", "${telemetry.dnsAaaaBlockedCount} / ${telemetry.dnsAaaaStrippedCount}")
+            KeyValueLine("  QUIC UDP 443 (TX / RX / drop)", "${telemetry.txQuicUdp443} / ${telemetry.rxQuicUdp443} / ${telemetry.txQuicDropped}")
             KeyValueLine("  TCP MSS clamped (TX / RX)", "${telemetry.txMssClamped} / ${telemetry.rxMssClamped}")
             KeyValueLine("  IPv4 frags (TX / RX)", "${telemetry.txIpv4Fragmented} / ${telemetry.rxIpv4Fragments}")
             KeyValueLine("  ICMP Frag Needed / TX IPv6 drop", "${telemetry.txIcmpFragNeededSent} / $txIpv6Drops")
@@ -991,13 +1152,12 @@ private fun DiagnosticsCountersCard(
 
 @Composable
 private fun DiagnosticsLatencyCard(telemetry: SpeedDebugTelemetry) {
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("diagnostics_latency_card"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+        accentBorderAlpha = 0.35f,
     ) {
         Column(
             modifier = Modifier.padding(16.dp),

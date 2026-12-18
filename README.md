@@ -1,6 +1,6 @@
-# USB Switcher (Wifi-2.0)
+# USB Switcher
 
-**Version:** 1.37 (`versionCode 38`)  
+**Version:** 1.42 (`versionCode 43`)  
 **Platform:** Android 7.0+ (`minSdk 24`, `targetSdk 36`) — No root required
 
 **USB Switcher** drives a MediaTek **MT7601U** USB Wi-Fi dongle directly from an unrooted Android device using Android's `UsbManager` host APIs, connects to Open or WPA2-PSK Wi-Fi networks in userspace, and routes phone internet traffic through an Android `VpnService` TUN interface.
@@ -9,211 +9,116 @@
 
 ## Supported Hardware
 
-- **MediaTek MT7601U** USB 2.0 802.11b/g/n (2.4 GHz, 20 MHz, 1T1R up to 72.2 Mbps HT MCS7):
+- **MediaTek MT7601U** USB 2.0 802.11b/g/n (2.4 GHz, 20 MHz, 1T1R up to 72.2 Mbps HT MCS7) — **Full Driver (`Mt7601uChipDriver`)**:
   - Wi-Fi mode VID/PID: `148F:7601`
   - Zero-CD / mass-storage boot mode VID/PID: `148F:2878` (automatically mode-switched via SCSI BOT `vendor=0x148F` / `0x04` command to `148F:7601`)
-- Reference dongle chip catalog & USB ID database lookups included for identification on the **Dongle Info** tab (`DongleChipCatalog.kt`, `UsbIdsLookupRepository.kt`).
-- Requires Android USB Host (OTG) support and a reliable OTG adapter/cable with stable 5V USB power.
+- **Realtek RTL8188FTV / RTL8188FU** (`0BDA:F179`) — **Stage-1 Identification Stub (`Rtl8188ftvStubDriver`)**:
+  - Reads USB descriptors, verifies expected bulk endpoints (`IN` + `2x OUT`), and performs read-only EP0 register inspection (`REG_SYS_CFG`, `REG_CR`, `REG_EFUSE_CTRL`, `REG_MACID`). Scan, connect, firmware upload, and TX/RX remain disabled until Stage-2/3 support is added.
+- Built-in chip lookup table, `WifiChipDriver` registry, remote manifest hook architecture (disabled by default), & USB ID lookup cache in **Advanced → Dongle Info**.
+- Requires Android USB Host (OTG) support and a reliable OTG cable with stable 5V USB power.
 
 ---
 
-## Key Features
+## App Signing & In-App Updates (Important)
 
-- **Rootless 17-Step Hardware Bring-Up:**
-  - SCSI Zero-CD mode switch (`148F:2878` → `148F:7601`), USB endpoint discovery, firmware upload (`mt7601u.bin`), eFuse EEPROM read, MCU in-band command engine, MAC/WCID/BBP/RF initialization, VCO/TXDCOC/LOFT/TXIQ/RXIQ/DPD/TSSI/RXDC calibration, Passive & Active Channel 1–13 scan, Open & WPA2-PSK 4-Way Handshake + hardware AES-CCMP encryption, DHCPv4 lease + ARP + ICMP, and continuous session engine.
-- **One-Tap Quick Connect & Saved Passwords:**
-  - Supports **WPA2-PSK** (passphrase encrypted at rest in Android `KeyStore` via `PassphraseKeystore.kt`) and password-free **Open Wi-Fi** networks.
-- **802.11n HT + A-MPDU / Block Ack (20 MHz):**
-  - Advertises 20 MHz HT Capabilities (Tag 45, MCS 0–7) during association with hardware rate fallback (`MCS7 → MCS5 → MCS3 → OFDM`).
-  - Supports bidirectional 802.11n **A-MPDU / Block Ack** (`ADDBA Req`/`Resp`, `DELBA`, `MT_MAX_LEN_CFG`, QoS Data TID 0) plus coalesced USB TX bulk URBs and USB RX bulk aggregation (`MT_USB_DMA_CFG`), with a runtime **A-MPDU / Block Ack** toggle in Diagnostics & Debug Settings.
-- **Userspace `VpnService` Internet Bridge (`Mt7601uVpnService`):**
-  - Routes device IPv4 traffic (`0.0.0.0/0` minus local LAN bypass), performs TCP MSS clamping (`1380 B`), IPv4 fragmentation when needed, NATless L3->802.11 bridging, ARP resolution cache, DHCP renewal & Group-key rekey handling, and **RFC 4443 ICMPv6 fail-fast** so dual-stack apps fall back immediately to IPv4 instead of stalling.
-  - Configured as an **unmetered** VPN with explicit public DNS prioritization so Android validates the network cleanly.
-- **Background Persistence (`Mt7601uSessionService`):**
-  - Runs as an Android `connectedDevice` foreground service (`START_STICKY`) with persistent notification (connected SSID, live TX/RX throughput, Stop action), `PARTIAL_WAKE_LOCK`, `WifiLock`, battery optimization prompt, and MIUI/Xiaomi Autostart/Battery shortcut.
-- **Per-App Monitor & Firewall (`Apps` tab):**
-  - Live per-UID traffic accounting and per-app blocking rules (`AppTrafficMonitor.kt`, `BlockedAppsStore.kt`).
-- **Diagnostics & Built-In Speed Test (`DiagnosticsEngine`):**
-  - Latency pings (`Router`, `1.1.1.1`, `8.8.8.8`), DNS resolver check, 4-stream HTTPS speed test (`25 MB` download + upload), active link status (HT/OFDM, `ADDBA`/BA window, USB cable/power failure detector, RX/TX queue & drop breakdowns), per-connection failure counters (`DNS fail`, `TCP reset/timeout`, `IPv6 rejected`), and a one-tap **Copy** report button.
+- **First-time install note:** Installing **v1.42+** requires **uninstalling the old app once** because previous builds used different keys. After installing this release once, every future release signed by the permanent release key updates smoothly **in-app**.
+- **Update repository:** Checks **only** `tohid2025-cell/Wifi-` GitHub Releases.
+- **Signing Certificate SHA-256 Fingerprint (`app/release.keystore`, alias `usbswitcher`):**
+  `FA:3E:80:DF:63:92:93:15:CF:44:82:D1:41:7E:5B:04:88:0E:66:31:19:1C:30:DB:DD:A3:C9:11:9B:15:55:34`
 
 ---
 
-## Architecture
+## Key Features (v1.42)
 
-```
-Android Apps (IPv4 / IPv6 packets)
-        │
-        ▼
-┌────────────────────────────────────────────────────────┐
-│ Android VpnService TUN (MTU 1420, Unmetered)           │
-│ • IPv6 ──► ICMPv6 Type 1 Code 1 fail-fast back to TUN  │
-│ • IPv4 ──► MSS clamp (1380), priority classify, NAT-L2 │
-│ • RX→TUN decoupled queue (384 slots, writer thread)    │
-└───────▲────────────────────────────────────┬───────────┘
-        │ Rx IPv4 (hw CCMP decrypt + SW L3/L4 checksum) │ Tx PrioritizedQueue (192)
-        │                                    ▼
-┌───────┴────────────────────────────────────────────────┐
-│ Mt7601uSessionEngine + Mt7601uSessionService (FG Svc)  │
-│ • QoS / 802.11 MPDU framing, A-MPDU ADDBA / Block Ack  │
-│ • WPA2 HW CCMP (WCID 1 PTK, WCID 126 GTK, WIV=0/1)     │
-│ • Rate controller (HT MCS7..3 ⇄ OFDM 54..6), Keepalive │
-│ • DHCP renewal, Group M1/M2 rekey, ARP responder       │
-└───────▲────────────────────────────────────┬───────────┘
-        │ Parallel Bulk IN URBs (EP 0x84)    │ Coalesced Bulk OUT URBs:
-        │ MT_USB_DMA_CFG RX agg + parseQueue │ • EP 0x05 VO (ACK/DNS/ARP)
-        │                                    │ • EP 0x08 BE (Bulk data)
-        ▼                                    ▼
-┌────────────────────────────────────────────────────────┐
-│ Android UsbDeviceConnection ⇄ MediaTek MT7601U         │
-│ (EP0 Ctrl: MCU cmds/regs, EP 0x84/0x85 IN, 0x04..0x09) │
-└────────────────────────────────────────────────────────┘
-```
+- **Permanent Release Signing, Single-Repo Updater & PackageInstaller Session Flow:**
+  - Configured permanent `app/release.keystore` + `keystore.properties` for release builds (`tohid2025-cell/Wifi-`) with a CI guardrail verifying the expected SHA-256 certificate fingerprint on every workflow run.
+  - Restricted auto-update queries strictly to `tohid2025-cell/Wifi-`.
+  - Upgraded APK installation to Android's **`PackageInstaller` Session API** with status broadcast handling (`STATUS_PENDING_USER_ACTION`, `STATUS_SUCCESS`, `STATUS_FAILURE_CONFLICT`, `INCOMPATIBLE`, `INVALID`, `STORAGE`, `BLOCKED`, `ABORTED`).
+  - Added pre-install checks (`canRequestPackageInstalls()`, exact asset size, published SHA-256 digest when present, signing certificate SHA-256 comparison against the installed app, `versionCode` > installed, and free internal storage) with evidence-ranked causes and actionable fixes (only citing unknown-sources permission when `canRequestPackageInstalls()` is `false`).
+  - Replaced separate top/Advanced banners with **one small update card** directly under the dongle status hero card, showing `"Updated to vX"` after an upgrade and clearing old failure panels immediately upon success.
+- **v1.41 Core Preserved:**
+  - Startup GitHub Releases check runs silently in the background: background failures show zero cards on **Home**, displaying only a compact dismissible line inside **Advanced → Settings** while reserving full `"Possible Causes"` panels for manual update checks or APK install failures.
+  - `FailureDiagnosticsEngine` strictly separates `UPDATE_CHECK`, `APK_INSTALL`, `USB_STAGE1`, and `WIFI_STEP_OR_LINK` domains so offline update checks never emit `"Install unknown apps"` or MT7601U hardware registers (`rate_ctl=0x4007`).
+- **Home Layout Polish, Sanitized USB Descriptors & Matrix Bring-Up Overlay:**
+  - Sanitized USB descriptor parsing strips corrupted control/non-ASCII glyphs (e.g. `"Љ"` on `148F:2878` storage-mode cards and saved dongle history), fixes `"Wi-Fi Networks (N)"` header wrapping, and removes the duplicate green Connected banner below the hero card.
+  - Tapping **Scan** or **Connect** launches a translucent **Matrix Bring-Up Overlay (`BringupMatrixOverlay`)** rendering real hardware initialization steps sliding up from the bottom (`ACCESS GRANTED` / `ACCESS DENIED`), with **Retry**/**Close** on error.
+- **Web Loading, DNS `AAAA` Suppression, Optional QUIC Fallback & Web Health:**
+  - Bidirectional TCP MSS clamping via `effectiveTcpMssForMtu(mtu)` (`1320` at MTU `1400`, `1420` at MTU `1500`) alongside RFC 1191/4443 IPv4 DF & IPv6 fail-fast handling.
+  - DNS `AAAA` (`QTYPE=28`) suppression (`blockDnsAaaaEnabled = true` by default): immediately returns an empty `NOERROR` reply to the TUN on TX `AAAA` queries and strips stray `AAAA` answers from RX DNS responses cleanly with recomputed IPv4/UDP checksums.
+  - Optional QUIC (`UDP 443`) fallback toggle (`dropQuicUdp443`, default `false`) injecting ICMP Type 3 Code 3 Port Unreachable to prompt browsers to use TCP/HTTPS.
+  - Expanded privacy-safe per-connection TCP breakdown (`txRst`, `rxRst`, `SYN`/`data`/`FIN` timeouts, top ports & packet-size buckets—never storing/logging IPs or domains), larger TX burst queues (`512` VPN / `384` engine) with critical-packet protection and A-MPDU/TX/RX agg still OFF by default, plus a live **Web Health (VPN HTTPS)** probe (`Google`, `YouTube`, `YouTube Search`, `Cloudflare Trace`) in **Advanced → Diagnostics** and **Copy report**.
+- **v1.40 Core Preserved:**
+  - App-wide glassmorphism UI (`GlassTheme.kt`), full untruncated connected SSID hero card, inline expandable Wi-Fi rows, Matrix 11-step startup checks, notification signal bars + Disconnect action, and bundled `mt7601u.bin` + license.
 
 ---
 
-## Repository File Map
+## Project Structure
 
 ```
-Wifi-2.0/
-├── KNOWN_GOOD.md                         # Frozen firmware uploader baseline & vendor_reset root cause
-├── README.md                             # This file
-├── CHANGELOG.md                          # Version history
-├── docs/
-│   └── DEVELOPMENT.md                    # Bring-up Steps 1–17 log, hardware quirks, working settings
-├── reference/
-│   └── linux-mt7601u/                    # Upstream Linux mt7601u driver reference sources/headers
-├── gradle/libs.versions.toml             # Gradle version catalog
+.
+├── KNOWN_GOOD.md                           # Frozen firmware uploader baseline & vendor_reset notes
+├── README.md                               # Project documentation & known issues
+├── CHANGELOG.md                            # Release notes & implementation details
+├── docs/DEVELOPMENT.md                     # Bring-up Steps 1–17 engineering notes
+├── reference/linux-mt7601u/                # Upstream Linux mt7601u reference driver
 └── app/
-    ├── build.gradle.kts                  # App build config (versionCode 38, versionName "1.37")
-    └── src/
-        ├── main/java/com/example/
-        │   ├── MainActivity.kt           # Single-activity entry + Compose UI host
-        │   ├── ui/                       # Jetpack Compose Material 3 screens & Step 1–17 cards
-        │   │   ├── UsbSwitcherScreen.kt  # Main tabs: Quick Connect / Steps / Apps / Info
-        │   │   ├── Mt7601uQuickConnectCard.kt # One-tap connect UI (Open & WPA2)
-        │   │   ├── Mt7601u*Card.kt       # Step-by-step developer diagnostic cards (Steps 1–17)
-        │   │   ├── Mt7601uAppsTab.kt     # Per-app traffic stats & VPN blocklist
-        │   │   ├── DiagnosticsScreen.kt  # Speed test, latency, drops, A-MPDU & failure counters
-        │   │   ├── DebugSpeedScreen.kt   # Runtime tuning toggles (HT, A-MPDU, agg, USB)
-        │   │   ├── DongleInfoScreen.kt   # USB descriptor & chip catalog inspector
-        │   │   └── SettingsScreen.kt     # Background persistence, battery & MIUI shortcuts
-        │   ├── update/                   # App update helpers
-        │   └── usb/                      # MT7601U USB host, Wi-Fi MAC, crypto & VPN stack
-        │       ├── FirmwareLoaderKnownGood.kt  # Frozen Step 3 loader (DO NOT MODIFY)
-        │       ├── Mt7601uFirmwareManager.kt   # Runtime firmware download/picker & cache
-        │       ├── ScsiBotProtocol.kt          # Step 1 Zero-CD SCSI mode switcher
-        │       ├── Mt7601uProtocol.kt          # Core constants, EP0 helpers, firmware parser
-        │       ├── Mt7601uEepromReader.kt      # Step 4 eFuse EEPROM & MAC reader
-        │       ├── Mt7601uMcuTester.kt         # Step 5 MCU in-band command helpers
-        │       ├── Mt7601uMacInitializer.kt    # Step 6 MAC register table & DMA setup
-        │       ├── Mt7601uBbpWcidInitializer.kt# Step 7 BBP ready + WCID/key clear
-        │       ├── Mt7601uBbpInitializer.kt    # Step 8 BBP init table
-        │       ├── Mt7601uRfInitializer.kt     # Step 9 RF bank register init
-        │       ├── Mt7601uCalibrator.kt        # Step 10 RF/BBP calibration suite
-        │       ├── Mt7601uRxdcCalibrator.kt    # Step 11 RXDC calibration (with rx_enable)
-        │       ├── Mt7601uRadioBootstrap.kt    # Orchestrates Steps 3–11 radio bring-up
-        │       ├── Mt7601uPassiveScanner.kt    # Step 12 passive beacon RX + RX DMA config
-        │       ├── Mt7601uActiveScanner.kt     # Step 13 active ch 1–13 probe scan + HT summary
-        │       ├── Mt7601uMgmtFrames.kt        # 802.11 auth/assoc/probe/TXWI builders
-        │       ├── Mt7601uOpenAuthenticator.kt # Step 14 Open auth + assoc verification
-        │       ├── Mt7601uWpa2Crypto.kt        # Step 15a PBKDF2, PRF, HMAC-SHA1, AES-KW, CCMP
-        │       ├── Mt7601uWpa2Frames.kt        # EAPOL M1..M4 & RSN IE builders/parsers
-        │       ├── Mt7601uWpa2Authenticator.kt # Step 15b WPA2 handshake verification
-        │       ├── Mt7601uWpa2CompleteFrames.kt# Protected/open data MPDU & TXWI frame builders
-        │       ├── Mt7601uWpa2Connector.kt     # Step 15c full WPA2 + PTK/GTK WCID install
-        │       ├── Mt7601uDhcpFrames.kt        # DHCP DISCOVER/REQUEST/OFFER/ACK codecs
-        │       ├── Mt7601uDhcpClient.kt        # Step 16a DHCP offer test
-        │       ├── Mt7601uDhcpPingFrames.kt    # ARP & ICMPv4 builders/parsers
-        │       ├── Mt7601uDhcpPingClient.kt    # Step 16b+16c lease + ARP + ping check
-        │       ├── Mt7601uSessionFrames.kt     # Session RX parser, A-MPDU ADDBA/DELBA, rate ctrl
-        │       ├── Mt7601uSessionEngine.kt     # Step 17a continuous TX/RX USB URB engine
-        │       ├── Mt7601uSessionService.kt    # Foreground connectedDevice sticky service
-        │       ├── Mt7601uVpnPackets.kt        # TUN IPv4/IPv6 inspection, MSS, frag, fail tracker
-        │       ├── Mt7601uVpnService.kt        # Step 17b Android VpnService + TUN writer thread
-        │       ├── SpeedDebugConfig.kt         # Runtime debug toggles & atomic telemetry
-        │       ├── DiagnosticsEngine.kt        # Ping/DNS/HTTPS speed test & Copy report builder
-        │       ├── SpeedTestRunner.kt          # 4-stream parallel HTTPS benchmark runner
-        │       ├── PassphraseKeystore.kt       # AndroidKeyStore AES-GCM passphrase storage
-        │       └── UsbSwitcherViewModel.kt     # Main ViewModel & Quick Connect orchestrator
-        └── test/java/com/example/              # JUnit + Robolectric unit tests (33 test files)
+    ├── build.gradle.kts                    # App config (versionCode 43, versionName "1.42", release signing)
+    ├── release.keystore                    # Permanent RSA-2048 release keystore (alias "usbswitcher")
+    ├── release.keystore.sha256             # Expected certificate SHA-256 verified in CI
+    └── src/main/
+        ├── AndroidManifest.xml             # USB host, VPN, PackageInstaller status receiver
+        ├── assets/
+        │   ├── mt7601u.bin                 # Bundled MT7601U firmware (45,412 B)
+        │   └── LICENCE.ralink-a-mediatek-company-firmware
+        ├── res/
+        │   ├── drawable/                   # ic_wifi_signal_1..4, ic_wifi_signal_disconnected
+        │   └── xml/                        # usb_device_filter.xml (incl. 0BDA:F179), file_paths.xml
+        └── java/com/example/
+            ├── MainActivity.kt             # Edge-to-edge host activity & installer hooks
+            ├── update/
+            │   ├── GitHubUpdateChecker.kt  # Wifi--only GitHub Releases checker & PackageInstaller session flow
+            │   ├── ApkInstallVerifier.kt   # Pre-install checks (size, SHA-256, cert, versionCode, storage) & error ranking
+            │   └── ApkInstallStatusReceiver.kt # BroadcastReceiver for PackageInstaller session status callbacks
+            ├── ui/
+            │   ├── theme/                  # Color.kt, Theme.kt, GlassTheme.kt
+            │   ├── HomeAndStartupUi.kt     # Matrix startup, bring-up overlay, Home hero & Speed card
+            │   ├── UsbSwitcherScreen.kt    # Home / Advanced shell, Step 1–17b cards, update dialog & logs
+            │   ├── Mt7601uQuickConnectCard.kt # Inline expandable Wi-Fi list & Hidden network modal
+            │   ├── DiagnosticsScreen.kt    # Web Health HTTPS probe, speed, TCP breakdown & agg switches
+            │   ├── DebugSpeedScreen.kt     # Glassmorphic TX/RX/A-MPDU/AAAA/QUIC toggles & speed test
+            │   ├── DongleInfoScreen.kt     # USB descriptor, ChipDriverFramework Stage-1 probe & lookup cache
+            │   ├── Mt7601uAppsTab.kt       # Per-app traffic stats & VPN blocklist
+            │   └── SettingsScreen.kt       # Auto-update toggle, dismissible status line & persistence
+            └── usb/                        # MT7601U driver, ChipDriverFramework, FailureDiagnosticsEngine, VPN
 ```
 
 ---
 
-## Build & Install
+## Build & Test
 
-### Prerequisites
-- JDK 11+ (project compiles with Java 11 source/target compatibility)
-- Android SDK (`compileSdk 36`, `minSdk 24`, `targetSdk 36`)
-
-### Build APK
 ```bash
+# Build debug APK
 ./gradlew :app:assembleDebug
+
+# Run JVM + Robolectric unit tests (offline Robolectric cache)
+JAVA_TOOL_OPTIONS="-Drobolectric.offline=true -Drobolectric.dependency.dir=/home/appuser/.m2/repository/org/robolectric/android-all-instrumented/16-robolectric-13921718-i7" ./gradlew :app:testDebugUnitTest
 ```
-Output APK: `app/build/outputs/apk/debug/app-debug.apk`
-
-### Install on Device
-```bash
-adb install -r app/build/outputs/apk/debug/app-debug.apk
-```
-
-### Run Unit Tests
-```bash
-./gradlew :app:testDebugUnitTest
-```
-*(In offline build environments with pre-cached Robolectric jars, pass `-Drobolectric.offline=true -Drobolectric.dependency.dir=<path-to-instrumented-jars>` via `JAVA_TOOL_OPTIONS`.)*
-
----
-
-## Firmware Handling (`mt7601u.bin`)
-
-- The MediaTek MT7601U firmware binary (`mt7601u.bin`, `45,412` bytes: `32 B` header + `45,380 B` ILM) is **not bundled or committed** in the repository.
-- `Mt7601uFirmwareStorage` (`Mt7601uFirmwareManager.kt`) obtains `mt7601u.bin` at runtime on the device via:
-  1. Direct HTTPS download (default: official Linux `linux-firmware.git` `mediatek/mt7601u.bin` URL, configurable in UI), or
-  2. Android file picker (`OpenDocument`) to import a user-supplied `mt7601u.bin`.
-- Downloaded/imported firmware is validated via `Mt7601uProtocol.parseFirmwareImage()` and cached in app-private storage (`filesDir/firmware/mt7601u.bin`).
-
----
 
 ## How to Use
 
-1. Launch **USB Switcher** and ensure `mt7601u.bin` is downloaded or imported on first setup.
-2. Plug in the MT7601U USB Wi-Fi dongle (`148F:2878` or `148F:7601`) over USB OTG and grant the Android USB permission prompt.
-3. On the **Quick Connect** card, tap **Scan** to discover 2.4 GHz networks on channels 1–13.
-4. Select an **Open** or **WPA2-PSK** network (enter the passphrase once if WPA2; optionally keep **Save password** enabled) and tap **Connect**.
-5. Approve the Android **VPN connection** dialog on first launch and grant notification permission (Android 13+) for the persistent background status bar notification.
-6. Leave **Keep running in background** enabled and optionally disable battery optimization under **Settings** so the VPN stays active when the app is swiped away.
+1. Open **USB Switcher**; the Matrix startup screen runs all 11 real checks (`ACCESS GRANTED`) or lets you tap **Skip** to jump straight to **Home**.
+2. On startup (if enabled), the app checks `tohid2025-cell/Wifi-` GitHub Releases silently in the background; manual checks live under **Advanced → Settings → Check app updates**, and any available update or install state appears in one compact card under the Home dongle status.
+3. Plug in your **MT7601U** dongle (`148F:2878` or `148F:7601`) over USB OTG and grant the Android USB permission prompt. (Plug in a Realtek `0BDA:F179` or another USB Wi-Fi dongle and open **Advanced → Dongle Info** to run Stage-1 inspection or see driver/firmware requirements.)
+4. Tap **Scan** or **Connect** on **Home**—the Matrix bring-up overlay tracks live hardware readiness, then lets you expand any network row inline to connect and approve the Android VPN prompt.
+5. Open **Advanced → Diagnostics** while connected to run **Check Web Health** (testing Google, YouTube, YouTube Search, and Cloudflare Trace over the VPN) and inspect TCP breakdown & AAAA/QUIC counters.
 
 ---
 
-## Diagnostics Guide
+## Known Issues & Physical Phone Test Checklist
 
-Open **Diagnostics** and tap **Run Check** to test live link quality and inspect telemetry:
-
-- **Latency & DNS:** Router ping, `1.1.1.1`, `8.8.8.8`, and DNS lookup status.
-- **Throughput:** 4-stream parallel HTTPS download (`25 MB`) and upload test.
-- **Link Info:** Current TX rate (`HT MCS0..7` or `OFDM`), `Tag 45` assoc status, AP HT summary, `A-MPDU / Block Ack` negotiation state (`TX: active/off | RX: active/off`), and `USB Transfer Health` (flags potential OTG cable/power faults if bulk error bursts or unexpected device resets occur).
-- **Queue & Drop Counters:**
-  - `Packets/xfer`: Average frames packed per USB bulk OUT URB (`> 1.0` confirms multi-frame TX USB aggregation).
-  - `TX queue avg/max` & `queueFull`: Queue occupancy and drops; `txAckOrDnsDrops` should stay near `0` thanks to priority protection + EP `0x05` VO routing.
-  - `RX breakdown`: Categorizes filtered frames (`broadcast/other`, `IPv6`, `decrypt`, `queue`, `malformed`) and hardware vs. software L3/L4 checksum checks (`rxHwCsumFlagged` vs. verified `rxCsumErrors`).
-- **Connection Failure Counters:** Live privacy-safe tallies (`DNS fail`, `TCP reset/timeout`, `IPv6 rejected`) with zero IP or domain logging.
-- **Toggles & Copy Report:** Toggle `A-MPDU / Block Ack`, `HT Rates`, or `USB TX/RX Aggregation` directly in Diagnostics or Debug Speed settings, and use **Copy** to export the sanitized diagnostic text report.
-
----
-
-## Known Issues & Limitations
-
-- **2.4 GHz 20 MHz only:** MT7601U is single-stream 802.11b/g/n on channels 1–13; 5 GHz / Wi-Fi 5+ is unsupported by the hardware.
-- **Channel change:** If the router switches Wi-Fi channel while disconnected, trigger a fresh scan before reconnecting.
-- **Cable / OTG power sensitivity:** Cheap or loose USB OTG adapters can cause bulk IN/OUT `-1` / timeout spikes; the Diagnostics health indicator highlights hardware/cable disconnects separately from software queue drops.
-- **Hardware testing pending for v1.37:** A-MPDU Block Ack negotiation + 26-byte QoS TX framing (`useAmpduQos`), unmetered VPN validation, and Chromium/YouTube search behavior over `v1.37` should be verified on physical MT7601U hardware (a fallback toggle is provided in Diagnostics & Speed Debug settings).
-
----
-
-## Roadmap
-
-- Automatic background reconnect improvements with AP channel-move recovery
-- Further TX/RX throughput tuning under sustained mixed-traffic loads
-- Broader compatibility testing across additional routers with `A-MPDU` & `802.11n` protection modes
-- Extended multi-chipset exploration via the Dongle Chip Catalog
+- **2.4 GHz 20 MHz only:** MT7601U hardware supports 2.4 GHz 802.11b/g/n channels 1–13 only (no 5 GHz).
+- **Physical OTG & Update Verification (v1.42):**
+  1. Uninstall any prior debug/re-signed build once, install **v1.42** signed with `FA:3E:80:DF:63:92:93:15:CF:44:82:D1:41:7E:5B:04:88:0E:66:31:19:1C:30:DB:DD:A3:C9:11:9B:15:55:34`, and confirm subsequent updates install in-app without `"App not installed"`.
+  2. Launch offline in airplane mode → verify **zero** error cards on **Home**, a compact dismissible line inside **Advanced → Settings**, and full filtered causes only on manual update checks.
+  3. Test an in-app install with `"Install unknown apps"` granted vs denied → verify permission cause only shows when `canRequestPackageInstalls()` is `false`, and verify pre-install checks + `PackageInstaller` status ranking.
+  4. Connect over WPA2/VPN → verify MT7601U scan, connect, VPN routing, Web Health (`Google`, `YouTube`, `YouTube Search`), and Speed test remain unchanged.

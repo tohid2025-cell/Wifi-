@@ -64,8 +64,16 @@ object Mt7601uVpnController {
     private var pendingConfig: PendingVpnConfig? = null
     @Volatile
     private var activeService: Mt7601uVpnService? = null
+    @Volatile
+    private var activeVpnNetwork: android.net.Network? = null
 
     fun isActive(): Boolean = _snapshot.value.state != VpnBridgeState.IDLE
+
+    fun currentVpnNetwork(): android.net.Network? = activeVpnNetwork
+
+    internal fun updateActiveVpnNetwork(network: android.net.Network?) {
+        activeVpnNetwork = network
+    }
 
     internal fun notifyManualStopRequested() {
         _manualStopSignal.value = _manualStopSignal.value + 1L
@@ -162,7 +170,7 @@ class Mt7601uVpnService : VpnService() {
         const val ACTION_START_VPN = "com.example.usb.ACTION_START_MT7601U_VPN"
         const val ACTION_STOP_VPN = "com.example.usb.ACTION_STOP_MT7601U_VPN"
         const val VPN_HARD_CAP_MS = 600_000L // 10-minute hard cap
-        private const val TX_QUEUE_CAPACITY = 192
+        private const val TX_QUEUE_CAPACITY = 512
         private const val RX_TO_TUN_QUEUE_CAPACITY = 384
         private const val CHANNEL_ID = "mt7601u_vpn_channel"
         private const val NOTIFICATION_ID = 1702
@@ -203,7 +211,7 @@ class Mt7601uVpnService : VpnService() {
         criticalOverflowSlack = 128,
     )
     private val connFailureTracker = Mt7601uVpnPackets.ConnectionFailureTracker()
-    private val bufferPool = Mt7601uVpnPackets.PacketBufferPool(capacity = 320, bufferSize = 2048)
+    private val bufferPool = Mt7601uVpnPackets.PacketBufferPool(capacity = 640, bufferSize = 2048)
     private val arpCache = Mt7601uVpnPackets.ArpResolutionCache()
     @Volatile
     private var activeMtu: Int = Mt7601uVpnPackets.TUN_MTU
@@ -495,6 +503,20 @@ class Mt7601uVpnService : VpnService() {
         if (delta.tcpResetOrTimeout > 0L) {
             SpeedDebugController.recordTcpResetOrTimeout(delta.tcpResetOrTimeout)
         }
+        if (delta.txRstCount > 0L || delta.rxRstCount > 0L ||
+            delta.synTimeoutCount > 0L || delta.dataTimeoutCount > 0L || delta.finTimeoutCount > 0L ||
+            delta.portSummary != null || delta.sizeSummary != null
+        ) {
+            SpeedDebugController.recordTcpFailureBreakdown(
+                txRst = delta.txRstCount,
+                rxRst = delta.rxRstCount,
+                synTimeouts = delta.synTimeoutCount,
+                dataTimeouts = delta.dataTimeoutCount,
+                finTimeouts = delta.finTimeoutCount,
+                portSummary = delta.portSummary,
+                sizeSummary = delta.sizeSummary,
+            )
+        }
     }
 
     private fun startTunWriterThread() {
@@ -557,17 +579,33 @@ class Mt7601uVpnService : VpnService() {
             object : Mt7601uSessionEngine.VpnBridgeListener {
                 override fun onIpv4PacketFromDongle(rawIpv4Packet: ByteArray) {
                     if (stopRequested.get() || !vpnStarted) return
-                    val maxMss = (activeMtu - 40).coerceIn(536, 1460)
+                    val settings = SpeedDebugController.currentSettings()
+                    val effectivePacket = if (settings.blockDnsAaaaEnabled) {
+                        val stripped = Mt7601uVpnPackets.stripDnsAaaaAnswersInIpv4(
+                            packet = rawIpv4Packet,
+                            offset = 0,
+                            len = rawIpv4Packet.size,
+                        )
+                        if (stripped != null) {
+                            SpeedDebugController.recordDnsAaaaStripped(1L)
+                            stripped
+                        } else {
+                            rawIpv4Packet
+                        }
+                    } else {
+                        rawIpv4Packet
+                    }
+                    val maxMss = Mt7601uVpnPackets.effectiveTcpMssForMtu(activeMtu)
                     val mssClamped = Mt7601uVpnPackets.clampTcpMssInIpv4Packet(
-                        packet = rawIpv4Packet,
+                        packet = effectivePacket,
                         offset = 0,
-                        len = rawIpv4Packet.size,
+                        len = effectivePacket.size,
                         maxMss = maxMss,
                     )
                     val meta = Mt7601uVpnPackets.inspectIpv4TransportMeta(
-                        packet = rawIpv4Packet,
+                        packet = effectivePacket,
                         offset = 0,
-                        len = rawIpv4Packet.size,
+                        len = effectivePacket.size,
                     )
                     if (mssClamped || meta.isDns || meta.isQuicUdp443 || meta.isFragment) {
                         SpeedDebugController.recordRxPacketInspectionCounters(
@@ -579,17 +617,17 @@ class Mt7601uVpnService : VpnService() {
                     }
                     recordConnFailureDelta(
                         connFailureTracker.onRxIpv4(
-                            packet = rawIpv4Packet,
+                            packet = effectivePacket,
                             offset = 0,
-                            len = rawIpv4Packet.size,
+                            len = effectivePacket.size,
                         ),
                     )
                     val monitor = appTrafficMonitor
-                    if (monitor != null && monitor.prepareRxAndCheckBlocked(rawIpv4Packet, rawIpv4Packet.size)) {
+                    if (monitor != null && monitor.prepareRxAndCheckBlocked(effectivePacket, effectivePacket.size)) {
                         return
                     }
-                    val priority = Mt7601uVpnPackets.classifyIpv4PacketPriority(rawIpv4Packet, 0, rawIpv4Packet.size)
-                    val outcome = rxToTunQueue.offer(rawIpv4Packet, priority)
+                    val priority = Mt7601uVpnPackets.classifyIpv4PacketPriority(effectivePacket, 0, effectivePacket.size)
+                    val outcome = rxToTunQueue.offer(effectivePacket, priority)
                     if (outcome.evictedOldest) {
                         SpeedDebugController.recordRxDropBreakdown(rxQueue = 1L)
                         SpeedDebugController.recordDrops(1L)
@@ -657,7 +695,7 @@ class Mt7601uVpnService : VpnService() {
         }
         val reader = Thread({
             val inStream = FileInputStream(pfd.fileDescriptor)
-            val buf = ByteArray(2048)
+            val buf = ByteArray(Mt7601uVpnPackets.FAST_LOOP_READ_BUFFER_BYTES)
             var prevReadAtNs = 0L
             while (!stopRequested.get()) {
                 val readStartNs = System.nanoTime()
@@ -753,10 +791,10 @@ class Mt7601uVpnService : VpnService() {
                         continue
                     }
 
-                    val dstIp = pkt.copyOfRange(16, 20)
                     when (
-                        val res = Mt7601uVpnPackets.resolveIpv4DestMac(
-                            dstIpBytes = dstIp,
+                        val res = Mt7601uVpnPackets.resolveIpv4DestMacFromPacket(
+                            packet = pkt,
+                            dstIpOffset = 16,
                             ourIpBytes = link.leasedIpBytes,
                             subnetMaskBytes = link.subnetMaskBytes,
                             routerIpBytes = link.routerIpBytes,
@@ -1008,8 +1046,27 @@ class Mt7601uVpnService : VpnService() {
     }
 
     private fun enqueueProcessedTxPacket(rawPacket: ByteArray) {
+        val settings = SpeedDebugController.currentSettings()
+        if (settings.blockDnsAaaaEnabled && Mt7601uVpnPackets.isDnsAaaaQueryIpv4(rawPacket, 0, rawPacket.size)) {
+            val reply = Mt7601uVpnPackets.buildEmptyDnsNoErrorReplyIpv4(rawPacket, 0, rawPacket.size)
+            if (reply != null) {
+                injectLocalIcmpToTun(reply)
+            }
+            SpeedDebugController.recordDnsAaaaBlocked(1L)
+            SpeedDebugController.recordTxIpv4InspectionCounters(isDns = true)
+            return
+        }
+        if (settings.dropQuicUdp443 && Mt7601uVpnPackets.isQuicUdp443Ipv4(rawPacket, 0, rawPacket.size)) {
+            val icmp = Mt7601uVpnPackets.buildIcmpPortUnreachablePacket(rawPacket, 0, rawPacket.size)
+            if (icmp != null) {
+                injectLocalIcmpToTun(icmp)
+            }
+            SpeedDebugController.recordTxQuicDropped(1L)
+            SpeedDebugController.recordTxIpv4InspectionCounters(isQuicUdp443 = true)
+            return
+        }
         val mtu = activeMtu
-        val maxMss = (mtu - 40).coerceIn(536, 1460)
+        val maxMss = Mt7601uVpnPackets.effectiveTcpMssForMtu(mtu)
         val mssClamped = Mt7601uVpnPackets.clampTcpMssInIpv4Packet(
             packet = rawPacket,
             offset = 0,
@@ -1078,14 +1135,6 @@ class Mt7601uVpnService : VpnService() {
 
     private fun enqueueIntoTxQueue(pkt: ByteArray) {
         val priority = Mt7601uVpnPackets.classifyIpv4PacketPriority(pkt)
-        if (priority == Mt7601uVpnPackets.TxPacketPriority.NORMAL) {
-            var retries = 0
-            val threshold = (TX_QUEUE_CAPACITY * 3) / 4
-            while (txQueue.size() >= threshold && retries < 2 && !stopRequested.get()) {
-                LockSupport.parkNanos(750_000L)
-                retries++
-            }
-        }
         val outcome = txQueue.offer(pkt, priority)
         SpeedDebugController.recordQueueDepth(outcome.newDepth)
         if (outcome.evictedOldest) {
@@ -1102,8 +1151,27 @@ class Mt7601uVpnService : VpnService() {
     }
 
     private fun enqueueFastTxPacket(srcBuf: ByteArray, ipLen: Int) {
+        val settings = SpeedDebugController.currentSettings()
+        if (settings.blockDnsAaaaEnabled && Mt7601uVpnPackets.isDnsAaaaQueryIpv4(srcBuf, 0, ipLen)) {
+            val reply = Mt7601uVpnPackets.buildEmptyDnsNoErrorReplyIpv4(srcBuf, 0, ipLen)
+            if (reply != null) {
+                injectLocalIcmpToTun(reply)
+            }
+            SpeedDebugController.recordDnsAaaaBlocked(1L)
+            SpeedDebugController.recordTxIpv4InspectionCounters(isDns = true)
+            return
+        }
+        if (settings.dropQuicUdp443 && Mt7601uVpnPackets.isQuicUdp443Ipv4(srcBuf, 0, ipLen)) {
+            val icmp = Mt7601uVpnPackets.buildIcmpPortUnreachablePacket(srcBuf, 0, ipLen)
+            if (icmp != null) {
+                injectLocalIcmpToTun(icmp)
+            }
+            SpeedDebugController.recordTxQuicDropped(1L)
+            SpeedDebugController.recordTxIpv4InspectionCounters(isQuicUdp443 = true)
+            return
+        }
         val mtu = activeMtu
-        val maxMss = (mtu - 40).coerceIn(536, 1460)
+        val maxMss = Mt7601uVpnPackets.effectiveTcpMssForMtu(mtu)
         val mssClamped = Mt7601uVpnPackets.clampTcpMssInIpv4Packet(
             packet = srcBuf,
             offset = 0,
@@ -1176,14 +1244,6 @@ class Mt7601uVpnService : VpnService() {
 
     private fun enqueueIntoFastTxQueue(pooled: ByteArray, len: Int) {
         val priority = Mt7601uVpnPackets.classifyIpv4PacketPriority(pooled, 0, len)
-        if (priority == Mt7601uVpnPackets.TxPacketPriority.NORMAL) {
-            var retries = 0
-            val threshold = (TX_QUEUE_CAPACITY * 3) / 4
-            while (fastTxQueue.size() >= threshold && retries < 2 && !stopRequested.get()) {
-                LockSupport.parkNanos(750_000L)
-                retries++
-            }
-        }
         val outcome = fastTxQueue.offer(PooledTunPacket(pooled, len), priority)
         SpeedDebugController.recordQueueDepth(outcome.newDepth)
         if (outcome.evictedOldest) {
@@ -1234,17 +1294,20 @@ class Mt7601uVpnService : VpnService() {
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 androidVpnConnected = true
+                Mt7601uVpnController.updateActiveVpnNetwork(network)
                 refreshNetworkCaps(cm, network)
             }
 
             override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
                 androidVpnConnected = true
+                Mt7601uVpnController.updateActiveVpnNetwork(network)
                 updateCapsSummary(cm, network, networkCapabilities)
             }
 
             override fun onLost(network: Network) {
                 androidVpnConnected = false
                 androidVpnValidated = false
+                Mt7601uVpnController.updateActiveVpnNetwork(null)
                 androidVpnCapsSummary = "network lost"
             }
         }
@@ -1278,6 +1341,7 @@ class Mt7601uVpnService : VpnService() {
     }
 
     private fun unregisterVpnNetworkObserver() {
+        Mt7601uVpnController.updateActiveVpnNetwork(null)
         val cb = networkCallback ?: return
         networkCallback = null
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return

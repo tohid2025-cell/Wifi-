@@ -58,6 +58,7 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
@@ -84,6 +85,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarDefaults
@@ -127,9 +129,19 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.BuildConfig
 import com.example.R
+import com.example.ui.theme.FailureDiagnosticsCard
+import com.example.ui.theme.GlassCard
+import com.example.ui.theme.GlassCardElevatedFill
+import com.example.ui.theme.GlassCardFill
+import com.example.ui.theme.GlassMeshBackground
+import com.example.ui.theme.GlassSurface
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.update.GitHubRepoConfig
+import com.example.update.UpdateErrorKind
 import com.example.update.UpdateUiState
+import com.example.usb.DiagnosticDomain
+import com.example.usb.FailureDiagnosticInput
+import com.example.usb.FailureDiagnosticsEngine
 import com.example.usb.FirmwareUiState
 import com.example.usb.LogEntry
 import com.example.usb.LogLevel
@@ -150,9 +162,14 @@ import java.util.Locale
 import kotlinx.coroutines.launch
 
 private enum class AppDestination {
-    SWITCHER,
-    APPS,
+    HOME,
+    ADVANCED,
+}
+
+private enum class AdvancedSection {
+    CONTROLS_AND_LOGS,
     DONGLE_INFO,
+    APPS,
     SETTINGS,
 }
 
@@ -160,6 +177,8 @@ private enum class AppDestination {
 @Composable
 fun UsbSwitcherScreen(
     state: UsbSwitcherUiState,
+    onRetryStartupInit: () -> Unit,
+    onDismissStartupToHome: () -> Unit,
     onRefreshDevices: () -> Unit,
     onRetryDongleLookup: (String) -> Unit,
     onDeleteHistoryItem: (String) -> Unit,
@@ -228,11 +247,29 @@ fun UsbSwitcherScreen(
     onCheckUpdatesNow: () -> Unit,
     onSetAutoUpdate: (Boolean) -> Unit,
     onMarkUpdateDownloadOpened: () -> Unit,
+    onDownloadAndInstallUpdate: () -> Unit,
+    onInstallDownloadedApk: () -> Unit,
+    onOpenUnknownSourcesSettings: () -> Unit,
+    onDismissFailureReport: () -> Unit,
+    onRequestDriverStage1Probe: (String) -> Unit,
     onSetKeepRunningInBackground: (Boolean) -> Unit,
     onToggleAppBlocked: (String, Int, Boolean) -> Unit,
     onUnblockAllApps: () -> Unit,
     onRefreshAppsTraffic: () -> Unit,
+    onDismissUpdateNotice: () -> Unit = {},
+    onDismissUpdatedBanner: () -> Unit = {},
+    onRetryBringupOverlay: () -> Unit = {},
+    onDismissBringupOverlay: () -> Unit = {},
 ) {
+    if (!state.startupInitState.completed) {
+        StartupInitScreen(
+            startupState = state.startupInitState,
+            onRetry = onRetryStartupInit,
+            onContinueToHome = onDismissStartupToHome,
+        )
+        return
+    }
+
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
@@ -317,15 +354,61 @@ fun UsbSwitcherScreen(
         }
     }
 
-    var activeDestination by rememberSaveable { mutableStateOf(AppDestination.SWITCHER) }
+    var activeDestination by rememberSaveable { mutableStateOf(AppDestination.HOME) }
+    var advancedSection by rememberSaveable { mutableStateOf(AdvancedSection.CONTROLS_AND_LOGS) }
     var showHiddenDebugSpeed by rememberSaveable { mutableStateOf(false) }
     var showDiagnosticsScreen by rememberSaveable { mutableStateOf(false) }
     var titleTapCount by remember { mutableIntStateOf(0) }
     var lastTitleTapMs by remember { mutableLongStateOf(0L) }
     val titleTapInteraction = remember { MutableInteractionSource() }
 
-    BackHandler(enabled = !showHiddenDebugSpeed && !showDiagnosticsScreen && activeDestination != AppDestination.SWITCHER) {
-        activeDestination = AppDestination.SWITCHER
+    val isBaseOtherUsbBusy = state.runAllState.isRunning ||
+        state.phase is SwitchPhase.UploadingFirmware ||
+        state.phase is SwitchPhase.InspectingMt7601u ||
+        state.phase is SwitchPhase.RequestingPermission ||
+        state.phase is SwitchPhase.Switching ||
+        state.phase is SwitchPhase.ReadingEeprom ||
+        state.phase is SwitchPhase.TestingMcu ||
+        state.phase is SwitchPhase.InitializingMac ||
+        state.phase is SwitchPhase.CheckingBbpWcid ||
+        state.phase is SwitchPhase.InitializingBbp ||
+        state.phase is SwitchPhase.InitializingRf ||
+        state.phase is SwitchPhase.Calibrating ||
+        state.phase is SwitchPhase.RunningRxdcCal ||
+        state.phase is SwitchPhase.ScanningPassive ||
+        state.phase is SwitchPhase.ScanningActive ||
+        state.phase is SwitchPhase.RunningOpenAuthAssoc ||
+        state.phase is SwitchPhase.RunningWpa2Handshake ||
+        state.phase is SwitchPhase.RunningWpa2Complete ||
+        state.phase is SwitchPhase.RunningDhcpDiscover ||
+        state.phase is SwitchPhase.RunningDhcpPing ||
+        state.isReadingEeprom ||
+        state.isTestingMcu ||
+        state.isInitializingMac ||
+        state.isCheckingBbpWcid ||
+        state.isInitializingBbp ||
+        state.isInitializingRf ||
+        state.isCalibrating ||
+        state.isRunningRxdcCal ||
+        state.isRunningPassiveScan ||
+        state.isRunningActiveScan ||
+        state.isRunningOpenAuthAssoc ||
+        state.isRunningWpa2Handshake ||
+        state.isRunningWpa2Complete ||
+        state.isRunningDhcpDiscover ||
+        state.isRunningDhcpPing ||
+        state.firmwareState.isDownloading ||
+        state.firmwareState.isUploading
+
+    BackHandler(
+        enabled = !showHiddenDebugSpeed && !showDiagnosticsScreen &&
+            (activeDestination != AppDestination.HOME || advancedSection != AdvancedSection.CONTROLS_AND_LOGS),
+    ) {
+        if (activeDestination == AppDestination.ADVANCED && advancedSection != AdvancedSection.CONTROLS_AND_LOGS) {
+            advancedSection = AdvancedSection.CONTROLS_AND_LOGS
+        } else {
+            activeDestination = AppDestination.HOME
+        }
     }
 
     val copyUsbIdWithNotice: (String) -> Unit = { usbId ->
@@ -346,570 +429,644 @@ fun UsbSwitcherScreen(
             onClose = { showHiddenDebugSpeed = false },
         )
     } else {
-    if (state.updateState.showUpdateDialog) {
-        GitHubUpdateDialog(
-            updateState = state.updateState,
-            onDismiss = { onOpenUpdateDialog(false) },
-            onCheckNow = onCheckUpdatesNow,
-            onToggleAutoCheck = onSetAutoUpdate,
-            onDownload = { openDownloadUrl(state.updateState.downloadUrl) },
-        )
-    }
-
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        val isWide = maxWidth >= 760.dp
-
-        Scaffold(
-            modifier = Modifier.fillMaxSize(),
-            contentWindowInsets = WindowInsets.safeDrawing,
-            containerColor = MaterialTheme.colorScheme.background,
-            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
-            bottomBar = {
-                if (!isWide) {
-                    NavigationBar(
-                        windowInsets = NavigationBarDefaults.windowInsets,
-                    ) {
-                        NavigationBarItem(
-                            selected = activeDestination == AppDestination.SWITCHER,
-                            onClick = { activeDestination = AppDestination.SWITCHER },
-                            icon = {
-                                Icon(
-                                    imageVector = Icons.Rounded.Wifi,
-                                    contentDescription = stringResource(R.string.nav_switcher_vpn),
-                                )
-                            },
-                            label = { Text(stringResource(R.string.nav_switcher_vpn)) },
-                            modifier = Modifier.testTag("nav_switcher_tab"),
-                        )
-                        NavigationBarItem(
-                            selected = activeDestination == AppDestination.APPS,
-                            onClick = {
-                                activeDestination = AppDestination.APPS
-                                onRefreshAppsTraffic()
-                            },
-                            icon = {
-                                BadgedBox(
-                                    badge = {
-                                        val blockedCount = state.appsSnapshot.blockedPackages.size
-                                        if (blockedCount > 0) {
-                                            Badge(containerColor = MaterialTheme.colorScheme.error) {
-                                                Text("$blockedCount")
-                                            }
-                                        }
-                                    },
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Apps,
-                                        contentDescription = stringResource(R.string.nav_apps),
-                                    )
-                                }
-                            },
-                            label = { Text(stringResource(R.string.nav_apps)) },
-                            modifier = Modifier.testTag("nav_apps_tab"),
-                        )
-                        NavigationBarItem(
-                            selected = activeDestination == AppDestination.DONGLE_INFO,
-                            onClick = {
-                                activeDestination = AppDestination.DONGLE_INFO
-                                onRefreshDevices()
-                            },
-                            icon = {
-                                BadgedBox(
-                                    badge = {
-                                        if (state.connectedDevices.isNotEmpty()) {
-                                            Badge {
-                                                Text("${state.connectedDevices.size}")
-                                            }
-                                        }
-                                    },
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Memory,
-                                        contentDescription = stringResource(R.string.nav_dongle_info),
-                                    )
-                                }
-                            },
-                            label = { Text(stringResource(R.string.nav_dongle_info)) },
-                            modifier = Modifier.testTag("nav_dongle_info_tab"),
-                        )
-                        NavigationBarItem(
-                            selected = activeDestination == AppDestination.SETTINGS,
-                            onClick = { activeDestination = AppDestination.SETTINGS },
-                            icon = {
-                                Icon(
-                                    imageVector = Icons.Rounded.Settings,
-                                    contentDescription = stringResource(R.string.nav_settings),
-                                )
-                            },
-                            label = { Text(stringResource(R.string.nav_settings)) },
-                            modifier = Modifier.testTag("nav_settings_tab"),
-                        )
-                    }
-                }
-            },
-        topBar = {
-            TopAppBar(
-                title = {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier
-                            .clickable(
-                                interactionSource = titleTapInteraction,
-                                indication = null,
-                            ) {
-                                val now = System.currentTimeMillis()
-                                titleTapCount = if (now - lastTitleTapMs > 1200L) 1 else titleTapCount + 1
-                                lastTitleTapMs = now
-                                if (titleTapCount >= 5) {
-                                    titleTapCount = 0
-                                    showHiddenDebugSpeed = true
-                                }
-                            }
-                            .testTag("top_bar_title_area"),
-                    ) {
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = MaterialTheme.colorScheme.primaryContainer,
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Usb,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier
-                                    .padding(7.dp)
-                                    .size(20.dp),
-                            )
-                        }
-                        Column {
-                            Text(
-                                text = stringResource(R.string.app_name),
-                                style = MaterialTheme.typography.titleMedium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = "148F:2878 -> 148F:7601",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                },
-                actions = {
-                    IconButton(
-                        onClick = { showDiagnosticsScreen = true },
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("speed_diagnosis_button"),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Speed,
-                            contentDescription = stringResource(R.string.action_speed_diagnosis),
-                        )
-                    }
-                    IconButton(
-                        onClick = { onOpenUpdateDialog(true) },
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("update_dialog_button"),
-                    ) {
-                        BadgedBox(
-                            badge = {
-                                if (state.updateState.updateAvailable) {
-                                    Badge(containerColor = MaterialTheme.colorScheme.tertiary)
-                                }
-                            },
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.SystemUpdate,
-                                contentDescription = stringResource(R.string.action_updates),
-                            )
-                        }
-                    }
-                    IconButton(
-                        onClick = onRefreshDevices,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("refresh_devices_button"),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Refresh,
-                            contentDescription = stringResource(R.string.action_refresh),
-                        )
-                    }
-                    IconButton(
-                        onClick = onClearLogs,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("clear_logs_button"),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.DeleteSweep,
-                            contentDescription = stringResource(R.string.action_clear_logs),
-                        )
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background,
-                    titleContentColor = MaterialTheme.colorScheme.onBackground,
-                ),
+        if (state.updateState.showUpdateDialog) {
+            GitHubUpdateDialog(
+                updateState = state.updateState,
+                onDismiss = { onOpenUpdateDialog(false) },
+                onCheckNow = onCheckUpdatesNow,
+                onToggleAutoCheck = onSetAutoUpdate,
+                onDownloadAndInstall = onDownloadAndInstallUpdate,
+                onInstallDownloadedApk = onInstallDownloadedApk,
+                onOpenUnknownSourcesSettings = onOpenUnknownSourcesSettings,
+                onOpenReleasePage = { openDownloadUrl(state.updateState.downloadUrl) },
+                onCopySummaryLogs = copySummaryWithToast,
             )
-        },
-    ) { innerPadding ->
-            if (isWide) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(innerPadding),
-                ) {
-                    NavigationRail {
-                        NavigationRailItem(
-                            selected = activeDestination == AppDestination.SWITCHER,
-                            onClick = { activeDestination = AppDestination.SWITCHER },
-                            icon = {
-                                Icon(
-                                    imageVector = Icons.Rounded.Wifi,
-                                    contentDescription = stringResource(R.string.nav_switcher_vpn),
+        }
+
+        GlassMeshBackground {
+            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                val isWide = maxWidth >= 760.dp
+
+                Scaffold(
+                    modifier = Modifier.fillMaxSize(),
+                    contentWindowInsets = WindowInsets.safeDrawing,
+                    containerColor = Color.Transparent,
+                    snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+                    bottomBar = {
+                        if (!isWide) {
+                            NavigationBar(
+                                windowInsets = NavigationBarDefaults.windowInsets,
+                                containerColor = GlassCardFill.copy(alpha = 0.72f),
+                            ) {
+                                NavigationBarItem(
+                                    selected = activeDestination == AppDestination.HOME,
+                                    onClick = { activeDestination = AppDestination.HOME },
+                                    icon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Home,
+                                            contentDescription = stringResource(R.string.nav_home),
+                                        )
+                                    },
+                                    label = { Text(stringResource(R.string.nav_home)) },
+                                    modifier = Modifier.testTag("nav_home_tab"),
                                 )
-                            },
-                            label = { Text(stringResource(R.string.nav_switcher_vpn)) },
-                            modifier = Modifier.testTag("rail_switcher_tab"),
-                        )
-                        NavigationRailItem(
-                            selected = activeDestination == AppDestination.APPS,
-                            onClick = {
-                                activeDestination = AppDestination.APPS
-                                onRefreshAppsTraffic()
-                            },
-                            icon = {
-                                BadgedBox(
-                                    badge = {
-                                        val blockedCount = state.appsSnapshot.blockedPackages.size
-                                        if (blockedCount > 0) {
-                                            Badge(containerColor = MaterialTheme.colorScheme.error) {
-                                                Text("$blockedCount")
-                                            }
+                                NavigationBarItem(
+                                    selected = activeDestination == AppDestination.ADVANCED,
+                                    onClick = { activeDestination = AppDestination.ADVANCED },
+                                    icon = {
+                                        BadgedBox(
+                                            badge = {
+                                                val blockedCount = state.appsSnapshot.blockedPackages.size
+                                                if (blockedCount > 0) {
+                                                    Badge(containerColor = MaterialTheme.colorScheme.error) {
+                                                        Text("$blockedCount")
+                                                    }
+                                                }
+                                            },
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Tune,
+                                                contentDescription = stringResource(R.string.nav_advanced),
+                                            )
                                         }
                                     },
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Apps,
-                                        contentDescription = stringResource(R.string.nav_apps),
-                                    )
-                                }
-                            },
-                            label = { Text(stringResource(R.string.nav_apps)) },
-                            modifier = Modifier.testTag("rail_apps_tab"),
-                        )
-                        NavigationRailItem(
-                            selected = activeDestination == AppDestination.DONGLE_INFO,
-                            onClick = {
-                                activeDestination = AppDestination.DONGLE_INFO
-                                onRefreshDevices()
-                            },
-                            icon = {
-                                BadgedBox(
-                                    badge = {
-                                        if (state.connectedDevices.isNotEmpty()) {
-                                            Badge {
-                                                Text("${state.connectedDevices.size}")
-                                            }
-                                        }
-                                    },
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Memory,
-                                        contentDescription = stringResource(R.string.nav_dongle_info),
-                                    )
-                                }
-                            },
-                            label = { Text(stringResource(R.string.nav_dongle_info)) },
-                            modifier = Modifier.testTag("rail_dongle_info_tab"),
-                        )
-                        NavigationRailItem(
-                            selected = activeDestination == AppDestination.SETTINGS,
-                            onClick = { activeDestination = AppDestination.SETTINGS },
-                            icon = {
-                                Icon(
-                                    imageVector = Icons.Rounded.Settings,
-                                    contentDescription = stringResource(R.string.nav_settings),
+                                    label = { Text(stringResource(R.string.nav_advanced)) },
+                                    modifier = Modifier.testTag("nav_advanced_tab"),
                                 )
-                            },
-                            label = { Text(stringResource(R.string.nav_settings)) },
-                            modifier = Modifier.testTag("rail_settings_tab"),
-                        )
-                    }
-
-                    if (activeDestination == AppDestination.APPS) {
-                        Mt7601uAppsTab(
-                            snapshot = state.appsSnapshot,
-                            onToggleBlockApp = onToggleAppBlocked,
-                            onUnblockAll = onUnblockAllApps,
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight(),
-                        )
-                    } else if (activeDestination == AppDestination.DONGLE_INFO) {
-                        DongleInfoScreen(
-                            state = state,
-                            onRefreshDevices = onRefreshDevices,
-                            onRetryOnlineLookup = onRetryDongleLookup,
-                            onCopyVidPid = copyUsbIdWithNotice,
-                            onCopyReport = copyToClipboardWithNotice,
-                            onDeleteHistoryItem = onDeleteHistoryItem,
-                            onClearHistory = onClearHistory,
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight(),
-                        )
-                    } else if (activeDestination == AppDestination.SETTINGS) {
-                        SettingsScreen(
-                            keepRunningInBackground = state.keepRunningInBackground,
-                            onSetKeepRunningInBackground = onSetKeepRunningInBackground,
-                            onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight(),
-                        )
-                    } else {
-                        Row(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight()
-                                .padding(horizontal = 16.dp, vertical = 12.dp),
-                            horizontalArrangement = Arrangement.spacedBy(16.dp),
-                        ) {
-                    Column(
-                        modifier = Modifier
-                            .weight(0.46f)
-                            .fillMaxHeight()
-                            .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        ControlPaneContent(
-                            state = state,
-                            onRunAll = onRunAll,
-                            onStartStandardSwitch = onStartStandardSwitch,
-                            onInspectMt7601u = onInspectMt7601u,
-                            onSendCustomMessage = onSendCustomMessage,
-                            onSendBotReset = onSendBotReset,
-                            onToggleAlternateComposer = onToggleAlternateComposer,
-                            onSelectPreset = onSelectPreset,
-                            onUpdateCustomHex = onUpdateCustomHex,
-                            onUpdateSecondaryHex = onUpdateSecondaryHex,
-                            onUpdateFirmwareUrl = onUpdateFirmwareUrl,
-                            onResetFirmwareUrl = onResetFirmwareUrl,
-                            onDownloadFirmware = onDownloadFirmware,
-                            onDeleteCachedFirmware = onDeleteCachedFirmware,
-                            onPickFirmwareFile = { firmwarePickerLauncher.launch(arrayOf("*/*")) },
-                            onUpdateFirmwareChunkSize = onUpdateFirmwareChunkSize,
-                            onSetUseUsbRequestUrb = onSetUseUsbRequestUrb,
-                            onSetSkipVendorReset = onSetSkipVendorReset,
-                            onUploadFirmware = onUploadFirmware,
-                            onTest0x8000Boundary = onTest0x8000Boundary,
-                            onTestSplitAt0x8000 = onTestSplitAt0x8000,
-                            onCheckFirmwareRunning = onCheckFirmwareRunning,
-                            onReadEepromMac = onReadEepromMac,
-                            onRunMcuCommandTest = onRunMcuCommandTest,
-                            onInitMac = onInitMac,
-                            onRunBbpWcidInit = onRunBbpWcidInit,
-                            onRunBbpInit = onRunBbpInit,
-                            onRunRfInit = onRunRfInit,
-                            onRunCalibration = onRunCalibration,
-                            onRunRxdcCalibration = onRunRxdcCalibration,
-                            onRunPassiveScan = onRunPassiveScan,
-                            onRunActiveScan = onRunActiveScan,
-                            onRunOpenAuthAssoc = onRunOpenAuthAssoc,
-                            onUpdateTargetSsid = onUpdateTargetSsid,
-                            onRunWpa2CryptoSelfTest = onRunWpa2CryptoSelfTest,
-                            onRunWpa2Handshake = onRunWpa2Handshake,
-                            onUpdateWpa2Passphrase = onUpdateWpa2Passphrase,
-                            onRunWpa2Complete = onRunWpa2Complete,
-                            onUpdateWpa2RouterIp = onUpdateWpa2RouterIp,
-                            onUpdateWpa2ClientIp = onUpdateWpa2ClientIp,
-                            onRunDhcpDiscover = onRunDhcpDiscover,
-                            onRunDhcpPing = onRunDhcpPing,
-                            onConnectSession = onConnectSession,
-                            onDisconnectSession = onDisconnectSession,
-                            onStartVpn = onStartVpn,
-                            onStopVpn = onStopVpn,
-                            onSetSavePassphraseEncrypted = onSetSavePassphraseEncrypted,
-                            onScanWifi = onScanWifi,
-                            onSelectScannedNetwork = onSelectScannedNetwork,
-                            onOpenPasswordPrompt = onOpenPasswordPrompt,
-                            onDismissPasswordPrompt = onDismissPasswordPrompt,
-                            onSubmitPasswordPrompt = onSubmitPasswordPrompt,
-                            onQuickConnectAll = onQuickConnectAll,
-                            onQuickDisconnectAll = onQuickDisconnectAll,
-                            onReportQuickConnectFailure = onReportQuickConnectFailure,
-                            onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
-                        )
-                    }
-
-                    LiveLogPanel(
-                        logs = state.logs,
-                        onCopySummary = copySummaryWithToast,
-                        onCopyKeyLogs = { copyToClipboardWithNotice("key summary", onBuildEssentialLogs()) },
-                        onCopyLastLogs = { copyToClipboardWithNotice("last 40 logs", onBuildLastLogs()) },
-                        onCopyAllLogs = { copyToClipboardWithNotice("all ${state.logs.size} logs", onBuildPlainLogs()) },
-                        onSaveLogs = {
-                            saveLogsLauncher.launch("mt7601u_log_v${BuildConfig.VERSION_NAME}.txt")
-                        },
-                        onCopySingleEntry = { entry ->
-                            val line = if (entry.detail.isNullOrBlank()) {
-                                "[${entry.timestamp}] [${entry.level.name}] ${entry.title}"
-                            } else {
-                                "[${entry.timestamp}] [${entry.level.name}] ${entry.title}\n${entry.detail}"
                             }
-                            copyToClipboardWithNotice("1 log entry", line)
-                        },
+                        }
+                    },
+                    topBar = {
+                        TopAppBar(
+                            title = {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    modifier = Modifier
+                                        .clickable(
+                                            interactionSource = titleTapInteraction,
+                                            indication = null,
+                                        ) {
+                                            val now = System.currentTimeMillis()
+                                            titleTapCount = if (now - lastTitleTapMs > 1200L) 1 else titleTapCount + 1
+                                            lastTitleTapMs = now
+                                            if (titleTapCount >= 5) {
+                                                titleTapCount = 0
+                                                showHiddenDebugSpeed = true
+                                            }
+                                        }
+                                        .testTag("top_bar_title_area"),
+                                ) {
+                                    GlassSurface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+                                        borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.45f),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Usb,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier
+                                                .padding(7.dp)
+                                                .size(20.dp),
+                                        )
+                                    }
+                                    Column {
+                                        Text(
+                                            text = stringResource(R.string.app_name),
+                                            style = MaterialTheme.typography.titleMedium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = if (activeDestination == AppDestination.HOME) {
+                                                "MT7601U · v${BuildConfig.VERSION_NAME}"
+                                            } else {
+                                                "Advanced · 148F:2878 -> 148F:7601"
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                            },
+                            actions = {
+                                if (activeDestination == AppDestination.ADVANCED) {
+                                    IconButton(
+                                        onClick = { showDiagnosticsScreen = true },
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("speed_diagnosis_button"),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Speed,
+                                            contentDescription = stringResource(R.string.action_speed_diagnosis),
+                                        )
+                                    }
+                                }
+                                IconButton(
+                                    onClick = { onOpenUpdateDialog(true) },
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("update_dialog_button"),
+                                ) {
+                                    BadgedBox(
+                                        badge = {
+                                            if (state.updateState.updateAvailable) {
+                                                Badge(containerColor = MaterialTheme.colorScheme.tertiary)
+                                            }
+                                        },
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.SystemUpdate,
+                                            contentDescription = stringResource(R.string.action_updates),
+                                        )
+                                    }
+                                }
+                                IconButton(
+                                    onClick = onRefreshDevices,
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("refresh_devices_button"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Refresh,
+                                        contentDescription = stringResource(R.string.action_refresh),
+                                    )
+                                }
+                                if (activeDestination == AppDestination.ADVANCED &&
+                                    advancedSection == AdvancedSection.CONTROLS_AND_LOGS
+                                ) {
+                                    IconButton(
+                                        onClick = onClearLogs,
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("clear_logs_button"),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.DeleteSweep,
+                                            contentDescription = stringResource(R.string.action_clear_logs),
+                                        )
+                                    }
+                                }
+                            },
+                            colors = TopAppBarDefaults.topAppBarColors(
+                                containerColor = GlassCardFill.copy(alpha = 0.56f),
+                                titleContentColor = MaterialTheme.colorScheme.onBackground,
+                            ),
+                        )
+                    },
+                ) { innerPadding ->
+                    Row(
                         modifier = Modifier
-                            .weight(0.54f)
-                            .fillMaxHeight(),
-                    )
+                            .fillMaxSize()
+                            .padding(innerPadding),
+                    ) {
+                        if (isWide) {
+                            NavigationRail(containerColor = GlassCardFill.copy(alpha = 0.68f)) {
+                                NavigationRailItem(
+                                    selected = activeDestination == AppDestination.HOME,
+                                    onClick = { activeDestination = AppDestination.HOME },
+                                    icon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Home,
+                                            contentDescription = stringResource(R.string.nav_home),
+                                        )
+                                    },
+                                    label = { Text(stringResource(R.string.nav_home)) },
+                                    modifier = Modifier.testTag("rail_home_tab"),
+                                )
+                                NavigationRailItem(
+                                    selected = activeDestination == AppDestination.ADVANCED,
+                                    onClick = { activeDestination = AppDestination.ADVANCED },
+                                    icon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Tune,
+                                            contentDescription = stringResource(R.string.nav_advanced),
+                                        )
+                                    },
+                                    label = { Text(stringResource(R.string.nav_advanced)) },
+                                    modifier = Modifier.testTag("rail_advanced_tab"),
+                                )
+                            }
+                        }
+
+                        if (activeDestination == AppDestination.HOME) {
+                            val handleBannerUpdateClick: () -> Unit = {
+                                when {
+                                    state.updateState.needsUnknownSourcesPermission -> onOpenUnknownSourcesSettings()
+                                    state.updateState.downloadedApkPath != null -> onInstallDownloadedApk()
+                                    state.updateState.hasDirectApkAsset -> onDownloadAndInstallUpdate()
+                                    else -> onOpenUpdateDialog(true)
+                                }
+                            }
+                            HomeScreenContent(
+                                state = state,
+                                isBaseOtherUsbBusy = isBaseOtherUsbBusy,
+                                onScanWifi = onScanWifi,
+                                onSelectNetwork = onSelectScannedNetwork,
+                                onOpenPasswordPrompt = onOpenPasswordPrompt,
+                                onDismissPasswordPrompt = onDismissPasswordPrompt,
+                                onSubmitPasswordPrompt = onSubmitPasswordPrompt,
+                                onUpdateTargetSsid = onUpdateTargetSsid,
+                                onUpdateWpa2Passphrase = onUpdateWpa2Passphrase,
+                                onSetSavePassphraseEncrypted = onSetSavePassphraseEncrypted,
+                                onQuickConnectAll = onQuickConnectAll,
+                                onQuickDisconnectAll = onQuickDisconnectAll,
+                                onReportQuickConnectFailure = onReportQuickConnectFailure,
+                                onDownloadUpdate = handleBannerUpdateClick,
+                                onOpenUpdateDetails = { onOpenUpdateDialog(true) },
+                                onDismissUpdatedBanner = onDismissUpdatedBanner,
+                                onOpenFastComError = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
+                                onCopySummaryLogs = copySummaryWithToast,
+                                onDismissFailureReport = onDismissFailureReport,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight(),
+                            )
+                        } else {
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight(),
+                            ) {
+                                AdvancedSectionBar(
+                                    currentSection = advancedSection,
+                                    connectedDeviceCount = state.connectedDevices.size,
+                                    blockedAppCount = state.appsSnapshot.blockedPackages.size,
+                                    onSelectSection = { section ->
+                                        advancedSection = section
+                                        when (section) {
+                                            AdvancedSection.APPS -> onRefreshAppsTraffic()
+                                            AdvancedSection.DONGLE_INFO -> onRefreshDevices()
+                                            else -> Unit
+                                        }
+                                    },
+                                    onOpenDiagnostics = { showDiagnosticsScreen = true },
+                                    onOpenSpeedDebug = { showHiddenDebugSpeed = true },
+                                )
+
+                                when (advancedSection) {
+                                    AdvancedSection.APPS -> Mt7601uAppsTab(
+                                        snapshot = state.appsSnapshot,
+                                        onToggleBlockApp = onToggleAppBlocked,
+                                        onUnblockAll = onUnblockAllApps,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxWidth(),
+                                    )
+                                    AdvancedSection.DONGLE_INFO -> DongleInfoScreen(
+                                        state = state,
+                                        onRefreshDevices = onRefreshDevices,
+                                        onRetryOnlineLookup = onRetryDongleLookup,
+                                        onCopyVidPid = copyUsbIdWithNotice,
+                                        onCopyReport = copyToClipboardWithNotice,
+                                        onDeleteHistoryItem = onDeleteHistoryItem,
+                                        onClearHistory = onClearHistory,
+                                        onRequestStage1Probe = onRequestDriverStage1Probe,
+                                        onCopySummaryLogs = copySummaryWithToast,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxWidth(),
+                                    )
+                                    AdvancedSection.SETTINGS -> SettingsScreen(
+                                        keepRunningInBackground = state.keepRunningInBackground,
+                                        onSetKeepRunningInBackground = onSetKeepRunningInBackground,
+                                        onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
+                                        updateState = state.updateState,
+                                        onCheckUpdatesNow = onCheckUpdatesNow,
+                                        onSetAutoUpdate = onSetAutoUpdate,
+                                        onOpenUpdateDialog = { onOpenUpdateDialog(true) },
+                                        onDismissUpdateNotice = onDismissUpdateNotice,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxWidth(),
+                                    )
+                                    AdvancedSection.CONTROLS_AND_LOGS -> {
+                                        if (isWide) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                                                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                            ) {
+                                                Column(
+                                                    modifier = Modifier
+                                                        .weight(0.46f)
+                                                        .fillMaxHeight()
+                                                        .verticalScroll(rememberScrollState()),
+                                                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                                                ) {
+                                                ControlPaneContent(
+                                                    state = state,
+                                                    onRunAll = onRunAll,
+                                                    onStartStandardSwitch = onStartStandardSwitch,
+                                                    onInspectMt7601u = onInspectMt7601u,
+                                                    onSendCustomMessage = onSendCustomMessage,
+                                                    onSendBotReset = onSendBotReset,
+                                                    onToggleAlternateComposer = onToggleAlternateComposer,
+                                                    onSelectPreset = onSelectPreset,
+                                                    onUpdateCustomHex = onUpdateCustomHex,
+                                                    onUpdateSecondaryHex = onUpdateSecondaryHex,
+                                                    onUpdateFirmwareUrl = onUpdateFirmwareUrl,
+                                                    onResetFirmwareUrl = onResetFirmwareUrl,
+                                                    onDownloadFirmware = onDownloadFirmware,
+                                                    onDeleteCachedFirmware = onDeleteCachedFirmware,
+                                                    onPickFirmwareFile = { firmwarePickerLauncher.launch(arrayOf("*/*")) },
+                                                    onUpdateFirmwareChunkSize = onUpdateFirmwareChunkSize,
+                                                    onSetUseUsbRequestUrb = onSetUseUsbRequestUrb,
+                                                    onSetSkipVendorReset = onSetSkipVendorReset,
+                                                    onUploadFirmware = onUploadFirmware,
+                                                    onTest0x8000Boundary = onTest0x8000Boundary,
+                                                    onTestSplitAt0x8000 = onTestSplitAt0x8000,
+                                                    onCheckFirmwareRunning = onCheckFirmwareRunning,
+                                                    onReadEepromMac = onReadEepromMac,
+                                                    onRunMcuCommandTest = onRunMcuCommandTest,
+                                                    onInitMac = onInitMac,
+                                                    onRunBbpWcidInit = onRunBbpWcidInit,
+                                                    onRunBbpInit = onRunBbpInit,
+                                                    onRunRfInit = onRunRfInit,
+                                                    onRunCalibration = onRunCalibration,
+                                                    onRunRxdcCalibration = onRunRxdcCalibration,
+                                                    onRunPassiveScan = onRunPassiveScan,
+                                                    onRunActiveScan = onRunActiveScan,
+                                                    onRunOpenAuthAssoc = onRunOpenAuthAssoc,
+                                                    onUpdateTargetSsid = onUpdateTargetSsid,
+                                                    onRunWpa2CryptoSelfTest = onRunWpa2CryptoSelfTest,
+                                                    onRunWpa2Handshake = onRunWpa2Handshake,
+                                                    onUpdateWpa2Passphrase = onUpdateWpa2Passphrase,
+                                                    onRunWpa2Complete = onRunWpa2Complete,
+                                                    onUpdateWpa2RouterIp = onUpdateWpa2RouterIp,
+                                                    onUpdateWpa2ClientIp = onUpdateWpa2ClientIp,
+                                                    onRunDhcpDiscover = onRunDhcpDiscover,
+                                                    onRunDhcpPing = onRunDhcpPing,
+                                                    onConnectSession = onConnectSession,
+                                                    onDisconnectSession = onDisconnectSession,
+                                                    onStartVpn = onStartVpn,
+                                                    onStopVpn = onStopVpn,
+                                                    onSetSavePassphraseEncrypted = onSetSavePassphraseEncrypted,
+                                                    onDownloadUpdate = {
+                                                        when {
+                                                            state.updateState.downloadedApkPath != null -> onInstallDownloadedApk()
+                                                            state.updateState.hasDirectApkAsset -> onDownloadAndInstallUpdate()
+                                                            else -> onOpenUpdateDialog(true)
+                                                        }
+                                                    },
+                                                    onCopySummaryLogs = copySummaryWithToast,
+                                                    onDismissFailureReport = onDismissFailureReport,
+                                                )
+                                            }
+
+                                            LiveLogPanel(
+                                                logs = state.logs,
+                                                onCopySummary = copySummaryWithToast,
+                                                onCopyKeyLogs = { copyToClipboardWithNotice("key summary", onBuildEssentialLogs()) },
+                                                onCopyLastLogs = { copyToClipboardWithNotice("last 40 logs", onBuildLastLogs()) },
+                                                onCopyAllLogs = { copyToClipboardWithNotice("all ${state.logs.size} logs", onBuildPlainLogs()) },
+                                                onSaveLogs = {
+                                                    saveLogsLauncher.launch("mt7601u_log_v${BuildConfig.VERSION_NAME}.txt")
+                                                },
+                                                onCopySingleEntry = { entry ->
+                                                    val line = if (entry.detail.isNullOrBlank()) {
+                                                        "[${entry.timestamp}] [${entry.level.name}] ${entry.title}"
+                                                    } else {
+                                                        "[${entry.timestamp}] [${entry.level.name}] ${entry.title}\n${entry.detail}"
+                                                    }
+                                                    copyToClipboardWithNotice("1 log entry", line)
+                                                },
+                                                modifier = Modifier
+                                                    .weight(0.54f)
+                                                    .fillMaxHeight(),
+                                            )
+                                        }
+                                    } else {
+                                        Column(
+                                            modifier = Modifier
+                                                .widthIn(max = 680.dp)
+                                                .align(Alignment.CenterHorizontally)
+                                                .weight(1f)
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 16.dp, vertical = 8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                                        ) {
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .heightIn(max = 420.dp)
+                                                    .verticalScroll(rememberScrollState()),
+                                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                                            ) {
+                                                ControlPaneContent(
+                                                    state = state,
+                                                    onRunAll = onRunAll,
+                                                    onStartStandardSwitch = onStartStandardSwitch,
+                                                    onInspectMt7601u = onInspectMt7601u,
+                                                    onSendCustomMessage = onSendCustomMessage,
+                                                    onSendBotReset = onSendBotReset,
+                                                    onToggleAlternateComposer = onToggleAlternateComposer,
+                                                    onSelectPreset = onSelectPreset,
+                                                    onUpdateCustomHex = onUpdateCustomHex,
+                                                    onUpdateSecondaryHex = onUpdateSecondaryHex,
+                                                    onUpdateFirmwareUrl = onUpdateFirmwareUrl,
+                                                    onResetFirmwareUrl = onResetFirmwareUrl,
+                                                    onDownloadFirmware = onDownloadFirmware,
+                                                    onDeleteCachedFirmware = onDeleteCachedFirmware,
+                                                    onPickFirmwareFile = { firmwarePickerLauncher.launch(arrayOf("*/*")) },
+                                                    onUpdateFirmwareChunkSize = onUpdateFirmwareChunkSize,
+                                                    onSetUseUsbRequestUrb = onSetUseUsbRequestUrb,
+                                                    onSetSkipVendorReset = onSetSkipVendorReset,
+                                                    onUploadFirmware = onUploadFirmware,
+                                                    onTest0x8000Boundary = onTest0x8000Boundary,
+                                                    onTestSplitAt0x8000 = onTestSplitAt0x8000,
+                                                    onCheckFirmwareRunning = onCheckFirmwareRunning,
+                                                    onReadEepromMac = onReadEepromMac,
+                                                    onRunMcuCommandTest = onRunMcuCommandTest,
+                                                    onInitMac = onInitMac,
+                                                    onRunBbpWcidInit = onRunBbpWcidInit,
+                                                    onRunBbpInit = onRunBbpInit,
+                                                    onRunRfInit = onRunRfInit,
+                                                    onRunCalibration = onRunCalibration,
+                                                    onRunRxdcCalibration = onRunRxdcCalibration,
+                                                    onRunPassiveScan = onRunPassiveScan,
+                                                    onRunActiveScan = onRunActiveScan,
+                                                    onRunOpenAuthAssoc = onRunOpenAuthAssoc,
+                                                    onUpdateTargetSsid = onUpdateTargetSsid,
+                                                    onRunWpa2CryptoSelfTest = onRunWpa2CryptoSelfTest,
+                                                    onRunWpa2Handshake = onRunWpa2Handshake,
+                                                    onUpdateWpa2Passphrase = onUpdateWpa2Passphrase,
+                                                    onRunWpa2Complete = onRunWpa2Complete,
+                                                    onUpdateWpa2RouterIp = onUpdateWpa2RouterIp,
+                                                    onUpdateWpa2ClientIp = onUpdateWpa2ClientIp,
+                                                    onRunDhcpDiscover = onRunDhcpDiscover,
+                                                    onRunDhcpPing = onRunDhcpPing,
+                                                    onConnectSession = onConnectSession,
+                                                    onDisconnectSession = onDisconnectSession,
+                                                    onStartVpn = onStartVpn,
+                                                    onStopVpn = onStopVpn,
+                                                    onSetSavePassphraseEncrypted = onSetSavePassphraseEncrypted,
+                                                    onDownloadUpdate = {
+                                                        when {
+                                                            state.updateState.downloadedApkPath != null -> onInstallDownloadedApk()
+                                                            state.updateState.hasDirectApkAsset -> onDownloadAndInstallUpdate()
+                                                            else -> onOpenUpdateDialog(true)
+                                                        }
+                                                    },
+                                                    onCopySummaryLogs = copySummaryWithToast,
+                                                    onDismissFailureReport = onDismissFailureReport,
+                                                )
+                                            }
+
+                                            LiveLogPanel(
+                                                logs = state.logs,
+                                                onCopySummary = copySummaryWithToast,
+                                                onCopyKeyLogs = { copyToClipboardWithNotice("key summary", onBuildEssentialLogs()) },
+                                                onCopyLastLogs = { copyToClipboardWithNotice("last 40 logs", onBuildLastLogs()) },
+                                                onCopyAllLogs = { copyToClipboardWithNotice("all ${state.logs.size} logs", onBuildPlainLogs()) },
+                                                onSaveLogs = {
+                                                    saveLogsLauncher.launch("mt7601u_log_v${BuildConfig.VERSION_NAME}.txt")
+                                                },
+                                                onCopySingleEntry = { entry ->
+                                                    val line = if (entry.detail.isNullOrBlank()) {
+                                                        "[${entry.timestamp}] [${entry.level.name}] ${entry.title}"
+                                                    } else {
+                                                        "[${entry.timestamp}] [${entry.level.name}] ${entry.title}\n${entry.detail}"
+                                                    }
+                                                    copyToClipboardWithNotice("1 log entry", line)
+                                                },
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .weight(1f)
+                                                    .heightIn(min = 200.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         }
                     }
                 }
-            } else if (activeDestination == AppDestination.APPS) {
-                Mt7601uAppsTab(
-                    snapshot = state.appsSnapshot,
-                    onToggleBlockApp = onToggleAppBlocked,
-                    onUnblockAll = onUnblockAllApps,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(innerPadding),
+                BringupMatrixOverlay(
+                    overlayState = state.bringupOverlay,
+                    onRetry = onRetryBringupOverlay,
+                    onDismiss = onDismissBringupOverlay,
+                    onCopySummaryLogs = copySummaryWithToast,
+                    modifier = Modifier.fillMaxSize(),
                 )
-            } else if (activeDestination == AppDestination.DONGLE_INFO) {
-                DongleInfoScreen(
-                    state = state,
-                    onRefreshDevices = onRefreshDevices,
-                    onRetryOnlineLookup = onRetryDongleLookup,
-                    onCopyVidPid = copyUsbIdWithNotice,
-                    onCopyReport = copyToClipboardWithNotice,
-                    onDeleteHistoryItem = onDeleteHistoryItem,
-                    onClearHistory = onClearHistory,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(innerPadding),
-                )
-            } else if (activeDestination == AppDestination.SETTINGS) {
-                SettingsScreen(
-                    keepRunningInBackground = state.keepRunningInBackground,
-                    onSetKeepRunningInBackground = onSetKeepRunningInBackground,
-                    onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(innerPadding),
-                )
-            } else {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(innerPadding),
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .widthIn(max = 640.dp)
-                            .align(Alignment.CenterHorizontally)
-                            .fillMaxSize()
-                            .padding(horizontal = 16.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 430.dp)
-                            .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        ControlPaneContent(
-                            state = state,
-                            onRunAll = onRunAll,
-                            onStartStandardSwitch = onStartStandardSwitch,
-                            onInspectMt7601u = onInspectMt7601u,
-                            onSendCustomMessage = onSendCustomMessage,
-                            onSendBotReset = onSendBotReset,
-                            onToggleAlternateComposer = onToggleAlternateComposer,
-                            onSelectPreset = onSelectPreset,
-                            onUpdateCustomHex = onUpdateCustomHex,
-                            onUpdateSecondaryHex = onUpdateSecondaryHex,
-                            onUpdateFirmwareUrl = onUpdateFirmwareUrl,
-                            onResetFirmwareUrl = onResetFirmwareUrl,
-                            onDownloadFirmware = onDownloadFirmware,
-                            onDeleteCachedFirmware = onDeleteCachedFirmware,
-                            onPickFirmwareFile = { firmwarePickerLauncher.launch(arrayOf("*/*")) },
-                            onUpdateFirmwareChunkSize = onUpdateFirmwareChunkSize,
-                            onSetUseUsbRequestUrb = onSetUseUsbRequestUrb,
-                            onSetSkipVendorReset = onSetSkipVendorReset,
-                            onUploadFirmware = onUploadFirmware,
-                            onTest0x8000Boundary = onTest0x8000Boundary,
-                            onTestSplitAt0x8000 = onTestSplitAt0x8000,
-                            onCheckFirmwareRunning = onCheckFirmwareRunning,
-                            onReadEepromMac = onReadEepromMac,
-                            onRunMcuCommandTest = onRunMcuCommandTest,
-                            onInitMac = onInitMac,
-                            onRunBbpWcidInit = onRunBbpWcidInit,
-                            onRunBbpInit = onRunBbpInit,
-                            onRunRfInit = onRunRfInit,
-                            onRunCalibration = onRunCalibration,
-                            onRunRxdcCalibration = onRunRxdcCalibration,
-                            onRunPassiveScan = onRunPassiveScan,
-                            onRunActiveScan = onRunActiveScan,
-                            onRunOpenAuthAssoc = onRunOpenAuthAssoc,
-                            onUpdateTargetSsid = onUpdateTargetSsid,
-                            onRunWpa2CryptoSelfTest = onRunWpa2CryptoSelfTest,
-                            onRunWpa2Handshake = onRunWpa2Handshake,
-                            onUpdateWpa2Passphrase = onUpdateWpa2Passphrase,
-                            onRunWpa2Complete = onRunWpa2Complete,
-                            onUpdateWpa2RouterIp = onUpdateWpa2RouterIp,
-                            onUpdateWpa2ClientIp = onUpdateWpa2ClientIp,
-                            onRunDhcpDiscover = onRunDhcpDiscover,
-                            onRunDhcpPing = onRunDhcpPing,
-                            onConnectSession = onConnectSession,
-                            onDisconnectSession = onDisconnectSession,
-                            onStartVpn = onStartVpn,
-                            onStopVpn = onStopVpn,
-                            onSetSavePassphraseEncrypted = onSetSavePassphraseEncrypted,
-                            onScanWifi = onScanWifi,
-                            onSelectScannedNetwork = onSelectScannedNetwork,
-                            onOpenPasswordPrompt = onOpenPasswordPrompt,
-                            onDismissPasswordPrompt = onDismissPasswordPrompt,
-                            onSubmitPasswordPrompt = onSubmitPasswordPrompt,
-                            onQuickConnectAll = onQuickConnectAll,
-                            onQuickDisconnectAll = onQuickDisconnectAll,
-                            onReportQuickConnectFailure = onReportQuickConnectFailure,
-                            onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
-                        )
-                    }
-
-                    LiveLogPanel(
-                        logs = state.logs,
-                        onCopySummary = copySummaryWithToast,
-                        onCopyKeyLogs = { copyToClipboardWithNotice("key summary", onBuildEssentialLogs()) },
-                        onCopyLastLogs = { copyToClipboardWithNotice("last 40 logs", onBuildLastLogs()) },
-                        onCopyAllLogs = { copyToClipboardWithNotice("all ${state.logs.size} logs", onBuildPlainLogs()) },
-                        onSaveLogs = {
-                            saveLogsLauncher.launch("mt7601u_log_v${BuildConfig.VERSION_NAME}.txt")
-                        },
-                        onCopySingleEntry = { entry ->
-                            val line = if (entry.detail.isNullOrBlank()) {
-                                "[${entry.timestamp}] [${entry.level.name}] ${entry.title}"
-                            } else {
-                                "[${entry.timestamp}] [${entry.level.name}] ${entry.title}\n${entry.detail}"
-                            }
-                            copyToClipboardWithNotice("1 log entry", line)
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f)
-                            .heightIn(min = 200.dp),
-                    )
-                    }
-                }
             }
         }
     }
+}
+
+@Composable
+private fun AdvancedSectionBar(
+    currentSection: AdvancedSection,
+    connectedDeviceCount: Int,
+    blockedAppCount: Int,
+    onSelectSection: (AdvancedSection) -> Unit,
+    onOpenDiagnostics: () -> Unit,
+    onOpenSpeedDebug: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        FilterChip(
+            selected = currentSection == AdvancedSection.CONTROLS_AND_LOGS,
+            onClick = { onSelectSection(AdvancedSection.CONTROLS_AND_LOGS) },
+            label = { Text("Controls & Logs") },
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .testTag("adv_controls_chip"),
+        )
+        FilterChip(
+            selected = false,
+            onClick = onOpenDiagnostics,
+            label = { Text("Diagnostics") },
+            leadingIcon = {
+                Icon(
+                    imageVector = Icons.Rounded.Speed,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                )
+            },
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .testTag("adv_diagnostics_chip"),
+        )
+        FilterChip(
+            selected = false,
+            onClick = onOpenSpeedDebug,
+            label = { Text("Speed Debug") },
+            leadingIcon = {
+                Icon(
+                    imageVector = Icons.Rounded.Tune,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                )
+            },
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .testTag("adv_speed_debug_chip"),
+        )
+        FilterChip(
+            selected = currentSection == AdvancedSection.DONGLE_INFO,
+            onClick = { onSelectSection(AdvancedSection.DONGLE_INFO) },
+            label = {
+                Text(
+                    if (connectedDeviceCount > 0) "Dongle Info ($connectedDeviceCount)" else "Dongle Info",
+                )
+            },
+            leadingIcon = {
+                Icon(
+                    imageVector = Icons.Rounded.Memory,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                )
+            },
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .testTag("adv_dongle_info_chip"),
+        )
+        FilterChip(
+            selected = currentSection == AdvancedSection.APPS,
+            onClick = { onSelectSection(AdvancedSection.APPS) },
+            label = {
+                Text(
+                    if (blockedAppCount > 0) "Apps ($blockedAppCount)" else "Apps",
+                )
+            },
+            leadingIcon = {
+                Icon(
+                    imageVector = Icons.Rounded.Apps,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                )
+            },
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .testTag("adv_apps_chip"),
+        )
+        FilterChip(
+            selected = currentSection == AdvancedSection.SETTINGS,
+            onClick = { onSelectSection(AdvancedSection.SETTINGS) },
+            label = { Text("Settings") },
+            leadingIcon = {
+                Icon(
+                    imageVector = Icons.Rounded.Settings,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                )
+            },
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .testTag("adv_settings_chip"),
+        )
     }
 }
 
@@ -962,15 +1119,9 @@ private fun ControlPaneContent(
     onStartVpn: () -> Unit,
     onStopVpn: () -> Unit,
     onSetSavePassphraseEncrypted: (Boolean) -> Unit,
-    onScanWifi: () -> Unit,
-    onSelectScannedNetwork: (ScannedWifiNetwork) -> Unit,
-    onOpenPasswordPrompt: () -> Unit,
-    onDismissPasswordPrompt: () -> Unit,
-    onSubmitPasswordPrompt: (String, String, Boolean, Boolean) -> Unit,
-    onQuickConnectAll: () -> Unit,
-    onQuickDisconnectAll: () -> Unit,
-    onReportQuickConnectFailure: (String) -> Unit,
     onDownloadUpdate: () -> Unit,
+    onCopySummaryLogs: () -> Unit,
+    onDismissFailureReport: () -> Unit,
 ) {
     val isBaseOtherUsbBusy = state.runAllState.isRunning ||
         state.phase is SwitchPhase.UploadingFirmware ||
@@ -1017,13 +1168,6 @@ private fun ControlPaneContent(
         state.phase is SwitchPhase.SessionConnecting ||
         state.phase is SwitchPhase.SessionConnected
 
-    if (state.updateState.updateAvailable) {
-        UpdateAvailableBanner(
-            updateState = state.updateState,
-            onDownload = onDownloadUpdate,
-        )
-    }
-
     if (!state.isUsbHostSupported) {
         Surface(
             color = MaterialTheme.colorScheme.secondaryContainer,
@@ -1039,21 +1183,11 @@ private fun ControlPaneContent(
         }
     }
 
-    Mt7601uQuickConnectCard(
-        state = state,
-        isOtherUsbBusy = isBaseOtherUsbBusy,
-        onScanWifi = onScanWifi,
-        onSelectNetwork = onSelectScannedNetwork,
-        onOpenPasswordPrompt = onOpenPasswordPrompt,
-        onDismissPasswordPrompt = onDismissPasswordPrompt,
-        onSubmitPasswordPrompt = onSubmitPasswordPrompt,
-        onUpdateTargetSsid = onUpdateTargetSsid,
-        onUpdateWpa2Passphrase = onUpdateWpa2Passphrase,
-        onSetSavePassphraseEncrypted = onSetSavePassphraseEncrypted,
-        onConnectAll = onQuickConnectAll,
-        onDisconnectAll = onQuickDisconnectAll,
-        onReportFailure = onReportQuickConnectFailure,
-    )
+        Text(
+            text = "Advanced Hardware Controls & Manual Steps",
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
 
     RunAllControlAndSummaryCard(
         runAllState = state.runAllState,
@@ -1068,6 +1202,14 @@ private fun ControlPaneContent(
 
     if (state.phase is SwitchPhase.Failed) {
         ErrorBanner(phase = state.phase)
+    }
+
+    state.latestFailureReport?.let { report ->
+        FailureDiagnosticsCard(
+            report = report,
+            onCopySummary = onCopySummaryLogs,
+            onDismiss = onDismissFailureReport,
+        )
     }
 
     PrimaryActionControls(
@@ -1230,61 +1372,6 @@ private fun ControlPaneContent(
 }
 
 @Composable
-private fun UpdateAvailableBanner(
-    updateState: UpdateUiState,
-    onDownload: () -> Unit,
-) {
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("update_available_banner"),
-        shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.tertiaryContainer,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.6f)),
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "New GitHub Build Ready",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onTertiaryContainer,
-                )
-                Text(
-                    text = updateState.releaseTag ?: updateState.commitShaShort ?: "Latest APK",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f),
-                )
-            }
-            Spacer(Modifier.width(8.dp))
-            Button(
-                onClick = onDownload,
-                modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .testTag("banner_download_update_button"),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                shape = RoundedCornerShape(8.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.tertiary,
-                    contentColor = MaterialTheme.colorScheme.onTertiary,
-                ),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Download,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp),
-                )
-                Spacer(Modifier.width(6.dp))
-                Text(text = "Download", style = MaterialTheme.typography.labelMedium)
-            }
-        }
-    }
-}
-
-@Composable
 private fun DeviceStatusCard(state: UsbSwitcherUiState) {
     val wifiDevice = state.targetWifiDevice
     val massDevice = state.targetMassStorageDevice
@@ -1328,13 +1415,13 @@ private fun DeviceStatusCard(state: UsbSwitcherUiState) {
         label = "status_accent",
     )
 
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("device_status_card"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.55f)),
+        accentBorderColor = accentColor,
+        accentBorderAlpha = 0.55f,
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
@@ -1833,13 +1920,12 @@ private fun AlternateMessageComposer(
     val isBusy = state.phase is SwitchPhase.Switching ||
         state.phase is SwitchPhase.RequestingPermission
 
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("alternate_composer_card"),
         shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        containerColor = GlassCardElevatedFill.copy(alpha = 0.65f),
     ) {
         Column(
             modifier = Modifier.padding(14.dp),
@@ -1955,20 +2041,17 @@ private fun Mt7601uFirmwareCard(
     val cached = firmwareState.cachedFirmware
     val isBusyAny = firmwareState.isDownloading || firmwareState.isUploading || isUsbBusy
 
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("firmware_card"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (firmwareState.firmwareRunning == true) {
-                MaterialTheme.colorScheme.tertiary.copy(alpha = 0.7f)
-            } else {
-                MaterialTheme.colorScheme.outline.copy(alpha = 0.7f)
-            },
-        ),
+        accentBorderColor = if (firmwareState.firmwareRunning == true) {
+            MaterialTheme.colorScheme.tertiary
+        } else {
+            MaterialTheme.colorScheme.outline
+        },
+        accentBorderAlpha = 0.6f,
     ) {
         Column(
             modifier = Modifier.padding(14.dp),
@@ -2096,6 +2179,7 @@ private fun Mt7601uFirmwareCard(
             }
 
             if (cached != null) {
+                var showBundledLicense by remember { mutableStateOf(false) }
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = MaterialTheme.colorScheme.surfaceVariant,
@@ -2113,25 +2197,32 @@ private fun Mt7601uFirmwareCard(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
+                            val srcTitle = if (firmwareState.isBundled) {
+                                "Bundled in APK (assets/mt7601u.bin): ${cached.image.totalSize} B"
+                            } else {
+                                "Override (${cached.sourceLabel}): ${cached.image.totalSize} B"
+                            }
                             Text(
-                                text = "Cached: ${cached.image.totalSize} bytes (ILM=${cached.image.ilmLen} B, DLM=${cached.image.dlmLen} B)",
+                                text = "$srcTitle · ILM=${cached.image.ilmLen} B, DLM=${cached.image.dlmLen} B",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.tertiary,
                                 modifier = Modifier.weight(1f),
                             )
-                            IconButton(
-                                onClick = onDeleteCached,
-                                enabled = !isBusyAny,
-                                modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .testTag("delete_cached_firmware_button"),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.DeleteOutline,
-                                    contentDescription = stringResource(R.string.action_delete_cached_firmware),
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(18.dp),
-                                )
+                            if (!firmwareState.isBundled) {
+                                IconButton(
+                                    onClick = onDeleteCached,
+                                    enabled = !isBusyAny,
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("delete_cached_firmware_button"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.DeleteOutline,
+                                        contentDescription = stringResource(R.string.action_delete_cached_firmware),
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
                             }
                         }
                         Text(
@@ -2152,6 +2243,40 @@ private fun Mt7601uFirmwareCard(
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
+                        if (firmwareState.bundledLicenseText.isNotBlank()) {
+                            TextButton(
+                                onClick = { showBundledLicense = !showBundledLicense },
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("toggle_firmware_license_button"),
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+                            ) {
+                                Text(
+                                    text = if (showBundledLicense) {
+                                        "Hide ${stringResource(R.string.title_bundled_firmware_license)}"
+                                    } else {
+                                        "View ${stringResource(R.string.title_bundled_firmware_license)}"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                            }
+                            AnimatedVisibility(visible = showBundledLicense) {
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = MaterialTheme.colorScheme.background.copy(alpha = 0.7f),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(
+                                        text = firmwareState.bundledLicenseText,
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontFamily = JetBrainsMonoFontFamily,
+                                        ),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(8.dp),
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             } else if (!firmwareState.statusNote.isNullOrBlank()) {
@@ -2349,20 +2474,17 @@ private fun Mt7601uEepromCard(
     val isFwRunning = state.firmwareState.lastComReg0Value == 1
     val eepromResult = state.mt7601uEepromResult
 
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("eeprom_card"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (eepromResult != null) {
-                MaterialTheme.colorScheme.tertiary.copy(alpha = 0.7f)
-            } else {
-                MaterialTheme.colorScheme.outline.copy(alpha = 0.7f)
-            },
-        ),
+        accentBorderColor = if (eepromResult != null) {
+            MaterialTheme.colorScheme.tertiary
+        } else {
+            MaterialTheme.colorScheme.outline
+        },
+        accentBorderAlpha = 0.6f,
     ) {
         Column(
             modifier = Modifier.padding(14.dp),
@@ -2504,10 +2626,62 @@ private fun GitHubUpdateDialog(
     onDismiss: () -> Unit,
     onCheckNow: () -> Unit,
     onToggleAutoCheck: (Boolean) -> Unit,
-    onDownload: () -> Unit,
+    onDownloadAndInstall: () -> Unit,
+    onInstallDownloadedApk: () -> Unit,
+    onOpenUnknownSourcesSettings: () -> Unit,
+    onOpenReleasePage: () -> Unit,
+    onCopySummaryLogs: () -> Unit,
 ) {
+    val hasError = updateState.errorKind != UpdateErrorKind.NONE
+    val showUpdateDiagnostics = hasError &&
+        !updateState.statusMessage.isNullOrBlank() &&
+        (updateState.lastErrorWasManual ||
+            updateState.errorKind == UpdateErrorKind.INSTALLER_PERMISSION ||
+            updateState.errorKind == UpdateErrorKind.DOWNLOAD_FAILED ||
+            updateState.errorKind == UpdateErrorKind.PRECHECK_FAILED ||
+            updateState.errorKind == UpdateErrorKind.INSTALL_FAILED)
+    val updateErrorReport = remember(
+        showUpdateDiagnostics,
+        updateState.errorKind,
+        updateState.statusMessage,
+        updateState.lastHttpStatusCode,
+        updateState.rateLimitRemaining,
+        updateState.installFailureReport,
+        updateState.needsUnknownSourcesPermission,
+    ) {
+        if (!showUpdateDiagnostics) {
+            null
+        } else {
+            updateState.installFailureReport ?: run {
+                val errDomain = when (updateState.errorKind) {
+                    UpdateErrorKind.INSTALLER_PERMISSION,
+                    UpdateErrorKind.DOWNLOAD_FAILED,
+                    UpdateErrorKind.PRECHECK_FAILED,
+                    UpdateErrorKind.INSTALL_FAILED,
+                    -> DiagnosticDomain.APK_INSTALL
+                    else -> DiagnosticDomain.UPDATE_CHECK
+                }
+                FailureDiagnosticsEngine.analyze(
+                    FailureDiagnosticInput(
+                        failingItem = if (errDomain == DiagnosticDomain.APK_INSTALL) {
+                            "APK Update Install"
+                        } else {
+                            "GitHub Releases Update"
+                        },
+                        errorText = updateState.statusMessage!!,
+                        domain = errDomain,
+                        httpStatusCode = updateState.lastHttpStatusCode,
+                        rateLimitRemaining = updateState.rateLimitRemaining,
+                        canRequestPackageInstalls = !updateState.needsUnknownSourcesPermission,
+                    ),
+                )
+            }
+        }
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
+        containerColor = GlassCardFill.copy(alpha = 0.94f),
         title = {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -2519,22 +2693,55 @@ private fun GitHubUpdateDialog(
                     tint = MaterialTheme.colorScheme.primary,
                 )
                 Text(
-                    text = "GitHub Auto-Update",
+                    text = stringResource(R.string.title_app_updates),
                     style = MaterialTheme.typography.titleMedium,
                 )
             }
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 Text(
-                    text = "Repo: ${GitHubRepoConfig.OWNER}/${GitHubRepoConfig.REPO}",
-                    style = MaterialTheme.typography.labelMedium,
+                    text = "Tracked repo: ${GitHubRepoConfig.PRIMARY_REPO}",
+                    style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary,
                 )
                 Text(
-                    text = "Installed: v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})",
+                    text = "Installed: v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})",
                     style = MaterialTheme.typography.bodyMedium,
                 )
+                if (!updateState.updatedToVersionLabel.isNullOrBlank() &&
+                    !updateState.updateAvailable &&
+                    updateState.errorKind == UpdateErrorKind.NONE
+                ) {
+                    Text(
+                        text = "Updated to ${updateState.updatedToVersionLabel}",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.tertiary,
+                    )
+                }
+                if (updateState.releaseTag != null) {
+                    val vLabel = updateState.cleanVersionLabel?.let { "v$it" } ?: updateState.releaseTag
+                    val codePart = updateState.parsedVersionCode?.let { " (code $it)" }.orEmpty()
+                    val repoPart = updateState.sourceRepo?.let { " from $it" }.orEmpty()
+                    Text(
+                        text = if (updateState.updateAvailable) {
+                            "Update available $vLabel$codePart$repoPart"
+                        } else {
+                            "Latest release: $vLabel$codePart$repoPart"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (updateState.updateAvailable) {
+                            MaterialTheme.colorScheme.tertiary
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        },
+                    )
+                }
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -2542,19 +2749,21 @@ private fun GitHubUpdateDialog(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "Auto-check on launch",
-                        style = MaterialTheme.typography.bodyMedium,
+                        text = stringResource(R.string.label_auto_update_enabled),
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f).padding(end = 8.dp),
                     )
                     Switch(
                         checked = updateState.autoCheckEnabled,
                         onCheckedChange = onToggleAutoCheck,
-                        modifier = Modifier.testTag("auto_update_switch"),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("auto_update_switch"),
                     )
                 }
 
-                Surface(
+                GlassSurface(
                     shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(
@@ -2562,14 +2771,21 @@ private fun GitHubUpdateDialog(
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Text(
-                            text = updateState.statusMessage ?: "Tap Check Now to query GitHub",
+                            text = updateState.statusMessage ?: "Tap Check Now to check ${GitHubRepoConfig.PRIMARY_REPO}.",
                             style = MaterialTheme.typography.labelMedium,
-                            color = if (updateState.updateAvailable) {
-                                MaterialTheme.colorScheme.tertiary
-                            } else {
-                                MaterialTheme.colorScheme.onSurface
+                            color = when {
+                                updateState.errorKind != UpdateErrorKind.NONE -> MaterialTheme.colorScheme.error
+                                updateState.updateAvailable -> MaterialTheme.colorScheme.tertiary
+                                else -> MaterialTheme.colorScheme.onSurface
                             },
                         )
+                        if (updateState.apkSizeBytes > 0L) {
+                            Text(
+                                text = "APK size: ${"%.2f".format(Locale.US, updateState.apkSizeBytes / (1024.0 * 1024.0))} MB",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                         if (!updateState.commitMessage.isNullOrBlank()) {
                             Text(
                                 text = updateState.commitMessage,
@@ -2579,46 +2795,176 @@ private fun GitHubUpdateDialog(
                         }
                         if (!updateState.publishedAt.isNullOrBlank()) {
                             Text(
-                                text = updateState.publishedAt,
+                                text = "Published: ${updateState.publishedAt}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
+                        if (updateState.isDownloadingApk) {
+                            LinearProgressIndicator(
+                                progress = { (updateState.downloadProgressPercent / 100f).coerceIn(0f, 1f) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 4.dp),
+                            )
+                            Text(
+                                text = "Downloading APK: ${updateState.downloadProgressPercent}%",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        } else if (updateState.isInstallingApk) {
+                            LinearProgressIndicator(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 4.dp),
+                            )
+                            Text(
+                                text = "Running PackageInstaller session...",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+                }
+
+                updateState.preInstallVerification?.let { preCheck ->
+                    if (!preCheck.passed) {
+                        GlassSurface(
+                            shape = RoundedCornerShape(10.dp),
+                            containerColor = Color(0xFF28121B).copy(alpha = 0.65f),
+                            borderColor = MaterialTheme.colorScheme.error.copy(alpha = 0.45f),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Text(
+                                    text = "Pre-Install Checks",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                preCheck.checks.forEach { chk ->
+                                    Text(
+                                        text = "${if (chk.passed) "PASS" else "FAIL"} · ${chk.label}: ${chk.detail}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (chk.passed) {
+                                            MaterialTheme.colorScheme.tertiary
+                                        } else {
+                                            MaterialTheme.colorScheme.error
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (updateErrorReport != null) {
+                    FailureDiagnosticsCard(
+                        report = updateErrorReport,
+                        onCopySummary = onCopySummaryLogs,
+                    )
+                }
+
+                if (updateState.needsUnknownSourcesPermission &&
+                    (updateState.updateAvailable || updateState.errorKind == UpdateErrorKind.INSTALLER_PERMISSION)
+                ) {
+                    OutlinedButton(
+                        onClick = onOpenUnknownSourcesSettings,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .minimumInteractiveComponentSize()
+                            .testTag("dialog_allow_install_apps_button"),
+                    ) {
+                        Text(stringResource(R.string.action_allow_unknown_apps))
+                    }
+                }
+
+                if (updateState.updateAvailable) {
+                    OutlinedButton(
+                        onClick = onOpenReleasePage,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .minimumInteractiveComponentSize()
+                            .testTag("dialog_open_release_page_button"),
+                    ) {
+                        Text("Open Release in Browser")
                     }
                 }
             }
         },
         confirmButton = {
-            Button(
-                onClick = onDownload,
-                modifier = Modifier.testTag("dialog_download_apk_button"),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Download,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp),
-                )
-                Spacer(Modifier.width(6.dp))
-                Text("Download APK")
-            }
-        },
-        dismissButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                TextButton(
+            if (updateState.updateAvailable) {
+                Button(
+                    onClick = {
+                        when {
+                            updateState.needsUnknownSourcesPermission -> onOpenUnknownSourcesSettings()
+                            updateState.downloadedApkPath != null -> onInstallDownloadedApk()
+                            updateState.hasDirectApkAsset -> onDownloadAndInstall()
+                            else -> onOpenReleasePage()
+                        }
+                    },
+                    enabled = !updateState.isDownloadingApk && !updateState.isInstallingApk,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("dialog_download_apk_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Download,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        when {
+                            updateState.isDownloadingApk -> "Downloading ${updateState.downloadProgressPercent}%"
+                            updateState.isInstallingApk -> "Installing..."
+                            updateState.needsUnknownSourcesPermission -> stringResource(R.string.action_allow_unknown_apps)
+                            updateState.downloadedApkPath != null -> stringResource(R.string.action_install_apk)
+                            updateState.hasDirectApkAsset -> stringResource(R.string.action_download_install_update)
+                            else -> "Open Release"
+                        },
+                    )
+                }
+            } else {
+                Button(
                     onClick = onCheckNow,
                     enabled = !updateState.isChecking,
-                    modifier = Modifier.testTag("dialog_check_update_button"),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("dialog_check_update_button"),
                 ) {
                     if (updateState.isChecking) {
                         CircularProgressIndicator(
                             modifier = Modifier.size(14.dp),
                             strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary,
                         )
                         Spacer(Modifier.width(6.dp))
                     }
                     Text("Check Now")
                 }
-                TextButton(onClick = onDismiss) {
+            }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (updateState.updateAvailable) {
+                    TextButton(
+                        onClick = onCheckNow,
+                        enabled = !updateState.isChecking && !updateState.isDownloadingApk,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("dialog_check_update_button"),
+                    ) {
+                        Text("Recheck")
+                    }
+                }
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.minimumInteractiveComponentSize(),
+                ) {
                     Text("Close")
                 }
             }
@@ -2645,11 +2991,9 @@ private fun LiveLogPanel(
         }
     }
 
-    Card(
+    GlassCard(
         modifier = modifier.testTag("live_log_panel"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
             Row(
@@ -2931,13 +3275,13 @@ private fun RunAllControlAndSummaryCard(
         else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.7f)
     }
 
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("run_all_card"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, borderColor),
+        accentBorderColor = borderColor,
+        accentBorderAlpha = 0.65f,
     ) {
         Column(
             modifier = Modifier.padding(14.dp),

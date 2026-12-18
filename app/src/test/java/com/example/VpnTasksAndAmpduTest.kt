@@ -305,7 +305,20 @@ class VpnTasksAndAmpduTest {
             issues = emptyList(),
             settings = SpeedDebugController.currentSettings(),
         )
-        assertTrue(report.contains("A-MPDU / Block Ack: tx=active(win=16) | rx=active | enabled=true"))
+        assertTrue(report.contains("A-MPDU / Block Ack: tx=active(win=16) | rx=active | enabled=false"))
+        val enabledReport = DiagnosticsAnalyzer.formatCopyReport(
+            diag = DiagnosticsUiState(
+                routerHost = "192.168.1.1",
+                routerPing = DiagnosticsPingLine("Router", "192.168.1.1", status = PingTargetStatus.PASS, avgMs = 2.5),
+                dnsResult = DiagnosticsDnsResult(PingTargetStatus.PASS, "Resolved"),
+            ),
+            session = Mt7601uSessionSnapshot(state = SessionConnectionState.CONNECTED, ssid = "LabNet"),
+            vpn = Mt7601uVpnSnapshot(state = VpnBridgeState.ACTIVE),
+            telemetry = SpeedDebugController.telemetry.value,
+            issues = emptyList(),
+            settings = SpeedDebugController.currentSettings().copy(ampduAggregationEnabled = true),
+        )
+        assertTrue(enabledReport.contains("A-MPDU / Block Ack: tx=active(win=16) | rx=active | enabled=true"))
         assertTrue(report.contains("Connection failures: DNS fail=2 | TCP reset/timeout=3 | IPv6 rejected=5"))
     }
 }

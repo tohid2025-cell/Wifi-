@@ -1,54 +1,132 @@
 # Changelog
 
-> **History note:** This workspace snapshot does not contain a `.git` repository history. Versions prior to **1.36** below are reconstructed from source file headers, comments, and `KNOWN_GOOD.md` and are marked *(uncertain version mapping)* where exact version boundaries cannot be verified. Going forward, every release updates `CHANGELOG.md` and `README.md`.
+All notable changes to **USB Switcher** (no-root Android MT7601U driver + `VpnService`) are documented in this file.
 
 ---
 
-## [1.37] — Current Build (`versionCode = 38`)
+## [1.42] - 2026-12-18
 
-### Fixed (Task 1 — YouTube Search / Partial Internet Failures Over VPN)
-- **Root cause identified:**
-  1. `establishTunInterface` called `.setUnderlyingNetworks(null)` without `.setMetered(false)`, causing Android's `ConnectivityManager`/NetworkMonitor to fail or delay validation and inherit cellular meteredness/Data Saver policies when device Wi-Fi was off.
-  2. When DHCP returned a single private router DNS IP (e.g., `192.168.1.1`), `addedDnsCount` was non-zero so `1.1.1.1`/`8.8.8.8` were skipped — exposing requests to consumer router DNS resolvers that drop or mangle `HTTPS` (Type 65) records, large replies, or Private DNS DoT (`TCP/853`).
-  3. Outbound IPv6 packets arriving on the TUN interface were silently dropped instead of failing fast, forcing Cronet/YouTube Happy Eyeballs sockets to stall waiting on IPv6 connect/QUIC timeouts.
-- **Fixes applied (`Mt7601uVpnService.kt`, `Mt7601uVpnPackets.kt`):**
-  - Configured VPN builder with `.setUnderlyingNetworks(emptyArray())` and `.setMetered(false)` (Android Q+ / API 29+).
-  - Prioritized public DNS servers (public DHCP DNS → `1.1.1.1` & `8.8.8.8` → private RFC1918 router DNS fallback) and added critical priority protection for Private DNS DoT (`TCP/853`) and DNS (`53`).
-  - Synthesizes **RFC 4443 ICMPv6 Destination Unreachable (`Type 1, Code 1`)** with valid RFC 8200 pseudo-header checksums back into the TUN for non-multicast/non-`::` IPv6 traffic so dual-stack stacks fall back to IPv4 immediately.
+### Fixed & Improved — Permanent Release Signing, Single-Repo Auto-Update & `PackageInstaller` Diagnostics
+- **Single-Repo Auto-Update (`GitHubUpdateChecker.kt`, `SettingsScreen.kt`, `ChipDriverFramework.kt`):** Restricted GitHub Releases update checks strictly to **`tohid2025-cell/Wifi-`** (removed `tohid2025-cell/Wifi-2.0`).
+- **Permanent Release Keystore & CI Guardrail (`app/release.keystore`, `keystore.properties`, `app/release.keystore.sha256`, `app/build.gradle.kts`, `.github/workflows/build-apk.yml`):**
+  - Generated permanent RSA-2048 release keystore (alias `usbswitcher`, validity `10000` days, SHA-256 `FA:3E:80:DF:63:92:93:15:CF:44:82:D1:41:7E:5B:04:88:0E:66:31:19:1C:30:DB:DD:A3:C9:11:9B:15:55:34`).
+  - Configured `app/build.gradle.kts` `signingConfigs.release` and `.github/workflows/build-apk.yml` to build, verify, commit, and release signed release APKs (eliminating ephemeral-key signature conflicts across future in-app updates).
+  - Added a CI verification step that fails the build if `app/release.keystore` is missing or its SHA-256 certificate fingerprint differs from `app/release.keystore.sha256`.
+- **`PackageInstaller` Session API & Pre-Install Verification (`ApkInstallVerifier.kt`, `ApkInstallStatusReceiver.kt`, `AndroidManifest.xml`, `UsbSwitcherViewModel.kt`, `FailureDiagnosticsEngine.kt`):**
+  - Replaced legacy `ACTION_VIEW` installs with Android's `PackageInstaller.Session` API and `ApkInstallStatusReceiver`, handling `STATUS_PENDING_USER_ACTION`, `STATUS_SUCCESS`, `STATUS_FAILURE_CONFLICT`, `INCOMPATIBLE`, `INVALID`, `STORAGE`, `BLOCKED`, and `ABORTED`.
+  - Added pre-install verification before committing sessions: `canRequestPackageInstalls()`, downloaded file size vs release asset size, published SHA-256 digest when present, signing certificate SHA-256 comparison against the installed app (exact `"Signed with a different key. Uninstall once, then install; later updates work in-app"` prompt on mismatch), `versionCode` strictly higher check, and free internal storage check (`StatFs`).
+  - Ranked APK install failure causes strictly by captured evidence (`ApkInstallDiagnostics` + `FailureDiagnosticsEngine`) and suppressed `"Install unknown apps"` causes whenever `canRequestPackageInstalls()` is `true`.
+- **Update Panel UI Polish (`HomeAndStartupUi.kt`, `UsbSwitcherScreen.kt`):**
+  - Consolidated Home/Advanced banners into **one small update card** (`HomeCompactUpdateCard`) directly beneath the dongle status card, displaying `"Updated to vX"` after an upgrade and clearing stale error panels immediately upon success.
 
-### Performance (Task 2 — A-MPDU / Block Ack, USB Aggregation & Queue Drop Reduction)
-- **A-MPDU / Block Ack support (`Mt7601uSessionFrames.kt`, `Mt7601uSessionEngine.kt`, `Mt7601uVpnPackets.kt`, `Mt7601uWpa2CompleteFrames.kt`):**
-  - Advertises A-MPDU capability in HT Capabilities IE (Tag 45) when `ampduAggregationEnabled` is active.
-  - Configures `MT_MAX_LEN_CFG = 0x000A3FFF` (64 KB A-MPDU limit, restored on disconnect).
-  - Supports STA-initiated `ADDBA Request` (TID 0, buffer window 16), responder handling for incoming AP `ADDBA Request` (updates `MT_WCID_1_ADDR_DW1` `BIT(16 + tid)` + replies `ADDBA Response`), `ADDBA Response` negotiation, and `DELBA` teardown.
-  - Emits 26-byte 802.11 QoS Data MPDUs (`FC = 0x4188`/`0x0188`, TID 0) with TXWI `MT_TXWI_FLAGS_AMPDU` + MPDU density and `BA_WINDOW` during active Block Ack sessions.
-  - Added user toggle `A-MPDU / Block Ack` (`SpeedDebugSettings.ampduAggregationEnabled`, default `true`) in both **Diagnostics** and **Speed Debug Settings**.
-- **USB Aggregation & Buffer Decoupling (`Mt7601uPassiveScanner.kt`, `Mt7601uSessionEngine.kt`, `Mt7601uVpnService.kt`):**
-  - Gated `MT_USB_DMA_CFG_RX_BULK_AGG_EN` dynamically via `buildUsbDmaConfigValue(inMaxPacket, rxAggregationEnabled)`.
-  - Added brief coalescing (`350 µs` park when another bulk OUT URB is already in flight and queue temporarily empties) to raise frames-per-URB without stalling idle interactive traffic.
-  - Increased RX async parse pool & queue capacity (`16 → 48`), decoupled RX→TUN delivery via a dedicated 384-slot `rxToTunQueue` + `mt7601u-tun-writer` thread, and tuned TX queue (`192` slots) with bounded `NORMAL`-traffic backpressure (`750 µs × 2` at ≥ 75% fill) to cut `RX queue` and `TX queueFull` drops without bufferbloat.
-
-### Added (Task 3 & 4 — Connection Failure Telemetry & Documentation)
-- Privacy-preserving `ConnectionFailureTracker` (hashed 64-bit flow keys only; zero IPs/domains stored or logged) tracking `DNS fail`, `TCP reset/timeout`, and `IPv6 rejected`, displayed in **Diagnostics** UI and exported via the **Copy** report button.
-- Added full GitHub documentation: `README.md`, `CHANGELOG.md`, and `docs/DEVELOPMENT.md`.
+### Version, Tests & Docs
+- Bumped `versionCode` to `43` and `versionName` to `"1.42"` (preserving `applicationId = "com.aistudio.usbswitcher.mtkxqp"`).
+- Updated `GitHubUpdateCheckerTest.kt` (single-repo check, certificate signature comparison, version comparison, pre-install verification, `PackageInstaller` failure ranking, and `"Updated to v1.42"` state), `FailureDiagnosticsEngineTest.kt`, `ExampleRobolectricTest.kt`, `README.md`, and `CHANGELOG.md`.
 
 ---
 
-## [1.36] *(Observed Baseline in Workspace Prior to v1.37)*
+## [1.41] - 2026-12-18
 
-- Added USB transfer health monitor tracking per-second bulk IN/OUT failure rates, short/timeout reads, bulk max-packet count mode, and automatic `"possible USB cable/power issue"` diagnosis when hardware/cable errors spike.
-- Audited and hardened the critical TX slack reservation (`32` slots) so `txAckOrDnsDrops` stays protected across all enqueue paths.
-- Switched RX IPv4/TCP/UDP checksum handling from trusting `MT_RXINFO` / `MT_FCE` hardware flags (which produce false positives on MT7601U) to software IPv4 + L4 pseudo-header verification (`checkIpv4AndL4Checksum`) with redacted `[HW_FALSE_POS]` / `[SW_CORRUPT]` sample capture in Diagnostics.
-- Enabled 4-stream parallel 25 MB HTTPS speed testing and RX drop category breakdown (`broadcast/other`, `IPv6`, `decrypt`, `queue`).
+### Fixed — Silent Updater, Domain-Filtered Failure Causes & UI Polish
+- **Silent Background Auto-Update Check (`GitHubUpdateChecker.kt`, `UsbSwitcherViewModel.kt`, `SettingsScreen.kt`):** Background startup release checks never surface failure banners or popups on **Home**. Errors on background startup appear only as a compact dismissible inline note inside **Advanced → Settings**, while the full `"Possible Causes"` breakdown opens only inside `GitHubUpdateDialog` on manual check or APK download/install failure.
+- **Domain-Filtered Failure Diagnostics (`FailureDiagnosticsEngine.kt`):** Added `DiagnosticDomain` (`UPDATE_CHECK`, `APK_INSTALL`, `USB_STAGE1`, `WIFI_STEP_OR_LINK`). Offline/DNS update errors list only network causes (never `"Install unknown apps"` and never MT7601U RF/TX register noise such as `rate_ctl=0x4007`); `"Install unknown apps"` appears only for `APK_INSTALL`.
+- **USB Descriptor Sanitization & Home Layout (`UsbModels.kt`, `DongleHistoryRepository.kt`, `HomeAndStartupUi.kt`, `Mt7601uQuickConnectCard.kt`):** Added `sanitizeUsbDescriptorText()` across live USB product/manufacturer summaries and stored dongle history to eliminate garbled `"Љ"` (`U+0409`) / replacement glyphs on `148F:2878` cards, moved `"Wi-Fi Networks (N)"` onto its own full-width header row above **Hidden network** and **Scan**, and removed the duplicate green `"Connected"` banner below the top hero card.
+
+### Added — Matrix Scan/Connect Overlay, Web Networking Fixes & Live Web Health
+- **Matrix Bring-Up Overlay (`BringupMatrixOverlay` in `HomeAndStartupUi.kt`, `UsbSwitcherScreen.kt`, `UsbSwitcherViewModel.kt`):** Tapping **Scan** or **Connect** displays a frosted Matrix overlay sliding up real hardware init steps (`ACCESS GRANTED` / `ACCESS DENIED`, Retry/Close on error, auto-dismiss on completion) with zero fake delays.
+- **Web Loading & IPv6/DNS/QUIC Fixes (`Mt7601uVpnPackets.kt`, `Mt7601uVpnService.kt`, `Mt7601uSessionEngine.kt`, `SpeedDebugConfig.kt`, `DebugSpeedScreen.kt`):**
+  - Switched bidirectional TCP MSS clamping to `effectiveTcpMssForMtu(mtu)` (`1320` at MTU `1400`, `1420` at MTU `1500`).
+  - Enabled DNS `AAAA` (`QTYPE=28`) suppression by default (`blockDnsAaaaEnabled = true`): immediately replies empty `NOERROR` on TX `AAAA` queries and strips stray `AAAA` answers on RX DNS responses with recomputed IPv4/UDP checksums.
+  - Added optional QUIC (`UDP 443`) fallback toggle (`dropQuicUdp443 = false` default) injecting ICMP Type 3 Code 3 Port Unreachable.
+  - Raised non-aggregated burst queue capacities (`512` VPN / `384` session engine, `640` buffer pool) while keeping `txAggregationEnabled`, `rxAggregationEnabled`, and `ampduAggregationEnabled` OFF by default (`false`).
+  - Expanded privacy-safe TCP failure tracking (`txRst`, `rxRst`, `SYN`/`data`/`FIN` timeouts, top failing ports & packet size buckets—never logging IPs or domains).
+- **Web Health Probe (`DiagnosticsEngine.kt`, `DiagnosticsScreen.kt`):** Added a dongle-bound HTTPS **Check Web Health** card testing `Google`, `YouTube`, `YouTube Search`, and `Cloudflare Trace` in **Advanced → Diagnostics** and **Copy report**.
+- **RTL8188FTV Stage-1 Refinements (`ChipDriverFramework.kt`):** Added optional read-only `REG_EFUSE_CTRL (0x0030)` probe and scoped `0BDA:F179` Stage-1 error reports to `DiagnosticDomain.USB_STAGE1`.
+
+### Version, Tests & Docs
+- Bumped `versionCode` to `42` and `versionName` to `"1.41"` in `app/build.gradle.kts`.
+- Updated `README.md`, `CHANGELOG.md`, `ExampleRobolectricTest.kt`, and added unit tests across `FailureDiagnosticsEngineTest.kt`, `GitHubUpdateCheckerTest.kt`, `DongleHistoryRepositoryTest.kt`, `Mt7601uVpnPacketsTest.kt`, `DiagnosticsAndTxQueueTest.kt`, and `ChipDriverFrameworkTest.kt`.
 
 ---
 
-## Pre-1.36 Milestones *(Uncertain Version Mapping — `.git` History Unavailable)*
+## [1.40] - 2026-12-18
 
-- **TX EP Split & Parallel USB URBs:** Separated TX bulk OUT into AC_VO (`EP 0x05`) for ACK/DNS/ARP/EAPOL and AC_BE (`EP 0x08`) for bulk data with multi-URB inflight pipelining, cutting bulk OUT turnaround latency.
-- **Open Wi-Fi One-Tap Connect & Channels 1–13 Scan:** Added password-free Open AP connection path (bypassing WPA2 handshake directly to DHCP) and expanded active/passive scan coverage across channels 1–13.
-- **MTU / MSS Clamping & Fragmentation:** Added `1420 B` TUN MTU, `1380 B` bidirectional TCP MSS clamping, and IPv4 fragmentation/reassembly support.
-- **Background Foreground Service:** Added `Mt7601uSessionService` (`connectedDevice`, `START_STICKY`, `PARTIAL_WAKE_LOCK`, `WifiLock`, encrypted sticky restore via `PassphraseKeystore`, notification rate/Stop controls, battery & MIUI/Xiaomi shortcuts).
-- **802.11n HT Rates (MCS 0–7):** Added Tag 45 HT Capabilities IE in association requests, HT mixed-mode TXWI rate encoding (`MCS7 → MCS5 → MCS3 → OFDM`), TX status diagnostics (`Tag45Sent`, `rate_ctl`), and per-link `HtOfdmRateController`.
-- **Diagnostics Overhaul:** Separated USB idle wait vs. data processing time, refined bottleneck and bufferbloat heuristics, added per-app monitor & blocklist (`Apps` tab).
-- **Steps 1–17 Foundation:** Complete rootless MT7601U bring-up pipeline (`148F:2878 → 148F:7601`), frozen Step 3 firmware uploader (`FirmwareLoaderKnownGood.kt` avoiding `vendor_reset` `0x8000` hang), runtime `mt7601u.bin` download/picker (`Mt7601uFirmwareManager.kt`), hardware AES-CCMP (`WIV=0`/`WIV=1`), DHCP, and `Mt7601uVpnService`.
+### Added — Dual-Repo GitHub Releases Auto-Updater & APK Installer (`GitHubUpdateChecker.kt`, `AndroidManifest.xml`, `file_paths.xml`, `SettingsScreen.kt`)
+- **Dual-Repository Version Resolution:** Queries GitHub Releases API (`releases/latest`) across **both** `tohid2025-cell/Wifi-` and `tohid2025-cell/Wifi-2.0`, parses semver tags and `versionCode` hints, picks the newest candidate, compares strictly against the installed APK (`BuildConfig.VERSION_CODE` / `VERSION_NAME`), and only notifies (`"Update available vX"`) when strictly newer.
+- **Direct APK Download & Installation:** Added `ApkUpdateInstaller` with progress tracking, `REQUEST_INSTALL_PACKAGES` manifest permission + runtime `"Allow from this source"` check (`Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES`), and `FileProvider` (`apk_updates/` via `res/xml/file_paths.xml`).
+- **Auto-Update Controls & Error Handling:** Added an **Auto-check GitHub releases on start** toggle and manual **Check app updates** card in **Advanced → Settings**, with graceful handling for offline states and HTTP `403`/`429` API rate limits.
+
+### Added — Ranked Failure Diagnostics Engine (`FailureDiagnosticsEngine.kt`, `GlassTheme.kt`, `CompactLogProcessor.kt`)
+- Added `FailureDiagnosticsEngine.analyze()` across 13 failure families (WPA2 MIC/wrong password, MCU timeouts, `0x8000` / `COM_REG0` firmware boot errors, USB/OTG brownouts & loose cables, `148F:2878` storage replug state, weak RSSI, router band/security mismatches, BBP/RF/RXDC calibration convergence, DHCP/ARP timeouts, GitHub rate limits, offline/DNS, unknown-app installer blocks, and USB permission / Stage-1 stub errors) ranked `HIGH` / `MEDIUM` / `LOW` with suggested fixes and register/log evidence.
+- Automatically captures diagnostics on failed steps, calibrations, connections, Stage-1 probes, or update checks, renders `FailureDiagnosticsCard` on UI screens, and appends `=== FAILURE DIAGNOSTICS REPORT ===` to **Copy Summary** and **Dongle Info → Copy report** (never leaking Wi-Fi passphrases).
+
+### Added — Multi-Dongle Driver Framework & Realtek `0BDA:F179` Stage-1 Stub (`ChipDriverFramework.kt`, `DongleInfoScreen.kt`, `usb_device_filter.xml`)
+- Introduced `WifiChipDriver` and `ChipDriverRegistry`: wraps the MT7601U stack passively (`Mt7601uChipDriver`, `FULL`) without changing any MT7601U driver, auth/assoc, WPA2, reconnect, `FirmwareLoaderKnownGood.kt`, TX/RX, or VPN behavior.
+- Added `Rtl8188ftvStubDriver` for `0BDA:F179` (Realtek RTL8188FTV / RTL8188FU) and registered `0BDA:F179` in `usb_device_filter.xml`: validates expected bulk endpoints (`IN` + `2x OUT`) and performs read-only EP0 register reads (`REG_SYS_CFG 0x00F0`, `REG_CR 0x0100`, `REG_MACID 0x0610`) with a **Run Stage-1 Probe** action in **Dongle Info** (scan/connect/TX/RX remain disabled).
+- Displays detected chip stage, endpoint inspection, required firmware, step-by-step bring-up checklists for unsupported chips, and a future GitHub chip manifest/firmware URL architecture hook (disabled by default).
+
+### Changed — App-Wide Glassmorphism UI & Decluttered Home (`Color.kt`, `Theme.kt`, `GlassTheme.kt`, `HomeAndStartupUi.kt`, `Mt7601uQuickConnectCard.kt`, `UsbSwitcherScreen.kt`, `DiagnosticsScreen.kt`, `DebugSpeedScreen.kt`, `Mt7601uAppsTab.kt`)
+- Applied `GlassMeshBackground`, translucent frosted `GlassCard` / `GlassSurface` containers, luminous hairline gradient borders, and translucent dark `Theme.kt` surfaces across every screen and dialog.
+- Simplified **Home** to status hero card, inline expandable Wi-Fi list, and Speed card while keeping logs, diagnostics, Step 1–17b manual controls, Dongle Info, Apps Firewall, and Settings under **Advanced**.
+- Upgraded the top of **Home** (`HomeConnectedHeroCard`) to display the **full connected Wi-Fi SSID (untruncated)** plus **signal dBm**, **channel**, **link speed / PHY mode**, **IPv4 address**, and **VPN status**.
+- Replaced always-visible SSID/password boxes on **Home** with `ExpandableScannedNetworkRow`: tapping a scanned network smoothly expands only that row inline to reveal the password input, Save credentials switch, and Connect button, plus a **Hidden network** modal trigger.
+
+### Version, Tests & Docs
+- Bumped `versionCode` to `41` and `versionName` to `"1.40"` in `app/build.gradle.kts`.
+- Updated `README.md`, `CHANGELOG.md`, and `ExampleRobolectricTest.kt`; added unit tests `GitHubUpdateCheckerTest.kt`, `FailureDiagnosticsEngineTest.kt`, and `ChipDriverFrameworkTest.kt`.
+
+---
+
+## [1.39] - 2026-12-17
+
+### Fixed — TX/RX Bottlenecks, USB TX Failures, Queue Drops & Ping
+- **Aggregation Defaults Unchanged (OFF):** Kept `txAggregationEnabled`, `rxAggregationEnabled`, and `ampduAggregationEnabled` OFF by default (`false`) and preserved `AdaptiveSessionRateController` thresholds and `FirmwareLoaderKnownGood.kt`.
+- **Increased Async USB URB Concurrency & Queue Depth (`Mt7601uSessionEngine.kt`, `Mt7601uVpnService.kt`):** Raised `TX_URB_IN_FLIGHT_COUNT` (`4 → 16`), `TX_VO_URB_IN_FLIGHT_COUNT` (`2 → 8`), `TX_QUEUE_CAPACITY` / `TX_URGENT_QUEUE_CAPACITY` (`64/96 → 128/128`), and parallel RX URB pool (`8/48 → 12/64`) so non-aggregated TCP/UDP bursts no longer block `mt7601u-tx-drain` on full URB pools.
+- **Reduced EP0 `ctrlLock` Contention:** Adjusted `statScheduler` `MT_TX_STAT_FIFO` polling from `15 ms` (16 reads) to `30 ms` (24 reads).
+- **Hardware EDCA AC0 TXOP Burst:** Saved, configured (`0x1300` TXOP `0x60`, matching `reference/linux-mt7601u/tx.c`), and cleanly restored `MT_EDCA_CFG_AC0` across associate/disconnect/cleanup.
+- **Eliminated Hot-Path Per-Packet Allocations:** Added `cachedVpnLinkInfo` caching in `Mt7601uSessionEngine.currentVpnLinkInfo()`, switched `Mt7601uVpnService.startTunWorkerThreads()` to a `16 KB` TUN read buffer + zero-copy `resolveIpv4DestMacFromPacket()`, hoisted `CsumEvalCollector` out of the RX segment loop, and reused static `IV_SHIFTS_PROTECTED`/`IV_SHIFTS_NONE` arrays in `Mt7601uSessionFrames.parseSessionRxBuffer()`.
+
+### Added — Matrix Startup Screen (11 Real Checks)
+- **Matrix Rain Canvas (`HomeAndStartupUi.kt`):** Added battery-safe falling green Matrix code rain behind startup cards; animation stops immediately when startup completes or when **Skip** is tapped.
+- **11 Real Startup Steps (`UsbSwitcherViewModel.kt`):** Replaced the 4 simulated-delay steps with 11 zero-delay real checks (`USB Host`, `mt7601u.bin`, `License`, `Android Keystore Vault`, `Per-App Firewall`, `Chip Catalog & History`, `USB Bus Scan`, `Aggregation/MTU Policy`, `Notification Channel & Persistence`, `MT7601U MCU COM_REG0 Probe`, `VPN Bridge`) with **`ACCESS GRANTED`** (green) / **`ACCESS DENIED`** (red) pills and **Retry** on error.
+
+### Added — Dynamic Notification Signal Bars & Disconnect Action
+- Added monochrome status bar vector icons (`ic_wifi_signal_1`..`4` and `ic_wifi_signal_disconnected`) in `app/src/main/res/drawable/`.
+- Extracted live AP RSSI from RXWI (`rxwiOffset + 10/17/18`) during active Beacon and unicast Data RX (`Mt7601uSessionFrames.kt` / `Mt7601uSessionEngine.kt`), mapped via `BackgroundPersistencePolicy.signalBarsForRssi()`, and updated `Mt7601uSessionService` to show 1–4 signal bars while connected, crossed Wi-Fi when disconnected/connecting, network name, speed, and a **Disconnect** action button.
+
+### Changed — Dark UI Polish, Docs & Version Bump
+- Refined Home layout spacing (`16.dp` grid), card badges, and `>= 48.dp` touch target compliance across `HomeAndStartupUi.kt` and `Mt7601uQuickConnectCard.kt`, keeping technical controls in **Advanced**.
+- Bumped `versionCode` to `40` and `versionName` to `"1.39"` in `app/build.gradle.kts`, updated `README.md` / `CHANGELOG.md`, and expanded unit/Robolectric tests.
+
+---
+
+## [1.38] - 2026-12-17
+
+### Changed — Speed & USB Stability Fix
+- **Aggregation Defaults Set to OFF:** Changed `txAggregationEnabled`, `rxAggregationEnabled` (new independent setting in `SpeedDebugConfig.kt`), and `ampduAggregationEnabled` to default `false`, decoupled RX DMA aggregation (`MT_USB_DMA_CFG`) from the TX aggregation flag in `Mt7601uSessionEngine.kt`, and added an **RX USB Aggregation** switch in **Diagnostics** and **Speed Debug**.
+- **Eliminated `~105 ms` Queue Latency & USB TX Fails:** Reduced `TX_QUEUE_CAPACITY` from `192` to `64` and urgent priority queue capacity from `256` to `96` (`criticalOverflowSlack = 128`) in both `Mt7601uSessionEngine.kt` and `Mt7601uVpnService.kt`, removed artificial `LockSupport.parkNanos(...)` spin/enqueue sleeps, increased async TX URB pool wait (`120 ms` -> `1200 ms`) without mixing sync `bulkTransfer()` onto the active async endpoint, and ignored shutdown URB cancellations in `usbTxFailureCount`.
+- **Rate Controller Stability:** Updated `AdaptiveSessionRateController.onTxStat` (`Mt7601uSessionFrames.kt`) to ignore non-STA WCID entries (`wcid != 1`) under strict packet-ID matching, allow clean high-OFDM recovery, and cap exponential recovery backoff to 32 ACKs.
+
+### Fixed — Speed Test Accuracy
+- **Connected Dongle + VPN Gate & Binding:** `SpeedTestRunner.kt` and `DiagnosticsEngine.kt` now require an active dongle session and active `VpnService` `Network` (`Mt7601uVpnController.currentVpnNetwork()`) and bind HTTP connections directly to that VPN `Network` (`vpnNetwork.openConnection(url)`).
+- **Server-Confirmed Upload Counting:** Replaced pre-flush chunked upload counting with fixed `128 KB` POST batches that flush, await `conn.responseCode`, and count bytes **only** on HTTP `200..299` responses (fixing inflated `~258 Mbps` socket-buffer readings).
+- **fast.com Cross-Check:** Added **Open fast.com** buttons on **Home** (`HomeSpeedCard`) and **Speed Debug**.
+
+### Added — Bundled Firmware & License
+- Bundled `mt7601u.bin` (`45,412` B) and `LICENCE.ralink-a-mediatek-company-firmware` inside `app/src/main/assets/`.
+- Added `Mt7601uFirmwareStorage.loadBundledOrCachedFirmware()` and `loadBundledLicenseText()` in `Mt7601uFirmwareManager.kt` and wired startup/runtime firmware checks in `UsbSwitcherViewModel.kt` so no manual download is required.
+
+### Changed — UI Cleanup & Unified Dark Theme
+- Enforced a consistent dark Material 3 palette across `Theme.kt`, `res/values/themes.xml`, and `MainActivity.kt` (`SystemBarStyle.dark`).
+- Added `StartupInitScreen` (`HomeAndStartupUi.kt`) where each real startup initialization step (`USB Host & Device Scan`, `MT7601U Firmware & License`, `Encrypted Vault & Preferences`, `Driver & Tunnel Readiness`) slides up with spinner -> green check or red error + **Retry**, then transitions automatically to **Home**.
+- Simplified top-level navigation to **Home** (status, Wi-Fi list, password, Connect/Disconnect, live speed + speed test + fast.com) and **Advanced** (Controls & Logs, Diagnostics, Speed Debug, Dongle Info, Apps Firewall, Settings).
+
+### Version & Docs
+- Bumped `versionCode` to `39` and `versionName` to `"1.38"` in `app/build.gradle.kts`.
+- Updated `README.md`, `CHANGELOG.md`, and `ExampleRobolectricTest.kt`.
+
+---
+
+## [1.37] - Baseline Imported from `Wifi-`
+- Added 802.11n A-MPDU / Block Ack (`ADDBA`/`DELBA`) support, unmetered VPN capabilities, RFC 4443 ICMPv6 fail-fast, Channel 1–13 active scan, Open Wi-Fi one-tap connect, and per-connection diagnostics counters.
+- Legacy pre-rebase `v1.34` history from `Wifi-2.0` preserved on git branch `old-v1.34`.

@@ -101,6 +101,24 @@ data class UsbDeviceSummary(
         DongleChipCatalog.lookupBuiltInChip(vendorId, productId) == null
 }
 
+/**
+ * Cleans USB product/manufacturer descriptors from broken devices (e.g. 148F:2878 returning
+ * garbled UTF-16LE glyphs such as Cyrillic 'Љ' U+0409 or replacement chars).
+ */
+fun sanitizeUsbDescriptorText(raw: String?): String? {
+    if (raw.isNullOrBlank()) return null
+    val trimmed = raw.trim()
+    if (trimmed.any { it == '\uFFFD' || it.code > 0x00FF }) {
+        return null
+    }
+    val asciiOnly = buildString(trimmed.length) {
+        for (ch in trimmed) {
+            if (ch.code in 0x20..0x7E) append(ch)
+        }
+    }.replace(Regex("\\s+"), " ").trim()
+    return asciiOnly.takeIf { it.length >= 2 }
+}
+
 data class SwitchMessagePreset(
     val id: String,
     val name: String,
@@ -114,6 +132,8 @@ data class FirmwareUiState(
     val isDownloading: Boolean = false,
     val isUploading: Boolean = false,
     val cachedFirmware: CachedFirmwareState? = null,
+    val bundledLicenseText: String = "",
+    val isBundled: Boolean = false,
     val firmwareRunning: Boolean? = null,
     val lastComReg0Value: Int? = null,
     val chunkPayloadBytes: Int = FirmwareLoaderKnownGood.DEFAULT_CHUNK_PAYLOAD_BYTES,
@@ -1001,7 +1021,40 @@ sealed interface QuickConnectStatus {
     data class Failed(val reason: String) : QuickConnectStatus
 }
 
+enum class StartupStepStatus {
+    PENDING,
+    RUNNING,
+    DONE,
+    ERROR,
+}
+
+data class StartupInitStep(
+    val id: String,
+    val title: String,
+    val detail: String,
+    val status: StartupStepStatus = StartupStepStatus.PENDING,
+)
+
+data class StartupInitState(
+    val steps: List<StartupInitStep> = emptyList(),
+    val completed: Boolean = false,
+    val hasError: Boolean = false,
+)
+
+data class BringupOverlayState(
+    val visible: Boolean = false,
+    val title: String = "Initializing USB Adapter",
+    val steps: List<StartupInitStep> = emptyList(),
+    val completed: Boolean = false,
+    val hasError: Boolean = false,
+    val errorMessage: String? = null,
+    val errorReport: FailureDiagnosticsReport? = null,
+    val canRetry: Boolean = false,
+)
+
 data class UsbSwitcherUiState(
+    val startupInitState: StartupInitState = StartupInitState(),
+    val bringupOverlay: BringupOverlayState = BringupOverlayState(),
     val isUsbHostSupported: Boolean = true,
     val connectedDevices: List<UsbDeviceSummary> = emptyList(),
     val targetMassStorageDevice: UsbDeviceSummary? = null,
@@ -1095,5 +1148,7 @@ data class UsbSwitcherUiState(
     val updateState: UpdateUiState = UpdateUiState(),
     val onlineUsbLookupById: Map<String, OnlineLookupState> = emptyMap(),
     val dongleHistory: List<DongleHistoryEntry> = emptyList(),
+    val driverAssessmentsByVidPid: Map<String, DeviceDriverAssessment> = emptyMap(),
+    val latestFailureReport: FailureDiagnosticsReport? = null,
     val logs: List<LogEntry> = emptyList(),
 )

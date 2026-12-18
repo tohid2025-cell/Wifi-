@@ -1,4 +1,5 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import java.util.Properties
 
 plugins {
   alias(libs.plugins.android.application)
@@ -16,8 +17,8 @@ android {
     applicationId = "com.aistudio.usbswitcher.mtkxqp"
     minSdk = 24
     targetSdk = 36
-    versionCode = 38
-    versionName = "1.37"
+    versionCode = 43
+    versionName = "1.42"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -26,11 +27,16 @@ android {
   // and updating Android apps in AI Studio.
   signingConfigs {
     create("release") {
-      val keystorePath = System.getenv("KEYSTORE_PATH") ?: "${rootDir}/my-upload-key.jks"
-      storeFile = file(keystorePath)
-      storePassword = System.getenv("STORE_PASSWORD")
-      keyAlias = "upload"
-      keyPassword = System.getenv("KEY_PASSWORD")
+      val props = Properties()
+      val propsFile = rootProject.file("keystore.properties")
+      if (propsFile.isFile) {
+        propsFile.inputStream().use { props.load(it) }
+      }
+      val storePath = props.getProperty("storeFile")?.takeIf { it.isNotBlank() } ?: "app/release.keystore"
+      storeFile = rootProject.file(storePath)
+      storePassword = props.getProperty("storePassword") ?: System.getenv("STORE_PASSWORD")
+      keyAlias = props.getProperty("keyAlias") ?: "usbswitcher"
+      keyPassword = props.getProperty("keyPassword") ?: System.getenv("KEY_PASSWORD")
     }
     create("debugConfig") {
       storeFile = file("${rootDir}/debug.keystore")
