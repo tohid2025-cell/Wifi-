@@ -36,6 +36,7 @@ import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.SignalWifi4Bar
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material3.Button
@@ -85,10 +86,18 @@ import com.example.update.ApkUpdateInstaller
 import com.example.update.GitHubRepoConfig
 import com.example.update.UpdateErrorKind
 import com.example.update.UpdateUiState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.usb.BlocklistManager
+import com.example.usb.DomainFilter
 import com.example.usb.FloatingBubblePolicy
+import com.example.usb.FloatingBubbleSpeedMode
+import com.example.usb.FloatingBubbleSpeedTextSize
 import com.example.usb.FloatingBubbleStyle
 import com.example.usb.FloatingBubbleVisibilityMode
 import com.example.usb.FloatingSignalBubbleManager
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -105,6 +114,13 @@ fun SettingsScreen(
     onSetFloatingBubbleStyle: (FloatingBubbleStyle) -> Unit = {},
     floatingBubbleVisibilityMode: FloatingBubbleVisibilityMode = FloatingBubbleVisibilityMode.ONLY_WHEN_DONGLE_CONNECTED,
     onSetFloatingBubbleVisibilityMode: (FloatingBubbleVisibilityMode) -> Unit = {},
+    floatingBubbleShowSpeed: Boolean = true,
+    onSetFloatingBubbleShowSpeed: (Boolean) -> Unit = {},
+    floatingBubbleSpeedMode: FloatingBubbleSpeedMode = FloatingBubbleSpeedMode.DOWNLOAD_ONLY,
+    onSetFloatingBubbleSpeedMode: (FloatingBubbleSpeedMode) -> Unit = {},
+    floatingBubbleSpeedTextSize: FloatingBubbleSpeedTextSize = FloatingBubbleSpeedTextSize.SMALL,
+    onSetFloatingBubbleSpeedTextSize: (FloatingBubbleSpeedTextSize) -> Unit = {},
+    onOpenVpnModePage: () -> Unit = {},
     updateState: UpdateUiState = UpdateUiState(),
     onCheckUpdatesNow: () -> Unit = {},
     onSetAutoUpdate: (Boolean) -> Unit = {},
@@ -652,6 +668,215 @@ fun SettingsScreen(
                                     }
                                 }
                             }
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+
+                        // Live speed readout controls for floating signal bubble
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.label_bubble_show_speed),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    text = "Auto KB/s or Mbps beside the signal icon.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = floatingBubbleShowSpeed,
+                                onCheckedChange = onSetFloatingBubbleShowSpeed,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("settings_bubble_show_speed_switch"),
+                            )
+                        }
+
+                        if (floatingBubbleShowSpeed) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.label_bubble_speed_mode),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                FlowRow(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    FloatingBubbleSpeedMode.ALL_MODES.forEach { speedMode ->
+                                        val selected = speedMode == floatingBubbleSpeedMode
+                                        Surface(
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = if (selected) {
+                                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
+                                            } else {
+                                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f)
+                                            },
+                                            border = BorderStroke(
+                                                width = if (selected) 1.5.dp else 1.dp,
+                                                color = if (selected) {
+                                                    MaterialTheme.colorScheme.primary
+                                                } else {
+                                                    MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
+                                                },
+                                            ),
+                                            modifier = Modifier
+                                                .minimumInteractiveComponentSize()
+                                                .clickable { onSetFloatingBubbleSpeedMode(speedMode) }
+                                                .testTag("settings_bubble_speed_mode_${speedMode.id}"),
+                                        ) {
+                                            Text(
+                                                text = speedMode.label,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = if (selected) {
+                                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurface
+                                                },
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.label_bubble_speed_text_size),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                FlowRow(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    FloatingBubbleSpeedTextSize.ALL_SIZES.forEach { textSize ->
+                                        val selected = textSize == floatingBubbleSpeedTextSize
+                                        Surface(
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = if (selected) {
+                                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
+                                            } else {
+                                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f)
+                                            },
+                                            border = BorderStroke(
+                                                width = if (selected) 1.5.dp else 1.dp,
+                                                color = if (selected) {
+                                                    MaterialTheme.colorScheme.primary
+                                                } else {
+                                                    MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
+                                                },
+                                            ),
+                                            modifier = Modifier
+                                                .minimumInteractiveComponentSize()
+                                                .clickable { onSetFloatingBubbleSpeedTextSize(textSize) }
+                                                .testTag("settings_bubble_speed_text_size_${textSize.id}"),
+                                        ) {
+                                            Text(
+                                                text = textSize.label,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = if (selected) {
+                                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurface
+                                                },
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Card 1a2: Unsafe-Site Blocking & Standalone VPN Mode summary
+                val domainState by DomainFilter.snapshot.collectAsStateWithLifecycle()
+                val blocklistSnap by BlocklistManager.state.collectAsStateWithLifecycle()
+                val lastUpdatedText = remember(blocklistSnap.lastGlobalUpdateMs) {
+                    val ts = blocklistSnap.lastGlobalUpdateMs
+                    if (ts != null && ts > 0L) {
+                        SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(ts))
+                    } else {
+                        "Not updated yet"
+                    }
+                }
+                GlassCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_domain_filter_card"),
+                    shape = RoundedCornerShape(16.dp),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Shield,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(24.dp),
+                            )
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = "Unsafe-Site Blocking",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    text = "Today: ${domainState.blockedToday} · Total: ${domainState.blockedTotal} · Lists: $lastUpdatedText",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = domainState.enabled,
+                                onCheckedChange = { enabled ->
+                                    DomainFilter.setEnabled(enabled, context)
+                                },
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("settings_domain_filter_switch"),
+                            )
+                        }
+                        Text(
+                            text = DomainFilter.HONEST_LIMITATION_NOTICE,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        OutlinedButton(
+                            onClick = onOpenVpnModePage,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("settings_open_vpn_mode_button"),
+                        ) {
+                            Text("Open VPN Mode & Blocklists")
                         }
                     }
                 }

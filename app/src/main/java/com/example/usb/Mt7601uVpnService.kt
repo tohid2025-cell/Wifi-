@@ -480,7 +480,8 @@ class Mt7601uVpnService : VpnService() {
         finalDns.add("8.8.8.8")
         finalDns.addAll(privateDhcpDns)
 
-        for (dns in finalDns) {
+        val resolvedDns = DnsUpstreamPrefs.resolveDongleDnsServers(this, finalDns.toList())
+        for (dns in resolvedDns) {
             runCatching { builder.addDnsServer(dns) }
         }
         val routing = VpnAppRoutingStore.resolveDirectivesForVpnBuilder(this)
@@ -1061,6 +1062,12 @@ class Mt7601uVpnService : VpnService() {
     }
 
     private fun enqueueProcessedTxPacket(rawPacket: ByteArray) {
+        val blockedDnsReply = DnsPacketFilterHook.maybeBuildBlockedReplyForIpv4(rawPacket, 0, rawPacket.size, "Dongle VPN")
+        if (blockedDnsReply != null) {
+            injectLocalIcmpToTun(blockedDnsReply)
+            SpeedDebugController.recordTxIpv4InspectionCounters(isDns = true)
+            return
+        }
         val settings = SpeedDebugController.currentSettings()
         if (settings.blockDnsAaaaEnabled && Mt7601uVpnPackets.isDnsAaaaQueryIpv4(rawPacket, 0, rawPacket.size)) {
             val reply = Mt7601uVpnPackets.buildEmptyDnsNoErrorReplyIpv4(rawPacket, 0, rawPacket.size)
@@ -1166,6 +1173,12 @@ class Mt7601uVpnService : VpnService() {
     }
 
     private fun enqueueFastTxPacket(srcBuf: ByteArray, ipLen: Int) {
+        val blockedDnsReply = DnsPacketFilterHook.maybeBuildBlockedReplyForIpv4(srcBuf, 0, ipLen, "Dongle VPN")
+        if (blockedDnsReply != null) {
+            injectLocalIcmpToTun(blockedDnsReply)
+            SpeedDebugController.recordTxIpv4InspectionCounters(isDns = true)
+            return
+        }
         val settings = SpeedDebugController.currentSettings()
         if (settings.blockDnsAaaaEnabled && Mt7601uVpnPackets.isDnsAaaaQueryIpv4(srcBuf, 0, ipLen)) {
             val reply = Mt7601uVpnPackets.buildEmptyDnsNoErrorReplyIpv4(srcBuf, 0, ipLen)

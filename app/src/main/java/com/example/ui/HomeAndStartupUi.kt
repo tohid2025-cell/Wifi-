@@ -54,6 +54,7 @@ import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Sensors
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.SignalWifi4Bar
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.SystemUpdate
@@ -536,6 +537,7 @@ fun HomeScreenContent(
     onDismissExitNotice: () -> Unit = {},
     onCopyExitDetails: (ExitReasonNotice) -> Unit = {},
     onOpenSpeedPage: () -> Unit = {},
+    onOpenVpnModePage: () -> Unit = {},
     onOpenAppsPage: () -> Unit = {},
     onOpenDiagnosticsPage: () -> Unit = {},
     onOpenDongleInfoPage: () -> Unit = {},
@@ -646,6 +648,7 @@ fun HomeScreenContent(
                 HomeAppTilesGrid(
                     state = state,
                     onOpenSpeedPage = onOpenSpeedPage,
+                    onOpenVpnModePage = onOpenVpnModePage,
                     onOpenAppsPage = onOpenAppsPage,
                     onOpenDiagnosticsPage = onOpenDiagnosticsPage,
                     onOpenUpdate = onOpenUpdateDetails,
@@ -828,6 +831,7 @@ private data class HomeTileItem(
 private fun HomeAppTilesGrid(
     state: UsbSwitcherUiState,
     onOpenSpeedPage: () -> Unit,
+    onOpenVpnModePage: () -> Unit,
     onOpenAppsPage: () -> Unit,
     onOpenDiagnosticsPage: () -> Unit,
     onOpenUpdate: () -> Unit,
@@ -838,8 +842,16 @@ private fun HomeAppTilesGrid(
 ) {
     val speedSettings by SpeedDebugController.settings.collectAsStateWithLifecycle()
     val speedTelemetry by SpeedDebugController.telemetry.collectAsStateWithLifecycle()
+    val standaloneSnap by com.example.usb.StandaloneVpnController.snapshot.collectAsStateWithLifecycle()
+    val domainFilterSnap by com.example.usb.DomainFilter.snapshot.collectAsStateWithLifecycle()
     val isConnected = state.sessionSnapshot.state == SessionConnectionState.CONNECTED ||
         state.quickConnectStatus is QuickConnectStatus.Connected
+
+    val vpnModeSubtitle = when {
+        standaloneSnap.running -> "Active · ${standaloneSnap.blockedCount} blocked"
+        domainFilterSnap.enabled -> "DNS Guard · ${domainFilterSnap.blockedToday} today"
+        else -> "DNS Guard · Block"
+    }
 
     val appsSubtitle = when (state.vpnAppRouting.mode) {
         VpnAppRoutingMode.ALL_APPS -> {
@@ -873,6 +885,19 @@ private fun HomeAppTilesGrid(
             icon = Icons.Rounded.Speed,
             accent = MaterialTheme.colorScheme.primary,
             onClick = onOpenSpeedPage,
+        ),
+        HomeTileItem(
+            id = "vpn_mode",
+            title = stringResource(R.string.tile_vpn_mode),
+            subtitle = vpnModeSubtitle,
+            icon = Icons.Rounded.Shield,
+            accent = if (standaloneSnap.running) {
+                MaterialTheme.colorScheme.tertiary
+            } else {
+                MaterialTheme.colorScheme.secondary
+            },
+            highlightBadge = standaloneSnap.running,
+            onClick = onOpenVpnModePage,
         ),
         HomeTileItem(
             id = "apps",

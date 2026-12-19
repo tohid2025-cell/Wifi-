@@ -189,6 +189,9 @@ object BackgroundPersistencePrefs {
     private const val KEY_FLOATING_BUBBLE_SIZE_DP = "floating_signal_bubble_size_dp"
     private const val KEY_FLOATING_BUBBLE_STYLE = "floating_signal_bubble_style"
     private const val KEY_FLOATING_BUBBLE_VISIBILITY_MODE = "floating_signal_bubble_visibility_mode"
+    private const val KEY_FLOATING_BUBBLE_SHOW_SPEED = "floating_signal_bubble_show_speed"
+    private const val KEY_FLOATING_BUBBLE_SPEED_MODE = "floating_signal_bubble_speed_mode"
+    private const val KEY_FLOATING_BUBBLE_SPEED_TEXT_SIZE = "floating_signal_bubble_speed_text_size"
     private const val KEY_ACTIVE_RESTORE_PENDING = "active_restore_pending"
     private const val KEY_ACTIVE_RESTORE_SSID = "active_restore_ssid"
     private const val KEY_ACTIVE_RESTORE_VPN_ACTIVE = "active_restore_vpn_active"
@@ -257,6 +260,41 @@ object BackgroundPersistencePrefs {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_FLOATING_BUBBLE_VISIBILITY_MODE, mode.id)
+            .apply()
+    }
+
+    fun isFloatingBubbleShowSpeed(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_FLOATING_BUBBLE_SHOW_SPEED, true)
+
+    fun setFloatingBubbleShowSpeed(context: Context, show: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_FLOATING_BUBBLE_SHOW_SPEED, show)
+            .apply()
+    }
+
+    fun getFloatingBubbleSpeedMode(context: Context): FloatingBubbleSpeedMode {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return FloatingBubbleSpeedMode.fromId(prefs.getString(KEY_FLOATING_BUBBLE_SPEED_MODE, null))
+    }
+
+    fun setFloatingBubbleSpeedMode(context: Context, mode: FloatingBubbleSpeedMode) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_FLOATING_BUBBLE_SPEED_MODE, mode.id)
+            .apply()
+    }
+
+    fun getFloatingBubbleSpeedTextSize(context: Context): FloatingBubbleSpeedTextSize {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return FloatingBubbleSpeedTextSize.fromId(prefs.getString(KEY_FLOATING_BUBBLE_SPEED_TEXT_SIZE, null))
+    }
+
+    fun setFloatingBubbleSpeedTextSize(context: Context, size: FloatingBubbleSpeedTextSize) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_FLOATING_BUBBLE_SPEED_TEXT_SIZE, size.id)
             .apply()
     }
 

@@ -140,6 +140,9 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             floatingBubbleSizeDp = BackgroundPersistencePrefs.getFloatingBubbleSizeDp(appContext),
             floatingBubbleStyle = BackgroundPersistencePrefs.getFloatingBubbleStyle(appContext),
             floatingBubbleVisibilityMode = BackgroundPersistencePrefs.getFloatingBubbleVisibilityMode(appContext),
+            floatingBubbleShowSpeed = BackgroundPersistencePrefs.isFloatingBubbleShowSpeed(appContext),
+            floatingBubbleSpeedMode = BackgroundPersistencePrefs.getFloatingBubbleSpeedMode(appContext),
+            floatingBubbleSpeedTextSize = BackgroundPersistencePrefs.getFloatingBubbleSpeedTextSize(appContext),
             vpnAppRouting = VpnAppRoutingStore.loadUiState(appContext, Mt7601uVpnController.isActive()),
             customHexInput = ScsiBotProtocol.DEFAULT_PRESETS.first().hexPayload,
             secondaryHexInput = ScsiBotProtocol.DEFAULT_PRESETS.first().secondaryHexPayload,
@@ -470,6 +473,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         viewModelScope.launch(Dispatchers.IO) {
             val initStart = System.currentTimeMillis()
             loadCachedFirmwareOnStartup()
+            runCatching { BlocklistManager.maybeAutoUpdateDaily(appContext) }
             val remember = PassphraseKeystore.isRememberEnabled(appContext)
             val vault = if (remember) PassphraseKeystore.loadSavedVault(appContext) else PassphraseKeystore.SavedWifiVault()
             val savedSsids = vault.credentialsBySsid.keys
@@ -4301,6 +4305,24 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         )
     }
 
+    fun setFloatingBubbleShowSpeed(show: Boolean) {
+        BackgroundPersistencePrefs.setFloatingBubbleShowSpeed(appContext, show)
+        _uiState.update { it.copy(floatingBubbleShowSpeed = show) }
+        refreshFloatingBubbleLive()
+    }
+
+    fun setFloatingBubbleSpeedMode(mode: FloatingBubbleSpeedMode) {
+        BackgroundPersistencePrefs.setFloatingBubbleSpeedMode(appContext, mode)
+        _uiState.update { it.copy(floatingBubbleSpeedMode = mode) }
+        refreshFloatingBubbleLive()
+    }
+
+    fun setFloatingBubbleSpeedTextSize(size: FloatingBubbleSpeedTextSize) {
+        BackgroundPersistencePrefs.setFloatingBubbleSpeedTextSize(appContext, size)
+        _uiState.update { it.copy(floatingBubbleSpeedTextSize = size) }
+        refreshFloatingBubbleLive()
+    }
+
     private fun refreshFloatingBubbleLive() {
         val sSnap = Mt7601uSessionController.snapshot.value
         val vSnap = Mt7601uVpnController.snapshot.value
@@ -4394,6 +4416,9 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         if (Mt7601uVpnController.isActive() || currentState.vpnSnapshot.state != VpnBridgeState.IDLE) {
             appendLog(LogLevel.WARN, "Step 17b VPN is already active.")
             return
+        }
+        if (StandaloneVpnController.stopIfActiveForDongleVpn(appContext)) {
+            appendLog(LogLevel.INFO, "Stopped standalone VPN Mode to start dongle VPN.")
         }
         val linkInfo = Mt7601uSessionController.currentVpnLinkInfo()
         if (currentState.sessionSnapshot.state != SessionConnectionState.CONNECTED ||

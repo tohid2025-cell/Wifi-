@@ -22,6 +22,16 @@ object PlainErrorFormatter {
                 lower.contains("removed") && lower.contains("usb") ->
                 "USB disconnected. Check the cable and the OTG connection."
 
+            // Another VPN active / standalone VPN conflict
+            lower.contains("another vpn") ||
+                lower.contains("vpn was revoked") ||
+                lower.contains("vpn establish failed") ->
+                "Another VPN is active, stop it first."
+
+            // Blocklist download failure (must precede generic IOException USB check)
+            lower.contains("blocklist") && (lower.contains("download") || lower.contains("failed") || lower.contains("http")) ->
+                "Blocklist could not be downloaded, using the saved copy."
+
             // USB permission denied
             lower.contains("permission denied") ||
                 lower.contains("usb permission") ->

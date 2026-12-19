@@ -261,6 +261,9 @@ fun UsbSwitcherScreen(
     onSetFloatingBubbleSizeDp: (Int) -> Unit = {},
     onSetFloatingBubbleStyle: (com.example.usb.FloatingBubbleStyle) -> Unit = {},
     onSetFloatingBubbleVisibilityMode: (com.example.usb.FloatingBubbleVisibilityMode) -> Unit = {},
+    onSetFloatingBubbleShowSpeed: (Boolean) -> Unit = {},
+    onSetFloatingBubbleSpeedMode: (com.example.usb.FloatingBubbleSpeedMode) -> Unit = {},
+    onSetFloatingBubbleSpeedTextSize: (com.example.usb.FloatingBubbleSpeedTextSize) -> Unit = {},
     onToggleAppBlocked: (String, Int, Boolean) -> Unit,
     onUnblockAllApps: () -> Unit,
     onRefreshAppsTraffic: () -> Unit,
@@ -371,6 +374,7 @@ fun UsbSwitcherScreen(
     var advancedSection by rememberSaveable { mutableStateOf(AdvancedSection.CONTROLS_AND_LOGS) }
     var tileOpenedDirect by rememberSaveable { mutableStateOf(false) }
     var showSpeedPage by rememberSaveable { mutableStateOf(false) }
+    var showVpnModePage by rememberSaveable { mutableStateOf(false) }
     var showHiddenDebugSpeed by rememberSaveable { mutableStateOf(false) }
     var showDiagnosticsScreen by rememberSaveable { mutableStateOf(false) }
     var titleTapCount by remember { mutableIntStateOf(0) }
@@ -416,7 +420,7 @@ fun UsbSwitcherScreen(
         state.firmwareState.isUploading
 
     BackHandler(
-        enabled = !showSpeedPage && !showHiddenDebugSpeed && !showDiagnosticsScreen &&
+        enabled = !showSpeedPage && !showVpnModePage && !showHiddenDebugSpeed && !showDiagnosticsScreen &&
             !state.updateState.showUpdateDialog &&
             (activeDestination != AppDestination.HOME || advancedSection != AdvancedSection.CONTROLS_AND_LOGS),
     ) {
@@ -441,6 +445,12 @@ fun UsbSwitcherScreen(
             state = state,
             onBack = { showSpeedPage = false },
             onOpenFastComError = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
+        )
+    } else if (showVpnModePage) {
+        VpnModePage(
+            dongleVpnActive = state.vpnSnapshot.state != VpnBridgeState.IDLE,
+            onBack = { showVpnModePage = false },
+            onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
         )
     } else if (state.updateState.showUpdateDialog) {
         UpdatePage(
@@ -754,6 +764,7 @@ fun UsbSwitcherScreen(
                                     Toast.makeText(context, "Copied exit details", Toast.LENGTH_SHORT).show()
                                 },
                                 onOpenSpeedPage = { showSpeedPage = true },
+                                onOpenVpnModePage = { showVpnModePage = true },
                                 onOpenAppsPage = {
                                     onRefreshAppsTraffic()
                                     advancedSection = AdvancedSection.APPS
@@ -846,6 +857,13 @@ fun UsbSwitcherScreen(
                                         onSetFloatingBubbleStyle = onSetFloatingBubbleStyle,
                                         floatingBubbleVisibilityMode = state.floatingBubbleVisibilityMode,
                                         onSetFloatingBubbleVisibilityMode = onSetFloatingBubbleVisibilityMode,
+                                        floatingBubbleShowSpeed = state.floatingBubbleShowSpeed,
+                                        onSetFloatingBubbleShowSpeed = onSetFloatingBubbleShowSpeed,
+                                        floatingBubbleSpeedMode = state.floatingBubbleSpeedMode,
+                                        onSetFloatingBubbleSpeedMode = onSetFloatingBubbleSpeedMode,
+                                        floatingBubbleSpeedTextSize = state.floatingBubbleSpeedTextSize,
+                                        onSetFloatingBubbleSpeedTextSize = onSetFloatingBubbleSpeedTextSize,
+                                        onOpenVpnModePage = { showVpnModePage = true },
                                         updateState = state.updateState,
                                         onCheckUpdatesNow = onCheckUpdatesNow,
                                         onSetAutoUpdate = onSetAutoUpdate,

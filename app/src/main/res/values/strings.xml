@@ -172,4 +172,10 @@
     <string name="label_bubble_size">Bubble size</string>
     <string name="label_bubble_icon_style">Icon style</string>
     <string name="label_bubble_visibility_mode">Show bubble</string>
+    <string name="tile_vpn_mode">VPN Mode</string>
+    <string name="title_vpn_mode">VPN Mode</string>
+    <string name="subtitle_vpn_mode">DNS Guard &amp; Unsafe-Site Blocking</string>
+    <string name="label_bubble_show_speed">Show live speed</string>
+    <string name="label_bubble_speed_mode">Speed display</string>
+    <string name="label_bubble_speed_text_size">Speed text size</string>
 </resources>

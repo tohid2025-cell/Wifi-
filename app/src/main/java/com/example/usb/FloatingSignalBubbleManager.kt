@@ -22,8 +22,13 @@ import android.view.View
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.util.TypedValue
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
  * Visibility rules for the floating signal bubble overlay.
@@ -79,6 +84,38 @@ enum class FloatingBubbleStyle(
     }
 }
 
+enum class FloatingBubbleSpeedMode(
+    val id: String,
+    val label: String,
+) {
+    DOWNLOAD_ONLY("download_only", "Download only"),
+    DOWNLOAD_AND_UPLOAD("download_upload", "Download + Upload");
+
+    companion object {
+        val ALL_MODES: List<FloatingBubbleSpeedMode> = entries
+
+        fun fromId(id: String?): FloatingBubbleSpeedMode =
+            entries.firstOrNull { it.id == id } ?: DOWNLOAD_ONLY
+    }
+}
+
+enum class FloatingBubbleSpeedTextSize(
+    val id: String,
+    val label: String,
+    val scaleFactor: Float,
+) {
+    SMALL("small", "Small", 0.145f),
+    MEDIUM("medium", "Medium", 0.175f),
+    LARGE("large", "Large", 0.21f);
+
+    companion object {
+        val ALL_SIZES: List<FloatingBubbleSpeedTextSize> = entries
+
+        fun fromId(id: String?): FloatingBubbleSpeedTextSize =
+            entries.firstOrNull { it.id == id } ?: SMALL
+    }
+}
+
 object FloatingBubblePolicy {
     const val MIN_SIZE_DP = 40
     const val MAX_SIZE_DP = 120
@@ -86,19 +123,61 @@ object FloatingBubblePolicy {
 
     fun clampSizeDp(sizeDp: Int): Int = sizeDp.coerceIn(MIN_SIZE_DP, MAX_SIZE_DP)
 
+    /**
+     * Formats throughput using auto-units: KB/s below 1 Mbps, Mbps at/above 1 Mbps.
+     * Uses decimal networking units (1 Mbps = 125 KB/s).
+     */
+    fun formatAutoSpeedRate(mbps: Double): String {
+        val safe = mbps.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
+        return if (safe < 1.0) {
+            val kbps = safe * 125.0
+            if (kbps < 10.0 && kbps > 0.0) {
+                String.format(Locale.US, "%.1f KB/s", kbps)
+            } else {
+                String.format(Locale.US, "%.0f KB/s", kbps)
+            }
+        } else if (safe < 10.0) {
+            String.format(Locale.US, "%.1f Mbps", safe)
+        } else {
+            String.format(Locale.US, "%.0f Mbps", safe)
+        }
+    }
+
+    fun formatBubbleSpeedText(
+        rxMbps: Double,
+        txMbps: Double,
+        mode: FloatingBubbleSpeedMode,
+    ): String {
+        val dl = formatAutoSpeedRate(rxMbps)
+        return when (mode) {
+            FloatingBubbleSpeedMode.DOWNLOAD_ONLY -> "↓$dl"
+            FloatingBubbleSpeedMode.DOWNLOAD_AND_UPLOAD -> "↓$dl\n↑${formatAutoSpeedRate(txMbps)}"
+        }
+    }
+
+    fun computeSpeedTextSp(
+        bubbleSizeDp: Int,
+        textSize: FloatingBubbleSpeedTextSize,
+    ): Float {
+        val clamped = clampSizeDp(bubbleSizeDp)
+        return (clamped * textSize.scaleFactor).coerceIn(7.5f, 20f)
+    }
+
     fun shouldShowBubble(
         enabled: Boolean,
         mode: FloatingBubbleVisibilityMode,
         sessionState: SessionConnectionState,
         vpnState: VpnBridgeState,
         canDrawOverlays: Boolean,
+        standaloneVpnActive: Boolean = false,
     ): Boolean {
         if (!enabled || !canDrawOverlays) return false
         return when (mode) {
             FloatingBubbleVisibilityMode.ONLY_WHEN_DONGLE_CONNECTED ->
                 sessionState == SessionConnectionState.CONNECTED
             FloatingBubbleVisibilityMode.ONLY_WHEN_VPN_ACTIVE ->
-                sessionState == SessionConnectionState.CONNECTED && vpnState == VpnBridgeState.ACTIVE
+                (sessionState == SessionConnectionState.CONNECTED && vpnState == VpnBridgeState.ACTIVE) ||
+                    standaloneVpnActive
             FloatingBubbleVisibilityMode.ALWAYS_ON -> true
         }
     }
@@ -317,6 +396,9 @@ object FloatingSignalBubbleHost {
             sessionState = sessionState,
             vpnState = vpnState,
             rssiDbm = rssiDbm,
+            showSpeed = BackgroundPersistencePrefs.isFloatingBubbleShowSpeed(context),
+            speedMode = BackgroundPersistencePrefs.getFloatingBubbleSpeedMode(context),
+            speedTextSize = BackgroundPersistencePrefs.getFloatingBubbleSpeedTextSize(context),
         )
     }
 
@@ -337,14 +419,36 @@ class FloatingSignalBubbleManager(private val context: Context) {
         runCatching { context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager }.getOrNull()
     }
 
-    private var bubbleView: FrameLayout? = null
+    private var bubbleView: LinearLayout? = null
+    private var circleView: FrameLayout? = null
     private var iconView: BubbleIconView? = null
+    private var speedTextView: TextView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private var currentSizePx: Int = 0
     private var lastRenderedKey: String? = null
+    private var lastRenderedSpeedKey: String? = null
     private var lastSignalTier: BackgroundPersistencePolicy.SignalQualityTier? = null
     private var lastRenderedDbm: Int? = null
     private var snapAnimator: ValueAnimator? = null
+
+    @Volatile
+    private var activeShowSpeed: Boolean = true
+    @Volatile
+    private var activeSpeedMode: FloatingBubbleSpeedMode = FloatingBubbleSpeedMode.DOWNLOAD_ONLY
+    @Volatile
+    private var activeSpeedTextSize: FloatingBubbleSpeedTextSize = FloatingBubbleSpeedTextSize.SMALL
+    @Volatile
+    private var activeSizeDp: Int = FloatingBubblePolicy.DEFAULT_SIZE_DP
+    @Volatile
+    private var speedTickerRunning: Boolean = false
+
+    private val speedTickerRunnable = object : Runnable {
+        override fun run() {
+            if (!speedTickerRunning || bubbleView == null) return
+            updateSpeedTextInternal()
+            mainHandler.postDelayed(this, 1_000L)
+        }
+    }
 
     fun canDrawOverlays(): Boolean = Companion.canDrawOverlays(context)
 
@@ -372,23 +476,34 @@ class FloatingSignalBubbleManager(private val context: Context) {
         sessionState: SessionConnectionState,
         vpnState: VpnBridgeState,
         rssiDbm: Int?,
+        showSpeed: Boolean = BackgroundPersistencePrefs.isFloatingBubbleShowSpeed(context),
+        speedMode: FloatingBubbleSpeedMode = BackgroundPersistencePrefs.getFloatingBubbleSpeedMode(context),
+        speedTextSize: FloatingBubbleSpeedTextSize = BackgroundPersistencePrefs.getFloatingBubbleSpeedTextSize(context),
     ) {
         mainHandler.post {
+            val standaloneActive = StandaloneVpnController.isActive()
             val shouldShow = FloatingBubblePolicy.shouldShowBubble(
                 enabled = enabled,
                 mode = visibilityMode,
                 sessionState = sessionState,
                 vpnState = vpnState,
                 canDrawOverlays = canDrawOverlays(),
+                standaloneVpnActive = standaloneActive,
             )
             if (!shouldShow) {
                 hideInternal()
                 return@post
             }
             val safeSizeDp = FloatingBubblePolicy.clampSizeDp(sizeDp)
+            activeShowSpeed = showSpeed
+            activeSpeedMode = speedMode
+            activeSpeedTextSize = speedTextSize
+            activeSizeDp = safeSizeDp
             ensureAttachedInternal(safeSizeDp)
             applySizeIfChangedInternal(safeSizeDp)
             applySignalVisualInternal(rssiDbm, sessionState, style, safeSizeDp)
+            updateSpeedTextInternal(force = true)
+            startSpeedTickerIfNeeded()
         }
     }
 
@@ -398,15 +513,32 @@ class FloatingSignalBubbleManager(private val context: Context) {
         }
     }
 
+    private fun startSpeedTickerIfNeeded() {
+        if (speedTickerRunning) return
+        if (bubbleView == null || !activeShowSpeed) return
+        speedTickerRunning = true
+        mainHandler.removeCallbacks(speedTickerRunnable)
+        mainHandler.postDelayed(speedTickerRunnable, 1_000L)
+    }
+
+    private fun stopSpeedTicker() {
+        speedTickerRunning = false
+        mainHandler.removeCallbacks(speedTickerRunnable)
+    }
+
     private fun hideInternal() {
+        stopSpeedTicker()
         snapAnimator?.cancel()
         snapAnimator = null
         val view = bubbleView
         bubbleView = null
+        circleView = null
         iconView = null
+        speedTextView = null
         layoutParams = null
         currentSizePx = 0
         lastRenderedKey = null
+        lastRenderedSpeedKey = null
         lastSignalTier = null
         lastRenderedDbm = null
         if (view != null) {
@@ -415,20 +547,23 @@ class FloatingSignalBubbleManager(private val context: Context) {
     }
 
     private fun applySizeIfChangedInternal(sizeDp: Int) {
-        val view = bubbleView ?: return
+        val root = bubbleView ?: return
+        val circle = circleView ?: return
         val params = layoutParams ?: return
         val wm = windowManager ?: return
         val density = context.resources.displayMetrics.density
         val newSizePx = (sizeDp * density).toInt().coerceAtLeast(1)
         if (newSizePx == currentSizePx) return
         currentSizePx = newSizePx
-        params.width = newSizePx
-        params.height = newSizePx
+        circle.layoutParams = (circle.layoutParams as LinearLayout.LayoutParams).apply {
+            width = newSizePx
+            height = newSizePx
+        }
         val maxX = (context.resources.displayMetrics.widthPixels - newSizePx).coerceAtLeast(0)
         val maxY = (context.resources.displayMetrics.heightPixels - newSizePx).coerceAtLeast(0)
         params.x = params.x.coerceIn(0, maxX)
         params.y = params.y.coerceIn(0, maxY)
-        runCatching { wm.updateViewLayout(view, params) }
+        runCatching { wm.updateViewLayout(root, params) }
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -449,8 +584,8 @@ class FloatingSignalBubbleManager(private val context: Context) {
         }
 
         val params = WindowManager.LayoutParams(
-            sizePx,
-            sizePx,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
             overlayType,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
@@ -459,6 +594,11 @@ class FloatingSignalBubbleManager(private val context: Context) {
             gravity = Gravity.TOP or Gravity.START
             x = screenWidth - sizePx - marginPx
             y = (screenHeight * 0.28f).toInt()
+        }
+
+        val root = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
         }
 
         val container = FrameLayout(context).apply {
@@ -477,6 +617,28 @@ class FloatingSignalBubbleManager(private val context: Context) {
                 FrameLayout.LayoutParams.MATCH_PARENT,
             ),
         )
+        root.addView(container, LinearLayout.LayoutParams(sizePx, sizePx))
+
+        val speedBadge = TextView(context).apply {
+            gravity = Gravity.CENTER
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(Color.parseColor("#E2E8F0"))
+            setPadding((5f * density).toInt(), (2f * density).toInt(), (5f * density).toInt(), (2f * density).toInt())
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 8f * density
+                setColor(Color.parseColor("#CC0F172A"))
+                setStroke((1f * density).toInt().coerceAtLeast(1), Color.parseColor("#5594A3B8"))
+            }
+            visibility = if (activeShowSpeed) View.VISIBLE else View.GONE
+        }
+        val speedLp = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply {
+            topMargin = (2f * density).toInt()
+        }
+        root.addView(speedBadge, speedLp)
 
         var downRawX = 0f
         var downRawY = 0f
@@ -485,9 +647,10 @@ class FloatingSignalBubbleManager(private val context: Context) {
         var dragging = false
         val touchSlopPx = 8f * density
 
-        container.setOnTouchListener { _, event ->
+        root.setOnTouchListener { _, event ->
             val currentParams = layoutParams ?: return@setOnTouchListener false
-            val activeSize = currentSizePx.coerceAtLeast(sizePx)
+            val activeWidth = root.width.takeIf { it > 0 } ?: currentSizePx.coerceAtLeast(sizePx)
+            val activeHeight = root.height.takeIf { it > 0 } ?: currentSizePx.coerceAtLeast(sizePx)
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     snapAnimator?.cancel()
@@ -505,19 +668,19 @@ class FloatingSignalBubbleManager(private val context: Context) {
                         dragging = true
                     }
                     if (dragging) {
-                        val maxX = (context.resources.displayMetrics.widthPixels - activeSize).coerceAtLeast(0)
-                        val maxY = (context.resources.displayMetrics.heightPixels - activeSize).coerceAtLeast(0)
+                        val maxX = (context.resources.displayMetrics.widthPixels - activeWidth).coerceAtLeast(0)
+                        val maxY = (context.resources.displayMetrics.heightPixels - activeHeight).coerceAtLeast(0)
                         currentParams.x = (startX + dx.toInt()).coerceIn(0, maxX)
                         currentParams.y = (startY + dy.toInt()).coerceIn(0, maxY)
-                        runCatching { wm.updateViewLayout(container, currentParams) }
+                        runCatching { wm.updateViewLayout(root, currentParams) }
                     }
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    val dispWidth = context.resources.displayMetrics.widthPixels.coerceAtLeast(activeSize * 2)
+                    val dispWidth = context.resources.displayMetrics.widthPixels.coerceAtLeast(activeWidth * 2)
                     val targetX = FloatingBubblePolicy.snapTargetX(
                         currentX = currentParams.x,
-                        bubbleWidthPx = activeSize,
+                        bubbleWidthPx = activeWidth,
                         screenWidthPx = dispWidth,
                         edgeMarginPx = marginPx,
                     )
@@ -541,12 +704,14 @@ class FloatingSignalBubbleManager(private val context: Context) {
         }
 
         val added = runCatching {
-            wm.addView(container, params)
+            wm.addView(root, params)
         }.isSuccess
 
         if (added) {
-            bubbleView = container
+            bubbleView = root
+            circleView = container
             iconView = customIcon
+            speedTextView = speedBadge
             layoutParams = params
             currentSizePx = sizePx
         } else {
@@ -555,13 +720,42 @@ class FloatingSignalBubbleManager(private val context: Context) {
         }
     }
 
+    private fun updateSpeedTextInternal(force: Boolean = false) {
+        val label = speedTextView ?: return
+        if (!activeShowSpeed) {
+            if (label.visibility != View.GONE) {
+                label.visibility = View.GONE
+                lastRenderedSpeedKey = null
+            }
+            stopSpeedTicker()
+            return
+        }
+        if (label.visibility != View.VISIBLE) {
+            label.visibility = View.VISIBLE
+        }
+        val (rxMbps, txMbps) = if (StandaloneVpnController.isActive()) {
+            val s = StandaloneVpnController.snapshot.value
+            s.rxMbps to s.txMbps
+        } else {
+            val t = SpeedDebugController.telemetry.value
+            t.rxMbps to t.txMbps
+        }
+        val text = FloatingBubblePolicy.formatBubbleSpeedText(rxMbps, txMbps, activeSpeedMode)
+        val spSize = FloatingBubblePolicy.computeSpeedTextSp(activeSizeDp, activeSpeedTextSize)
+        val key = "$text:${spSize.roundToInt()}:${activeSpeedMode.id}"
+        if (!force && key == lastRenderedSpeedKey) return
+        lastRenderedSpeedKey = key
+        label.setTextSize(TypedValue.COMPLEX_UNIT_SP, spSize)
+        label.text = text
+    }
+
     private fun applySignalVisualInternal(
         rssiDbm: Int?,
         state: SessionConnectionState,
         style: FloatingBubbleStyle,
         sizeDp: Int,
     ) {
-        val view = bubbleView ?: return
+        val view = circleView ?: return
         val icon = iconView ?: return
         val disconnected = FloatingBubblePolicy.isDisconnectedPlaceholder(state)
         val tier = BackgroundPersistencePolicy.classifySignalTier(rssiDbm, state, lastSignalTier)
