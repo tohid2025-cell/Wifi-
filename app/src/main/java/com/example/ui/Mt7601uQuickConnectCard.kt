@@ -80,6 +80,7 @@ import com.example.ui.theme.GlassCardFill
 import com.example.ui.theme.GlassDialog
 import com.example.ui.theme.GlassSurface
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.usb.PlainErrorFormatter
 import com.example.usb.QuickConnectStatus
 import com.example.usb.ScannedWifiNetwork
 import com.example.usb.SessionConnectionState
@@ -701,7 +702,7 @@ private fun QuickConnectStatusBanner(status: QuickConnectStatus) {
             MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.72f),
             MaterialTheme.colorScheme.onErrorContainer,
             "Connection Failed",
-            status.reason,
+            PlainErrorFormatter.toPlainMessage(status.reason),
         )
     }
 

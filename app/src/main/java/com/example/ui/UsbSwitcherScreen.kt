@@ -412,6 +412,7 @@ fun UsbSwitcherScreen(
 
     BackHandler(
         enabled = !showSpeedPage && !showHiddenDebugSpeed && !showDiagnosticsScreen &&
+            !state.updateState.showUpdateDialog &&
             (activeDestination != AppDestination.HOME || advancedSection != AdvancedSection.CONTROLS_AND_LOGS),
     ) {
         if (tileOpenedDirect || activeDestination != AppDestination.ADVANCED || advancedSection == AdvancedSection.CONTROLS_AND_LOGS) {
@@ -436,6 +437,19 @@ fun UsbSwitcherScreen(
             onBack = { showSpeedPage = false },
             onOpenFastComError = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
         )
+    } else if (state.updateState.showUpdateDialog) {
+        UpdatePage(
+            updateState = state.updateState,
+            onBack = { onOpenUpdateDialog(false) },
+            onCheckNow = onCheckUpdatesNow,
+            onToggleAutoCheck = onSetAutoUpdate,
+            onDownloadAndInstall = onDownloadAndInstallUpdate,
+            onInstallDownloadedApk = onInstallDownloadedApk,
+            onOpenUnknownSourcesSettings = onOpenUnknownSourcesSettings,
+            onOpenReleasePage = { openDownloadUrl(state.updateState.downloadUrl) },
+            onClearUpdateCache = onClearUpdateApkCache,
+            onCopySummaryLogs = copySummaryWithToast,
+        )
     } else if (showDiagnosticsScreen) {
         DiagnosticsScreen(
             sessionSnapshot = state.sessionSnapshot,
@@ -447,20 +461,6 @@ fun UsbSwitcherScreen(
             onClose = { showHiddenDebugSpeed = false },
         )
     } else {
-        if (state.updateState.showUpdateDialog) {
-            GitHubUpdateDialog(
-                updateState = state.updateState,
-                onDismiss = { onOpenUpdateDialog(false) },
-                onCheckNow = onCheckUpdatesNow,
-                onToggleAutoCheck = onSetAutoUpdate,
-                onDownloadAndInstall = onDownloadAndInstallUpdate,
-                onInstallDownloadedApk = onInstallDownloadedApk,
-                onOpenUnknownSourcesSettings = onOpenUnknownSourcesSettings,
-                onOpenReleasePage = { openDownloadUrl(state.updateState.downloadUrl) },
-                onCopySummaryLogs = copySummaryWithToast,
-            )
-        }
-
         GlassMeshBackground {
             BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                 val isWide = maxWidth >= 760.dp
@@ -2711,370 +2711,6 @@ private fun Mt7601uEepromCard(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun GitHubUpdateDialog(
-    updateState: UpdateUiState,
-    onDismiss: () -> Unit,
-    onCheckNow: () -> Unit,
-    onToggleAutoCheck: (Boolean) -> Unit,
-    onDownloadAndInstall: () -> Unit,
-    onInstallDownloadedApk: () -> Unit,
-    onOpenUnknownSourcesSettings: () -> Unit,
-    onOpenReleasePage: () -> Unit,
-    onCopySummaryLogs: () -> Unit,
-) {
-    val hasError = updateState.errorKind != UpdateErrorKind.NONE
-    val showUpdateDiagnostics = hasError &&
-        !updateState.statusMessage.isNullOrBlank() &&
-        (updateState.lastErrorWasManual ||
-            updateState.errorKind == UpdateErrorKind.INSTALLER_PERMISSION ||
-            updateState.errorKind == UpdateErrorKind.DOWNLOAD_FAILED ||
-            updateState.errorKind == UpdateErrorKind.PRECHECK_FAILED ||
-            updateState.errorKind == UpdateErrorKind.INSTALL_FAILED)
-    val updateErrorReport = remember(
-        showUpdateDiagnostics,
-        updateState.errorKind,
-        updateState.statusMessage,
-        updateState.lastHttpStatusCode,
-        updateState.rateLimitRemaining,
-        updateState.installFailureReport,
-        updateState.needsUnknownSourcesPermission,
-    ) {
-        if (!showUpdateDiagnostics) {
-            null
-        } else {
-            updateState.installFailureReport ?: run {
-                val errDomain = when (updateState.errorKind) {
-                    UpdateErrorKind.INSTALLER_PERMISSION,
-                    UpdateErrorKind.DOWNLOAD_FAILED,
-                    UpdateErrorKind.PRECHECK_FAILED,
-                    UpdateErrorKind.INSTALL_FAILED,
-                    -> DiagnosticDomain.APK_INSTALL
-                    else -> DiagnosticDomain.UPDATE_CHECK
-                }
-                FailureDiagnosticsEngine.analyze(
-                    FailureDiagnosticInput(
-                        failingItem = if (errDomain == DiagnosticDomain.APK_INSTALL) {
-                            "APK Update Install"
-                        } else {
-                            "GitHub Releases Update"
-                        },
-                        errorText = updateState.statusMessage!!,
-                        domain = errDomain,
-                        httpStatusCode = updateState.lastHttpStatusCode,
-                        rateLimitRemaining = updateState.rateLimitRemaining,
-                        canRequestPackageInstalls = !updateState.needsUnknownSourcesPermission,
-                    ),
-                )
-            }
-        }
-    }
-
-    GlassDialog(
-        onDismissRequest = onDismiss,
-        accentBorderColor = if (hasError) {
-            MaterialTheme.colorScheme.error
-        } else {
-            MaterialTheme.colorScheme.primary
-        },
-        modifier = Modifier.testTag("github_update_dialog"),
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.SystemUpdate,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-            )
-            Text(
-                text = stringResource(R.string.title_app_updates),
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-            )
-        }
-
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f, fill = false)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Text(
-                text = "Tracked repo: ${GitHubRepoConfig.PRIMARY_REPO}",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.primary,
-            )
-            Text(
-                text = "Installed: v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})",
-                style = MaterialTheme.typography.bodyMedium,
-            )
-            if (!updateState.updatedToVersionLabel.isNullOrBlank() &&
-                !updateState.updateAvailable &&
-                updateState.errorKind == UpdateErrorKind.NONE
-            ) {
-                Text(
-                    text = "Updated to ${updateState.updatedToVersionLabel}",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.tertiary,
-                )
-            }
-            if (updateState.releaseTag != null) {
-                val vLabel = updateState.cleanVersionLabel?.let { "v$it" } ?: updateState.releaseTag
-                val codePart = updateState.parsedVersionCode?.let { " (code $it)" }.orEmpty()
-                val repoPart = updateState.sourceRepo?.let { " from $it" }.orEmpty()
-                Text(
-                    text = if (updateState.updateAvailable) {
-                        "Update available $vLabel$codePart$repoPart"
-                    } else {
-                        "Latest release: $vLabel$codePart$repoPart"
-                    },
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (updateState.updateAvailable) {
-                        MaterialTheme.colorScheme.tertiary
-                    } else {
-                        MaterialTheme.colorScheme.onSurface
-                    },
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = stringResource(R.string.label_auto_update_enabled),
-                    style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.weight(1f).padding(end = 8.dp),
-                )
-                Switch(
-                    checked = updateState.autoCheckEnabled,
-                    onCheckedChange = onToggleAutoCheck,
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .testTag("auto_update_switch"),
-                )
-            }
-
-            GlassSurface(
-                shape = RoundedCornerShape(10.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(
-                    modifier = Modifier.padding(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Text(
-                        text = updateState.statusMessage ?: "Tap Check Now to check ${GitHubRepoConfig.PRIMARY_REPO}.",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = when {
-                            updateState.errorKind != UpdateErrorKind.NONE -> MaterialTheme.colorScheme.error
-                            updateState.updateAvailable -> MaterialTheme.colorScheme.tertiary
-                            else -> MaterialTheme.colorScheme.onSurface
-                        },
-                    )
-                    if (updateState.apkSizeBytes > 0L) {
-                        Text(
-                            text = "APK size: ${"%.2f".format(Locale.US, updateState.apkSizeBytes / (1024.0 * 1024.0))} MB",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    if (!updateState.commitMessage.isNullOrBlank()) {
-                        Text(
-                            text = updateState.commitMessage,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    if (!updateState.publishedAt.isNullOrBlank()) {
-                        Text(
-                            text = "Published: ${updateState.publishedAt}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    if (updateState.isDownloadingApk) {
-                        LinearProgressIndicator(
-                            progress = { (updateState.downloadProgressPercent / 100f).coerceIn(0f, 1f) },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(top = 4.dp),
-                        )
-                        Text(
-                            text = "Downloading APK: ${updateState.downloadProgressPercent}%",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                    } else if (updateState.isInstallingApk) {
-                        LinearProgressIndicator(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(top = 4.dp),
-                        )
-                        Text(
-                            text = "Running PackageInstaller session...",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                    }
-                }
-            }
-
-            updateState.preInstallVerification?.let { preCheck ->
-                if (!preCheck.passed) {
-                    GlassSurface(
-                        shape = RoundedCornerShape(10.dp),
-                        containerColor = Color(0xFF28121B).copy(alpha = 0.65f),
-                        borderColor = MaterialTheme.colorScheme.error.copy(alpha = 0.45f),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Text(
-                                text = "Pre-Install Checks",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
-                            preCheck.checks.forEach { chk ->
-                                Text(
-                                    text = "${if (chk.passed) "PASS" else "FAIL"} · ${chk.label}: ${chk.detail}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (chk.passed) {
-                                        MaterialTheme.colorScheme.tertiary
-                                    } else {
-                                        MaterialTheme.colorScheme.error
-                                    },
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (updateErrorReport != null) {
-                FailureDiagnosticsCard(
-                    report = updateErrorReport,
-                    onCopySummary = onCopySummaryLogs,
-                )
-            }
-
-            if (updateState.needsUnknownSourcesPermission &&
-                (updateState.updateAvailable || updateState.errorKind == UpdateErrorKind.INSTALLER_PERMISSION)
-            ) {
-                OutlinedButton(
-                    onClick = onOpenUnknownSourcesSettings,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .minimumInteractiveComponentSize()
-                        .testTag("dialog_allow_install_apps_button"),
-                ) {
-                    Text(stringResource(R.string.action_allow_unknown_apps))
-                }
-            }
-
-            if (updateState.updateAvailable) {
-                OutlinedButton(
-                    onClick = onOpenReleasePage,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .minimumInteractiveComponentSize()
-                        .testTag("dialog_open_release_page_button"),
-                ) {
-                    Text("Open Release in Browser")
-                }
-            }
-        }
-
-        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.22f))
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.End,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (updateState.updateAvailable) {
-                TextButton(
-                    onClick = onCheckNow,
-                    enabled = !updateState.isChecking && !updateState.isDownloadingApk,
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .testTag("dialog_check_update_button"),
-                ) {
-                    Text("Recheck")
-                }
-            }
-            TextButton(
-                onClick = onDismiss,
-                modifier = Modifier.minimumInteractiveComponentSize(),
-            ) {
-                Text("Close")
-            }
-            Spacer(Modifier.width(8.dp))
-            if (updateState.updateAvailable) {
-                Button(
-                    onClick = {
-                        when {
-                            updateState.needsUnknownSourcesPermission -> onOpenUnknownSourcesSettings()
-                            updateState.downloadedApkPath != null -> onInstallDownloadedApk()
-                            updateState.hasDirectApkAsset -> onDownloadAndInstall()
-                            else -> onOpenReleasePage()
-                        }
-                    },
-                    enabled = !updateState.isDownloadingApk && !updateState.isInstallingApk,
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .testTag("dialog_download_apk_button"),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Download,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        when {
-                            updateState.isDownloadingApk -> "Downloading ${updateState.downloadProgressPercent}%"
-                            updateState.isInstallingApk -> "Installing..."
-                            updateState.needsUnknownSourcesPermission -> stringResource(R.string.action_allow_unknown_apps)
-                            updateState.downloadedApkPath != null -> stringResource(R.string.action_install_apk)
-                            updateState.hasDirectApkAsset -> stringResource(R.string.action_download_install_update)
-                            else -> "Open Release"
-                        },
-                    )
-                }
-            } else {
-                Button(
-                    onClick = onCheckNow,
-                    enabled = !updateState.isChecking,
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .testTag("dialog_check_update_button"),
-                ) {
-                    if (updateState.isChecking) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(14.dp),
-                            strokeWidth = 2.dp,
-                            color = MaterialTheme.colorScheme.onPrimary,
-                        )
-                        Spacer(Modifier.width(6.dp))
-                    }
-                    Text("Check Now")
                 }
             }
         }

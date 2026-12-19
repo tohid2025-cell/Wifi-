@@ -1,6 +1,6 @@
 # USB Switcher
 
-**Version:** 1.43 (`versionCode 44`)  
+**Version:** 1.44 (`versionCode 45`)  
 **Platform:** Android 7.0+ (`minSdk 24`, `targetSdk 36`) — No root required
 
 **USB Switcher** drives a MediaTek **MT7601U** USB Wi-Fi dongle directly from an unrooted Android device using Android's `UsbManager` host APIs, connects to Open or WPA2-PSK Wi-Fi networks in userspace, and routes phone internet traffic through an Android `VpnService` TUN interface.
@@ -28,21 +28,38 @@
 
 ---
 
-## Key Features (v1.43)
+## Key Features (v1.44) — প্রধান বৈশিষ্ট্যসমূহ (v1.44)
+
+| English | বাংলা (Bengali) |
+| --- | --- |
+| **Live Speed Meter Fix (`SpeedTestRunner.kt`):** Removed duplicate `recordRxBytes`/`recordTxBytes` calls during speed tests so dongle traffic is counted once (via `Mt7601uSessionEngine.kt`). | **লাইভ স্পিড মিটার ঠিক করা (`SpeedTestRunner.kt`):** স্পিড টেস্টের সময় ডুপ্লিকেট `recordRxBytes`/`recordTxBytes` কল সরানো হয়েছে, ফলে ডঙ্গলের ট্রাফিক শুধুমাত্র একবারই গোনা হয় (`Mt7601uSessionEngine.kt` থেকে)। |
+| **Glass UI for 17 Driver Lab Cards (`Mt7601u*Card.kt`):** Converted all 17 Driver Lab step cards from `Card` to `GlassCard` so every card matches the translucent glass theme without changing behavior. | **১৭টি Driver Lab কার্ডে Glass UI (`Mt7601u*Card.kt`):** কাজের ধরন বা লজিক না বদলে ১৭টি Driver Lab স্টেপ কার্ডই `Card` থেকে `GlassCard`-এ রূপান্তর করা হয়েছে, যাতে পুরো অ্যাপে একই গ্লাস থিম থাকে। |
+| **Signal Tier 3 dB Hysteresis (`BackgroundPersistencePrefs.kt`, `Mt7601uSessionService.kt`, `FloatingSignalBubbleManager.kt`):** Thresholds `-50` (`Very close`, 4 bars), `-65` (`Good`, 3 bars), `-75` (`Medium`, 2 bars), `< -75` (`Weak`, 1 bar). Added 3 dB hysteresis so 1 dB jitter does not flip tiers; notification title and floating bubble update only when tier or dBm visibly changes (2-second throttle kept). | **সিগন্যাল টিয়ারে ৩ dB হিস্টেরেসিস (`BackgroundPersistencePrefs.kt`, `Mt7601uSessionService.kt`, `FloatingSignalBubbleManager.kt`):** থ্রেশহোল্ড `-50` (`Very close`, ৪ বার), `-65` (`Good`, ৩ বার), `-75` (`Medium`, ২ বার), `< -75` (`Weak`, ১ বার)। ৩ dB হিস্টেরেসিস যোগ করা হয়েছে যাতে ১ dB ওঠানামায় টিয়ার বারবার না বদলায়; শুধুমাত্র টিয়ার বা dBm বদলালেই নোটিফিকেশন ও বাবল আপডেট হয় (২ সেকেন্ডের থ্রটল বজায় রাখা হয়েছে)। |
+| **Full In-App Update Page (`UpdatePage.kt`, `UsbSwitcherScreen.kt`):** Replaced the modal `GitHubUpdateDialog` with a dedicated full in-app Update page (`TopAppBar` back + `BackHandler`) with release info, auto-check switch, progress bar, pre-install checks, diagnostics, and APK cache clear button. | **ফুল ইন-অ্যাপ আপডেট পেজ (`UpdatePage.kt`, `UsbSwitcherScreen.kt`):** পপআপ `GitHubUpdateDialog`-এর বদলে ব্যাক বাটন ও `BackHandler`-সহ একটি পূর্ণাঙ্গ ইন-অ্যাপ আপডেট পেজ যোগ করা হয়েছে, যেখানে রিলিজ তথ্য, অটো-চেক সুইচ, প্রগ্রেস বার, প্রি-ইনস্টল চেক, ডায়াগনস্টিকস ও APK ক্যাশ ক্লিয়ার বাটন আছে। |
+| **Clear Home Connection Badge (`HomeAndStartupUi.kt`):** Added a color-coded **Connected** (green), **Connecting** (blue), or **Disconnected** (red) pill badge at the top of Home using existing dongle/VPN state. | **হোমে স্পষ্ট কানেকশন স্ট্যাটাস (`HomeAndStartupUi.kt`):** হোমের উপরের কার্ডে আলাদা রঙে স্পষ্ট **Connected** (সবুজ), **Connecting** (নীল) ও **Disconnected** (লাল) স্ট্যাটাস ব্যাজ যোগ করা হয়েছে। |
+| **Speed Test Progress Bar (`SpeedPage.kt`):** Shows a running progress bar while `speedTestRunning` is true and hides it when finished. | **স্পিড টেস্ট প্রগ্রেস বার (`SpeedPage.kt`):** স্পিড টেস্ট চলার সময় (`speedTestRunning`) চলমান প্রগ্রেস বার দেখা যায় এবং শেষ হলে তা লুকিয়ে যায়। |
+| **Plain-Language Error Messages (`PlainErrorFormatter.kt`):** User-facing cards show clear plain-language errors (e.g., `"USB disconnected. Check the cable and the OTG connection."`), while raw technical codes remain in logs and Diagnostics. | **সহজ ভাষায় এরর বার্তা (`PlainErrorFormatter.kt`):** ব্যবহারকারীর কার্ডে সহজ ভাষায় এরর দেখানো হয় (যেমন: USB খুলে গেলে কেবল ও OTG চেক করার বার্তা), আর টেকনিক্যাল কোডগুলো লগ ও Diagnostics পেজে আগের মতোই সংরক্ষিত থাকে। |
+
+## Key Features (v1.43) — প্রধান বৈশিষ্ট্যসমূহ (v1.43)
 
 - **Layered iOS-Style Glass UI & Clean Tile Home Layout (`GlassTheme.kt`, `HomeAndStartupUi.kt`, `UsbSwitcherScreen.kt`, `Mt7601uQuickConnectCard.kt`):**
   - Two-layer glassmorphism (`GlassCard` base + `GlassTopCard` elevated + `GlassDialog` frosted modals) with `RenderEffect` blur on Android 12+ and rich translucent fallback on Android 7–11.
   - Streamlined **Home** layout: Top Dongle/Wi-Fi Status Hero card → compact live **"Dongle speed"** meter → grid of 8 app-style tiles (**Speed**, **Apps**, **Diagnostics**, **Update**, **Dongle Info**, **Settings**, **Driver Lab**, **Speed Debug**) that open dedicated full in-app pages with back navigation → Wi-Fi Quick Connect list.
+  - **বাংলা:** Android 12+ ডিভাইসে `RenderEffect` ব্লার ও পুরোনো ভার্সনে ট্রান্সলুসেন্ট ফলব্যাকসহ দুই-স্তরের গ্লাস UI (`GlassCard`, `GlassTopCard`, `GlassDialog`) যোগ করা হয়েছে। হোমে স্ট্যাটাস কার্ড, লাইভ **Dongle speed** মিটার এবং ৮টি টাইল (**Speed**, **Apps**, **Diagnostics**, **Update**, **Dongle Info**, **Settings**, **Driver Lab**, **Speed Debug**) রাখা হয়েছে, যেগুলোতে ট্যাপ করলে ব্যাক বাটনসহ আলাদা পেজ খোলে।
 - **Dedicated Dongle Speed Page & History (`SpeedPage.kt`, `SpeedDebugConfig.kt`, `SpeedTestRunner.kt`):**
   - Speed tests bind directly to `Mt7601uVpnController.currentVpnNetwork()` so measurements reflect only **Dongle speed** (never bypassing over phone Wi-Fi or mobile data), with real-time RX/TX readouts, Start/Stop controls, and persistent test **History** with Clear.
+  - **বাংলা:** স্পিড টেস্ট শুধুমাত্র ডঙ্গলের VPN নেটওয়ার্কে চলে (`currentVpnNetwork()`), তাই ফোনের Wi-Fi বা মোবাইল ডেটা ব্যবহার না করে আসল **Dongle speed** মাপে। এখানে লাইভ RX/TX গতি, Start/Stop বাটন এবং Clear-সহ সংরক্ষিত টেস্ট **History** রয়েছে।
 - **Per-App VPN Split-Tunnel Control (`VpnAppRoutingStore.kt`, `Mt7601uVpnService.kt`, `Mt7601uAppsTab.kt`):**
   - Toggle between **All apps** and **Selected apps only**, filter installed apps with real icons and search, and choose per app whether traffic routes through the dongle VPN or uses the phone's normal network (`addAllowedApplication` / `addDisallowedApplication`), with one-tap reconnect when VPN is active.
+  - **বাংলা:** **Apps** পেজে **All apps** ও **Selected apps only** মোডের মধ্যে সুইচ করা যায়, আইকন ও সার্চসহ ইনস্টল করা অ্যাপ খুঁজে আলাদা আলাদাভাবে ডঙ্গল VPN চালু/বন্ধ করা যায় (`addAllowedApplication` / `addDisallowedApplication`), এবং পরিবর্তন কার্যকর করতে রিকানেক্ট নোট দেখানো হয়।
 - **Signal-Only Notification & Floating Signal Bubble (`BackgroundPersistencePrefs.kt`, `Mt7601uSessionService.kt`, `FloatingSignalBubbleManager.kt`):**
   - Persistent foreground notification displays signal tier (`Very close`, `Good`, `Medium`, `Weak`) and bars alongside live RX/TX Mbps—never showing the Wi-Fi SSID.
   - Optional draggable circular **Floating Signal Bubble** (green/yellow/red signal ring + dBm) with edge-snapping and guided overlay + MIUI/HyperOS pop-up permission controls in **Settings**.
+  - **বাংলা:** নোটিফিকেশনে কখনো SSID না দেখিয়ে শুধুমাত্র সিগন্যালের মান (`Very close`, `Good`, `Medium`, `Weak`), বার এবং লাইভ RX/TX গতি দেখানো হয়। এছাড়া **Settings**-এ ড্র্যাগ করা যায় এমন ঐচ্ছিক ফ্লোটিং সিগন্যাল বাবল (সবুজ/হলুদ/লাল রিং ও dBm) এবং MIUI/HyperOS পারমিশন গাইড যোগ করা হয়েছে।
 - **Detach Ranking, Auto-Scrolling Step Lists & APK Cache Cleanup:**
   - `FailureDiagnosticsEngine` ranks `"Insufficient USB OTG power, loose connector, or faulty OTG cable"` (`usb_otg_power_cable`) `#1` when `"USB DETACHED"` or detach-linked `controlTransfer ret=-1` is seen; passive/active scan `MAC_SYS_CTRL` verify failures caused by USB detach become non-fatal warnings (`detachWarning`).
   - Startup and scan/connect Matrix step lists auto-scroll to keep the active bottom step card unclipped; `ApkUpdateInstaller` cleans `cacheDir/apk_updates` on startup and after install/failure and shows cache size + **Clear** in **Settings**.
+  - **বাংলা:** USB খুলে গেলে (`USB DETACHED` / `controlTransfer ret=-1`) ডায়াগনস্টিকসে OTG কেবল বা পাওয়ার সমস্যা সবার আগে দেখানো হয় এবং স্ক্যানের সময় ডিটাচ ওয়ার্নিংকে নন-ফ্যাটাল রাখা হয়েছে। স্টার্টআপ ও কানেক্ট স্টেপ তালিকা নিজে থেকেই নিচে স্ক্রল হয় এবং আপডেট APK ক্যাশ স্বয়ংক্রিয়ভাবে পরিষ্কার করা হয় ও **Settings**-এ ক্যাশের সাইজ ও **Clear** বাটন দেখায়।
 
 ### Preserved from v1.42 & Earlier
 

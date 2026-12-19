@@ -45,6 +45,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -78,6 +79,7 @@ import com.example.ui.theme.GlassCardFill
 import com.example.ui.theme.GlassMeshBackground
 import com.example.ui.theme.GlassSurface
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.usb.PlainErrorFormatter
 import com.example.usb.QuickConnectStatus
 import com.example.usb.SessionConnectionState
 import com.example.usb.SpeedDebugController
@@ -531,12 +533,39 @@ private fun DongleSpeedTestCard(
                 }
             }
 
+            if (telemetry.speedTestRunning) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("speed_test_progress_bar"),
+                    )
+                    Text(
+                        text = "Testing dongle speed · ${telemetry.speedTestPhase}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
+
             GlassSurface(
                 shape = RoundedCornerShape(10.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
+                val summaryLower = telemetry.speedTestSummary.lowercase()
+                val displaySummary = if (
+                    !telemetry.speedTestRunning &&
+                    (summaryLower.contains("exception") || summaryLower.contains("failed") || summaryLower.contains("error"))
+                ) {
+                    PlainErrorFormatter.toPlainMessage(telemetry.speedTestSummary)
+                } else {
+                    telemetry.speedTestSummary
+                }
                 Text(
-                    text = telemetry.speedTestSummary,
+                    text = displaySummary,
                     style = MaterialTheme.typography.bodySmall.copy(
                         fontFamily = JetBrainsMonoFontFamily,
                     ),

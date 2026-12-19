@@ -162,4 +162,8 @@
     <string name="body_xiaomi_popup_hint">On Xiaomi / MIUI / HyperOS, also enable \"Display pop-up windows while running in the background\" under App Permissions if the bubble does not appear over other apps.</string>
     <string name="action_xiaomi_popup_permission">Open MIUI / HyperOS Pop-up Settings</string>
     <string name="label_update_apk_cache">Downloaded update APK cache</string>
+    <string name="subtitle_update_page">GitHub Releases · signed in-app updates</string>
+    <string name="status_connected">Connected</string>
+    <string name="status_connecting">Connecting</string>
+    <string name="status_disconnected">Disconnected</string>
 </resources>

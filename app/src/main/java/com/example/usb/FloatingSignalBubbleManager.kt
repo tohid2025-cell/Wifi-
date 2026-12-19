@@ -37,8 +37,9 @@ object FloatingBubblePolicy {
     fun formatBubbleLines(
         rssiDbm: Int?,
         state: SessionConnectionState,
+        previousTier: BackgroundPersistencePolicy.SignalQualityTier? = null,
     ): Pair<String, String> {
-        val tier = BackgroundPersistencePolicy.classifySignalTier(rssiDbm, state)
+        val tier = BackgroundPersistencePolicy.classifySignalTier(rssiDbm, state, previousTier)
         val dbmText = rssiDbm?.let { "$it dBm" } ?: "--"
         val shortTier = when (tier) {
             BackgroundPersistencePolicy.SignalQualityTier.VERY_CLOSE -> "4/4"
@@ -68,6 +69,8 @@ class FloatingSignalBubbleManager(private val context: Context) {
     private var secondaryText: TextView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private var lastRenderedKey: String? = null
+    private var lastSignalTier: BackgroundPersistencePolicy.SignalQualityTier? = null
+    private var lastRenderedDbm: Int? = null
     private var snapAnimator: ValueAnimator? = null
 
     fun canDrawOverlays(): Boolean = Companion.canDrawOverlays(context)
@@ -102,6 +105,8 @@ class FloatingSignalBubbleManager(private val context: Context) {
         secondaryText = null
         layoutParams = null
         lastRenderedKey = null
+        lastSignalTier = null
+        lastRenderedDbm = null
         if (view != null) {
             runCatching { windowManager?.removeViewImmediate(view) }
         }
@@ -243,9 +248,16 @@ class FloatingSignalBubbleManager(private val context: Context) {
         val view = bubbleView ?: return
         val dbmTv = primaryText ?: return
         val barsTv = secondaryText ?: return
-        val bubbleColor = BackgroundPersistencePolicy.bubbleColorForRssi(rssiDbm, state)
-        val (line1, line2) = FloatingBubblePolicy.formatBubbleLines(rssiDbm, state)
-        val renderKey = "${bubbleColor.name}:$line1:$line2"
+        val tier = BackgroundPersistencePolicy.classifySignalTier(rssiDbm, state, lastSignalTier)
+        val dbmChanged = rssiDbm != lastRenderedDbm
+        val tierChanged = tier != lastSignalTier
+        if (lastRenderedKey != null && !dbmChanged && !tierChanged) return
+        lastSignalTier = tier
+        lastRenderedDbm = rssiDbm
+
+        val bubbleColor = BackgroundPersistencePolicy.bubbleColorForRssi(rssiDbm, state, tier)
+        val (line1, line2) = FloatingBubblePolicy.formatBubbleLines(rssiDbm, state, tier)
+        val renderKey = "${bubbleColor.name}:${tier.name}:$line1:$line2"
         if (renderKey == lastRenderedKey) return
         lastRenderedKey = renderKey
 

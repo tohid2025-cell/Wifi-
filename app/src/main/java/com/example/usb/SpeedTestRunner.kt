@@ -311,7 +311,6 @@ object SpeedTestRunner {
                                 val readNowNs = System.nanoTime()
                                 firstByteAtNs.compareAndSet(0L, readNowNs)
                                 val accumulated = totalBytes.addAndGet(n.toLong())
-                                SpeedDebugController.recordRxBytes(n.toLong())
                                 val prevUi = lastUiNs.get()
                                 if (readNowNs - prevUi >= 250_000_000L && lastUiNs.compareAndSet(prevUi, readNowNs)) {
                                     val baseNs = firstByteAtNs.get().takeIf { it > 0L } ?: wallStartNs
@@ -419,7 +418,6 @@ object SpeedTestRunner {
                             batchOk = true
                             val ackedAtNs = System.nanoTime()
                             val totalAcked = confirmedBytes.addAndGet(effectiveBatchBytes.toLong())
-                            SpeedDebugController.recordTxBytes(effectiveBatchBytes.toLong())
                             val prevUi = lastUiNs.get()
                             if (ackedAtNs - prevUi >= 250_000_000L && lastUiNs.compareAndSet(prevUi, ackedAtNs)) {
                                 val baseNs = measureStartNs.get().takeIf { it > 0L } ?: wallStartNs

@@ -394,6 +394,12 @@ class Mt7601uSessionService : Service() {
     private var lastPostedNotificationKey: String? = null
     @Volatile
     private var lastNotificationRefreshMs: Long = 0L
+    @Volatile
+    private var lastSignalTier: BackgroundPersistencePolicy.SignalQualityTier? = null
+    @Volatile
+    private var lastNotificationDbm: Int? = null
+    @Volatile
+    private var lastNotificationTitle: String? = null
 
     private val usbDetachReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -585,6 +591,9 @@ class Mt7601uSessionService : Service() {
     private fun refreshConnectedNotificationFromControllers(force: Boolean = false) {
         val sSnap = Mt7601uSessionController.snapshot.value
         if (sSnap.state != SessionConnectionState.CONNECTED) {
+            lastSignalTier = null
+            lastNotificationDbm = null
+            lastNotificationTitle = null
             floatingBubble?.hide()
             return
         }
@@ -597,17 +606,35 @@ class Mt7601uSessionService : Service() {
         if (!force && nowMs - lastNotificationRefreshMs < 2_000L) {
             return
         }
+        val nextTier = BackgroundPersistencePolicy.classifySignalTier(
+            rssiDbm = sSnap.apRssiDbm,
+            state = sSnap.state,
+            previousTier = lastSignalTier,
+        )
         val vSnap = Mt7601uVpnController.snapshot.value
         val telemetry = SpeedDebugController.telemetry.value
-        val (title, text) = BackgroundPersistencePolicy.formatConnectedNotification(
+        val (formattedTitle, text) = BackgroundPersistencePolicy.formatConnectedNotification(
             rssiDbm = sSnap.apRssiDbm,
             state = sSnap.state,
             liveTxMbps = telemetry.txMbps,
             liveRxMbps = telemetry.rxMbps,
             vpnActive = vSnap.state == VpnBridgeState.ACTIVE,
             lastDropReason = Mt7601uSessionController.lastDropReason.value,
+            previousTier = lastSignalTier,
         )
-        val signalBars = BackgroundPersistencePolicy.signalBarsForRssi(sSnap.apRssiDbm, sSnap.state)
+        val title = if (
+            lastNotificationTitle != null &&
+            nextTier == lastSignalTier &&
+            sSnap.apRssiDbm == lastNotificationDbm
+        ) {
+            lastNotificationTitle ?: formattedTitle
+        } else {
+            formattedTitle
+        }
+        lastSignalTier = nextTier
+        lastNotificationDbm = sSnap.apRssiDbm
+        lastNotificationTitle = title
+        val signalBars = nextTier.bars
         lastNotificationRefreshMs = nowMs
         updateNotification(title, text, ongoing = true, signalBars = signalBars)
     }
@@ -925,6 +952,9 @@ class Mt7601uSessionService : Service() {
         releaseConnectionLocks()
         floatingBubble?.hide()
         lastPostedNotificationKey = null
+        lastSignalTier = null
+        lastNotificationDbm = null
+        lastNotificationTitle = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(if (removeNotification) STOP_FOREGROUND_REMOVE else STOP_FOREGROUND_DETACH)
         } else {

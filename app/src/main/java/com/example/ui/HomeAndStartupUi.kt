@@ -83,6 +83,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Alignment
+import com.example.usb.PlainErrorFormatter
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
@@ -960,7 +961,7 @@ private fun HomeCompactUpdateCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                     val subtitle = when {
-                        hasActiveInstallOrManualError -> updateState.statusMessage ?: "Tap Details for causes & fixes"
+                        hasActiveInstallOrManualError -> PlainErrorFormatter.toPlainMessage(updateState.statusMessage)
                         showUpdatedSuccess -> "Signed updates from ${updateState.sourceRepo ?: "tohid2025-cell/Wifi-"}"
                         else -> listOfNotNull(
                             updateState.sourceRepo ?: "tohid2025-cell/Wifi-",
@@ -1191,19 +1192,59 @@ fun HomeConnectedHeroCard(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Text(
-                        text = when {
-                            isConnected -> "CONNECTED VIA USB WI-FI"
-                            isConnecting -> "ESTABLISHING USB WI-FI LINK"
-                            state.targetWifiDevice != null -> "MT7601U WI-FI ADAPTER READY"
-                            state.targetMassStorageDevice != null -> "DONGLE IN STORAGE MODE (148F:2878)"
-                            stage1OnlyChip != null -> "${stage1OnlyChip.knownChip?.chipName ?: stage1OnlyChip.vidPid} (STAGE-1)"
-                            else -> "NO USB WI-FI DONGLE CONNECTED"
-                        },
-                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
-                        fontWeight = FontWeight.Bold,
-                        color = accentColor,
-                    )
+                    val connectionLabelRes = when {
+                        isConnected -> R.string.status_connected
+                        isConnecting -> R.string.status_connecting
+                        else -> R.string.status_disconnected
+                    }
+                    val connectionStateColor = when {
+                        isConnected -> MaterialTheme.colorScheme.tertiary
+                        isConnecting -> MaterialTheme.colorScheme.primary
+                        else -> MaterialTheme.colorScheme.error
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        GlassSurface(
+                            shape = RoundedCornerShape(999.dp),
+                            containerColor = connectionStateColor.copy(alpha = 0.16f),
+                            borderColor = connectionStateColor.copy(alpha = 0.55f),
+                            modifier = Modifier.testTag("home_connection_state_badge"),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .background(connectionStateColor, CircleShape),
+                                )
+                                Text(
+                                    text = stringResource(connectionLabelRes),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = connectionStateColor,
+                                )
+                            }
+                        }
+                        Text(
+                            text = when {
+                                isConnected -> "USB Wi-Fi"
+                                isConnecting -> "USB Wi-Fi Link"
+                                state.targetWifiDevice != null -> "MT7601U Ready"
+                                state.targetMassStorageDevice != null -> "Storage Mode (148F:2878)"
+                                stage1OnlyChip != null -> "${stage1OnlyChip.knownChip?.chipName ?: stage1OnlyChip.vidPid} (STAGE-1)"
+                                else -> "No Dongle"
+                            },
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
 
                     val isSwitchingMassStorage = state.isQuickScanOrConnectRunning ||
                         state.phase is SwitchPhase.Switching ||
@@ -1230,7 +1271,7 @@ fun HomeConnectedHeroCard(
 
                     if (!isConnected && qStatus is QuickConnectStatus.Failed) {
                         Text(
-                            text = qStatus.reason,
+                            text = PlainErrorFormatter.toPlainMessage(qStatus.reason),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error,
                         )

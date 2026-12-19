@@ -65,24 +65,74 @@ object BackgroundPersistencePolicy {
         return len in 8..63
     }
 
+    const val SIGNAL_HYSTERESIS_DBM = 3
+    private const val THRESHOLD_VERY_CLOSE_DBM = -50
+    private const val THRESHOLD_GOOD_DBM = -65
+    private const val THRESHOLD_MEDIUM_DBM = -75
+
     fun classifySignalTier(
         rssiDbm: Int?,
         state: SessionConnectionState,
+        previousTier: SignalQualityTier? = null,
+        hysteresisDbm: Int = SIGNAL_HYSTERESIS_DBM,
     ): SignalQualityTier {
         if (state != SessionConnectionState.CONNECTED) return SignalQualityTier.DISCONNECTED
-        val rssi = rssiDbm ?: return SignalQualityTier.GOOD
-        return when {
-            rssi >= -50 -> SignalQualityTier.VERY_CLOSE
-            rssi >= -65 -> SignalQualityTier.GOOD
-            rssi >= -75 -> SignalQualityTier.MEDIUM
-            else -> SignalQualityTier.WEAK
+        val rssi = rssiDbm ?: return previousTier?.takeIf { it != SignalQualityTier.DISCONNECTED }
+            ?: SignalQualityTier.GOOD
+        val h = hysteresisDbm.coerceAtLeast(0)
+        if (previousTier == null || previousTier == SignalQualityTier.DISCONNECTED || h == 0) {
+            return when {
+                rssi >= THRESHOLD_VERY_CLOSE_DBM -> SignalQualityTier.VERY_CLOSE
+                rssi >= THRESHOLD_GOOD_DBM -> SignalQualityTier.GOOD
+                rssi >= THRESHOLD_MEDIUM_DBM -> SignalQualityTier.MEDIUM
+                else -> SignalQualityTier.WEAK
+            }
         }
+        var current = previousTier
+        while (current != SignalQualityTier.VERY_CLOSE) {
+            val nextBoundary = when (current) {
+                SignalQualityTier.WEAK -> THRESHOLD_MEDIUM_DBM
+                SignalQualityTier.MEDIUM -> THRESHOLD_GOOD_DBM
+                SignalQualityTier.GOOD -> THRESHOLD_VERY_CLOSE_DBM
+                else -> break
+            }
+            if (rssi >= nextBoundary + h) {
+                current = when (current) {
+                    SignalQualityTier.WEAK -> SignalQualityTier.MEDIUM
+                    SignalQualityTier.MEDIUM -> SignalQualityTier.GOOD
+                    SignalQualityTier.GOOD -> SignalQualityTier.VERY_CLOSE
+                    else -> current
+                }
+            } else {
+                break
+            }
+        }
+        while (current != SignalQualityTier.WEAK) {
+            val lowerBoundary = when (current) {
+                SignalQualityTier.VERY_CLOSE -> THRESHOLD_VERY_CLOSE_DBM
+                SignalQualityTier.GOOD -> THRESHOLD_GOOD_DBM
+                SignalQualityTier.MEDIUM -> THRESHOLD_MEDIUM_DBM
+                else -> break
+            }
+            if (rssi <= lowerBoundary - h) {
+                current = when (current) {
+                    SignalQualityTier.VERY_CLOSE -> SignalQualityTier.GOOD
+                    SignalQualityTier.GOOD -> SignalQualityTier.MEDIUM
+                    SignalQualityTier.MEDIUM -> SignalQualityTier.WEAK
+                    else -> current
+                }
+            } else {
+                break
+            }
+        }
+        return current
     }
 
     fun bubbleColorForRssi(
         rssiDbm: Int?,
         state: SessionConnectionState,
-    ): BubbleSignalColor = when (classifySignalTier(rssiDbm, state)) {
+        previousTier: SignalQualityTier? = null,
+    ): BubbleSignalColor = when (classifySignalTier(rssiDbm, state, previousTier)) {
         SignalQualityTier.VERY_CLOSE,
         SignalQualityTier.GOOD,
         -> BubbleSignalColor.GREEN
@@ -103,8 +153,9 @@ object BackgroundPersistencePolicy {
         liveRxMbps: Double,
         vpnActive: Boolean,
         lastDropReason: String? = null,
+        previousTier: SignalQualityTier? = null,
     ): Pair<String, String> {
-        val tier = classifySignalTier(rssiDbm, state)
+        val tier = classifySignalTier(rssiDbm, state, previousTier)
         val dbmText = rssiDbm?.let { "$it dBm" } ?: "-- dBm"
         val title = "${tier.label} ($dbmText)"
         val ratePart = String.format(
@@ -122,7 +173,8 @@ object BackgroundPersistencePolicy {
     fun signalBarsForRssi(
         rssiDbm: Int?,
         state: SessionConnectionState,
-    ): Int = classifySignalTier(rssiDbm, state).bars
+        previousTier: SignalQualityTier? = null,
+    ): Int = classifySignalTier(rssiDbm, state, previousTier).bars
 }
 
 /**

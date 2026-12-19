@@ -202,4 +202,53 @@ class BackgroundPersistenceTest {
         assertEquals(2, BackgroundPersistencePolicy.signalBarsForRssi(-74, SessionConnectionState.CONNECTED))
         assertEquals(1, BackgroundPersistencePolicy.signalBarsForRssi(-85, SessionConnectionState.CONNECTED))
     }
+
+    @Test
+    fun classifySignalTier_matchesBoundaries() {
+        val c = SessionConnectionState.CONNECTED
+        assertEquals(BackgroundPersistencePolicy.SignalQualityTier.VERY_CLOSE, BackgroundPersistencePolicy.classifySignalTier(-30, c))
+        assertEquals(BackgroundPersistencePolicy.SignalQualityTier.VERY_CLOSE, BackgroundPersistencePolicy.classifySignalTier(-50, c))
+        assertEquals(BackgroundPersistencePolicy.SignalQualityTier.GOOD, BackgroundPersistencePolicy.classifySignalTier(-51, c))
+        assertEquals(BackgroundPersistencePolicy.SignalQualityTier.GOOD, BackgroundPersistencePolicy.classifySignalTier(-65, c))
+        assertEquals(BackgroundPersistencePolicy.SignalQualityTier.MEDIUM, BackgroundPersistencePolicy.classifySignalTier(-66, c))
+        assertEquals(BackgroundPersistencePolicy.SignalQualityTier.MEDIUM, BackgroundPersistencePolicy.classifySignalTier(-75, c))
+        assertEquals(BackgroundPersistencePolicy.SignalQualityTier.WEAK, BackgroundPersistencePolicy.classifySignalTier(-76, c))
+    }
+
+    @Test
+    fun classifySignalTier_appliesThreeDbHysteresisAgainstOneDbJitter() {
+        val c = SessionConnectionState.CONNECTED
+        val veryClose = BackgroundPersistencePolicy.SignalQualityTier.VERY_CLOSE
+        val good = BackgroundPersistencePolicy.SignalQualityTier.GOOD
+        val medium = BackgroundPersistencePolicy.SignalQualityTier.MEDIUM
+        val weak = BackgroundPersistencePolicy.SignalQualityTier.WEAK
+
+        // 1 dB jitter around -50 does not flip tier
+        assertEquals(veryClose, BackgroundPersistencePolicy.classifySignalTier(-51, c, previousTier = veryClose))
+        assertEquals(veryClose, BackgroundPersistencePolicy.classifySignalTier(-52, c, previousTier = veryClose))
+        assertEquals(good, BackgroundPersistencePolicy.classifySignalTier(-53, c, previousTier = veryClose))
+        assertEquals(good, BackgroundPersistencePolicy.classifySignalTier(-49, c, previousTier = good))
+        assertEquals(good, BackgroundPersistencePolicy.classifySignalTier(-48, c, previousTier = good))
+        assertEquals(veryClose, BackgroundPersistencePolicy.classifySignalTier(-47, c, previousTier = good))
+
+        // 1 dB jitter around -65 does not flip tier
+        assertEquals(good, BackgroundPersistencePolicy.classifySignalTier(-66, c, previousTier = good))
+        assertEquals(good, BackgroundPersistencePolicy.classifySignalTier(-67, c, previousTier = good))
+        assertEquals(medium, BackgroundPersistencePolicy.classifySignalTier(-68, c, previousTier = good))
+        assertEquals(medium, BackgroundPersistencePolicy.classifySignalTier(-64, c, previousTier = medium))
+        assertEquals(medium, BackgroundPersistencePolicy.classifySignalTier(-63, c, previousTier = medium))
+        assertEquals(good, BackgroundPersistencePolicy.classifySignalTier(-62, c, previousTier = medium))
+
+        // 1 dB jitter around -75 does not flip tier
+        assertEquals(medium, BackgroundPersistencePolicy.classifySignalTier(-76, c, previousTier = medium))
+        assertEquals(medium, BackgroundPersistencePolicy.classifySignalTier(-77, c, previousTier = medium))
+        assertEquals(weak, BackgroundPersistencePolicy.classifySignalTier(-78, c, previousTier = medium))
+        assertEquals(weak, BackgroundPersistencePolicy.classifySignalTier(-74, c, previousTier = weak))
+        assertEquals(weak, BackgroundPersistencePolicy.classifySignalTier(-73, c, previousTier = weak))
+        assertEquals(medium, BackgroundPersistencePolicy.classifySignalTier(-72, c, previousTier = weak))
+
+        // Multi-tier jumps still move directly
+        assertEquals(veryClose, BackgroundPersistencePolicy.classifySignalTier(-40, c, previousTier = weak))
+        assertEquals(weak, BackgroundPersistencePolicy.classifySignalTier(-82, c, previousTier = veryClose))
+    }
 }
