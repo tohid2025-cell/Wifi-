@@ -137,6 +137,9 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             quickConnectStatus = QuickConnectStatus.Idle,
             keepRunningInBackground = BackgroundPersistencePrefs.isKeepRunningInBackground(appContext),
             floatingSignalBubbleEnabled = BackgroundPersistencePrefs.isFloatingBubbleEnabled(appContext),
+            floatingBubbleSizeDp = BackgroundPersistencePrefs.getFloatingBubbleSizeDp(appContext),
+            floatingBubbleStyle = BackgroundPersistencePrefs.getFloatingBubbleStyle(appContext),
+            floatingBubbleVisibilityMode = BackgroundPersistencePrefs.getFloatingBubbleVisibilityMode(appContext),
             vpnAppRouting = VpnAppRoutingStore.loadUiState(appContext, Mt7601uVpnController.isActive()),
             customHexInput = ScsiBotProtocol.DEFAULT_PRESETS.first().hexPayload,
             secondaryHexInput = ScsiBotProtocol.DEFAULT_PRESETS.first().secondaryHexPayload,
@@ -337,6 +340,12 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         )
                         val isWifiDetached = device.vendorId == UsbTargetConstants.TARGET_VID &&
                             device.productId == UsbTargetConstants.TARGET_WIFI_PID
+                        val isMassDetached = device.vendorId == UsbTargetConstants.TARGET_VID &&
+                            device.productId == UsbTargetConstants.TARGET_MASS_STORAGE_PID
+                        if (isWifiDetached || isMassDetached) {
+                            adapterInitializedThisSession = false
+                            initializedUsbDeviceName = null
+                        }
                         val handledBySupervisor = isWifiDetached &&
                             activeSupervisorProfile != null &&
                             !manualDisconnectRequested &&
@@ -354,6 +363,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         _uiState.update {
                             it.copy(
                                 lastDetachedVidPid = vidPid,
+                                adapterReadyThisSession = if (isWifiDetached || isMassDetached) false else it.adapterReadyThisSession,
                                 mt7601uProbeResult = if (isWifiDetached) null else it.mt7601uProbeResult,
                                 mt7601uEepromResult = if (isWifiDetached) null else it.mt7601uEepromResult,
                                 eepromStatusNote = if (isWifiDetached) null else it.eepromStatusNote,
@@ -4254,14 +4264,51 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
     fun setFloatingSignalBubbleEnabled(enabled: Boolean) {
         BackgroundPersistencePrefs.setFloatingBubbleEnabled(appContext, enabled)
         _uiState.update { it.copy(floatingSignalBubbleEnabled = enabled) }
-        val refreshIntent = Intent(appContext, Mt7601uSessionService::class.java).apply {
-            action = Mt7601uSessionService.ACTION_REFRESH_BUBBLE
-        }
-        runCatching { appContext.startService(refreshIntent) }
+        refreshFloatingBubbleLive()
         appendLog(
             LogLevel.INFO,
             "Settings: Floating signal bubble ${if (enabled) "ENABLED" else "DISABLED"}",
             null,
+        )
+    }
+
+    fun setFloatingBubbleSizeDp(sizeDp: Int) {
+        val clamped = FloatingBubblePolicy.clampSizeDp(sizeDp)
+        BackgroundPersistencePrefs.setFloatingBubbleSizeDp(appContext, clamped)
+        _uiState.update { it.copy(floatingBubbleSizeDp = clamped) }
+        refreshFloatingBubbleLive()
+    }
+
+    fun setFloatingBubbleStyle(style: FloatingBubbleStyle) {
+        BackgroundPersistencePrefs.setFloatingBubbleStyle(appContext, style)
+        _uiState.update { it.copy(floatingBubbleStyle = style) }
+        refreshFloatingBubbleLive()
+        appendLog(
+            LogLevel.INFO,
+            "Settings: Floating signal bubble style set to ${style.label}",
+            null,
+        )
+    }
+
+    fun setFloatingBubbleVisibilityMode(mode: FloatingBubbleVisibilityMode) {
+        BackgroundPersistencePrefs.setFloatingBubbleVisibilityMode(appContext, mode)
+        _uiState.update { it.copy(floatingBubbleVisibilityMode = mode) }
+        refreshFloatingBubbleLive()
+        appendLog(
+            LogLevel.INFO,
+            "Settings: Floating signal bubble mode set to ${mode.label}",
+            null,
+        )
+    }
+
+    private fun refreshFloatingBubbleLive() {
+        val sSnap = Mt7601uSessionController.snapshot.value
+        val vSnap = Mt7601uVpnController.snapshot.value
+        FloatingSignalBubbleHost.updateFromPrefs(
+            context = appContext,
+            sessionState = sSnap.state,
+            vpnState = vSnap.state,
+            rssiDbm = sSnap.apRssiDbm,
         )
     }
 
@@ -9928,6 +9975,12 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
     @Volatile
     private var lastBringupAction: String? = null
 
+    @Volatile
+    private var adapterInitializedThisSession: Boolean = false
+
+    @Volatile
+    private var initializedUsbDeviceName: String? = null
+
     fun dismissBringupOverlay() {
         _uiState.update { it.copy(bringupOverlay = BringupOverlayState()) }
     }
@@ -9936,13 +9989,31 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         val action = lastBringupAction
         dismissBringupOverlay()
         when (action) {
+            "one_tap" -> oneTapReady()
             "scan" -> scanWifiNetworks()
             "connect" -> connectFullSequence()
-            else -> scanWifiNetworks()
+            else -> oneTapReady()
         }
     }
 
+    fun oneTapReady() {
+        scanWifiNetworksInternal(
+            isOneTap = true,
+            overlayTitle = "One Tap Ready (Steps 1–11)",
+        )
+    }
+
     fun scanWifiNetworks() {
+        scanWifiNetworksInternal(
+            isOneTap = false,
+            overlayTitle = "Initializing Adapter for Wi-Fi Scan",
+        )
+    }
+
+    private fun scanWifiNetworksInternal(
+        isOneTap: Boolean,
+        overlayTitle: String,
+    ) {
         val current = _uiState.value
         if (current.isQuickScanOrConnectRunning ||
             supervisorJob?.isActive == true ||
@@ -9957,20 +10028,22 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             return
         }
 
-        lastBringupAction = "scan"
+        lastBringupAction = if (isOneTap) "one_tap" else "scan"
         quickConnectJob?.cancel()
         quickConnectJob = viewModelScope.launch {
             quickConnectOwnsFlow = true
             _uiState.update {
                 it.copy(
                     isQuickScanOrConnectRunning = true,
-                    quickConnectStatus = QuickConnectStatus.Scanning("Checking USB adapter..."),
+                    quickConnectStatus = QuickConnectStatus.Scanning(
+                        if (isOneTap) "Running One Tap Ready (Steps 1–11)..." else "Checking USB adapter...",
+                    ),
                 )
             }
             try {
                 val initResult = ensureAdapterInitializedForRadio(
                     showOverlay = true,
-                    overlayTitle = "Initializing Adapter for Wi-Fi Scan",
+                    overlayTitle = overlayTitle,
                 ) { stage ->
                     _uiState.update { st ->
                         st.copy(quickConnectStatus = QuickConnectStatus.Scanning(stage))
@@ -11239,10 +11312,11 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         }
 
         fun failInitStep(stepId: String?, stepTitle: String, errorMsg: String): Result<UsbDevice> {
+            val plainMsg = PlainErrorFormatter.toPlainMessage(errorMsg)
             if (showOverlay) {
                 if (stepId != null) {
                     val idx = overlaySteps.indexOfFirst { it.id == stepId }
-                    val step = StartupInitStep(stepId, stepTitle, errorMsg, StartupStepStatus.ERROR)
+                    val step = StartupInitStep(stepId, stepTitle, plainMsg, StartupStepStatus.ERROR)
                     if (idx >= 0) overlaySteps[idx] = step else overlaySteps += step
                 }
                 val report = buildFailureDiagnosticReport(
@@ -11250,7 +11324,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     errorText = errorMsg,
                     domain = DiagnosticDomain.WIFI_STEP_OR_LINK,
                 )
-                syncOverlay(hasError = true, errorMessage = errorMsg, errorReport = report)
+                syncOverlay(hasError = true, errorMessage = plainMsg, errorReport = report)
             }
             return Result.failure(IllegalStateException(errorMsg))
         }
@@ -11302,11 +11376,18 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         markOverlayStep("usb_perm", "USB Permission (148F:7601)", "Granted", StartupStepStatus.DONE)
 
         val currentSnap = _uiState.value
-        if (currentSnap.firmwareState.lastComReg0Value == 1 && currentSnap.mt7601uRxdcCalResult != null) {
-            markOverlayStep("radio_ready", "MT7601U Radio State", "Firmware & calibration already active", StartupStepStatus.DONE)
+        val skipInit = !OneTapReadyPolicy.shouldRunInit(
+            adapterInitializedThisSession = adapterInitializedThisSession,
+            initializedDeviceName = initializedUsbDeviceName,
+            currentDeviceName = wifiDev.deviceName,
+            hasFirmwareRunning = currentSnap.firmwareState.lastComReg0Value == 1,
+            hasRxdcCalResult = currentSnap.mt7601uRxdcCalResult != null,
+        )
+        if (skipInit) {
+            markOverlayStep("radio_ready", "MT7601U Radio State", "Adapter already ready in this session", StartupStepStatus.DONE)
             if (showOverlay) {
                 syncOverlay(completed = true)
-                delay(350L)
+                delay(200L)
                 _uiState.update { it.copy(bringupOverlay = BringupOverlayState()) }
             }
             return Result.success(wifiDev)
@@ -11701,6 +11782,9 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
         val readyDev = findTargetWifiUsbDevice()
             ?: return failInitStep("usb_ready", "Verify 148F:7601", "148F:7601 disconnected during initialization")
+        adapterInitializedThisSession = true
+        initializedUsbDeviceName = readyDev.deviceName
+        _uiState.update { it.copy(adapterReadyThisSession = true) }
         if (showOverlay) {
             syncOverlay(completed = true)
             delay(350L)

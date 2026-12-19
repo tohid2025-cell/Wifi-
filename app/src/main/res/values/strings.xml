@@ -166,4 +166,10 @@
     <string name="status_connected">Connected</string>
     <string name="status_connecting">Connecting</string>
     <string name="status_disconnected">Disconnected</string>
+    <string name="action_one_tap_ready">One Tap Ready</string>
+    <string name="subtitle_one_tap_ready">Runs Steps 1–11 and scans Wi-Fi automatically</string>
+    <string name="status_adapter_ready_session">Adapter ready · tap Scan Wi-Fi anytime</string>
+    <string name="label_bubble_size">Bubble size</string>
+    <string name="label_bubble_icon_style">Icon style</string>
+    <string name="label_bubble_visibility_mode">Show bubble</string>
 </resources>

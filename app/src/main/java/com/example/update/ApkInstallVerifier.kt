@@ -13,6 +13,9 @@ import com.example.usb.DiagnosedCause
 import com.example.usb.FailureDiagnosticsReport
 import java.io.File
 import java.io.FileInputStream
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.zip.ZipFile
@@ -74,7 +77,18 @@ object ApkInstallVerifier {
     const val INCOMPLETE_DOWNLOAD_MESSAGE =
         "Download incomplete, try again"
     const val CERT_UNREADABLE_WARNING_MESSAGE =
-        "Could not read the update signing certificate locally. Android will verify the signature during install."
+        "Could not verify the signature, Android will verify it during install"
+    // Matches app/release.keystore.sha256 for fallback verification when PackageManager omits installed signer info.
+    const val KNOWN_RELEASE_CERT_SHA256 =
+        "FA:3E:80:DF:63:92:93:15:CF:44:82:D1:41:7E:5B:04:88:0E:66:31:19:1C:30:DB:DD:A3:C9:11:9B:15:55:34"
+
+    private const val APK_SIG_BLOCK_MAGIC_LO = 0x20676953204b5041L // "APK Sig "
+    private const val APK_SIG_BLOCK_MAGIC_HI = 0x3234206b636f6c42L // "Block 42"
+    private const val APK_SIGNATURE_SCHEME_V2_BLOCK_ID = 0x7109871a
+    private const val APK_SIGNATURE_SCHEME_V3_BLOCK_ID = 0xf05368c0.toInt()
+    private const val ZIP_EOCD_SIGNATURE = 0x06054b50
+    private const val ZIP_EOCD_MIN_SIZE = 22
+    private const val ZIP_EOCD_MAX_COMMENT = 65535
 
     fun normalizeSha256Hex(raw: String?): String? {
         if (raw.isNullOrBlank()) return null
@@ -127,17 +141,29 @@ object ApkInstallVerifier {
                 mismatchDetected = false,
                 installedFingerprints = installedNorm,
                 downloadedFingerprints = emptySet(),
-                message = "Downloaded APK has no readable signing certificate.",
+                message = CERT_UNREADABLE_WARNING_MESSAGE,
             )
         }
         if (installedNorm.isEmpty()) {
-            return SignatureComparisonResult(
-                matches = false,
-                mismatchDetected = false,
-                installedFingerprints = emptySet(),
-                downloadedFingerprints = downloadedNorm,
-                message = "Could not read signing certificate of the installed app.",
-            )
+            // Fall back to known release certificate fingerprint when PackageManager omits installed signer info.
+            val knownNorm = formatColonFingerprint(KNOWN_RELEASE_CERT_SHA256)
+            return if (downloadedNorm.contains(knownNorm)) {
+                SignatureComparisonResult(
+                    matches = true,
+                    mismatchDetected = false,
+                    installedFingerprints = emptySet(),
+                    downloadedFingerprints = downloadedNorm,
+                    message = "Signing certificate matches known release key ($knownNorm).",
+                )
+            } else {
+                SignatureComparisonResult(
+                    matches = false,
+                    mismatchDetected = false,
+                    installedFingerprints = emptySet(),
+                    downloadedFingerprints = downloadedNorm,
+                    message = CERT_UNREADABLE_WARNING_MESSAGE,
+                )
+            }
         }
         val overlap = installedNorm.intersect(downloadedNorm)
         return if (overlap.isNotEmpty()) {
@@ -273,7 +299,149 @@ object ApkInstallVerifier {
         val legacyInfo = runCatching {
             pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES)
         }.getOrNull()
-        return extractSignaturesFromPackageInfo(legacyInfo)
+        val legacy = extractSignaturesFromPackageInfo(legacyInfo)
+        if (legacy.isNotEmpty()) return legacy
+
+        // Fallback: parse v2/v3 APK Signing Block directly from the installed base APK.
+        val sourceApk = context.applicationInfo?.sourceDir?.let(::File)
+        if (sourceApk != null && sourceApk.isFile) {
+            val fromBlock = readSigningCertsFromApkSigningBlock(sourceApk)
+            if (fromBlock.isNotEmpty()) return fromBlock
+        }
+        return emptySet()
+    }
+
+    /**
+     * Parses the Android APK Signing Block (v2 scheme 0x7109871a / v3 scheme 0xf05368c0) directly
+     * from the ZIP file to extract SHA-256 fingerprints of signer X.509 certificates when
+     * PackageManager.getPackageArchiveInfo omits signingInfo on OEM ROMs (MIUI/HyperOS).
+     */
+    fun readSigningCertsFromApkSigningBlock(apkFile: File): Set<String> {
+        if (!apkFile.isFile || apkFile.length() < ZIP_EOCD_MIN_SIZE.toLong()) return emptySet()
+        return runCatching {
+            RandomAccessFile(apkFile, "r").use { raf ->
+                val fileLen = raf.length()
+                val maxSearch = minOf(fileLen, (ZIP_EOCD_MIN_SIZE + ZIP_EOCD_MAX_COMMENT).toLong()).toInt()
+                val tailStart = fileLen - maxSearch
+                val tail = ByteArray(maxSearch)
+                raf.seek(tailStart)
+                raf.readFully(tail)
+                val tailBuf = ByteBuffer.wrap(tail).order(ByteOrder.LITTLE_ENDIAN)
+
+                var eocdOffsetInTail = -1
+                for (i in maxSearch - ZIP_EOCD_MIN_SIZE downTo 0) {
+                    if (tailBuf.getInt(i) == ZIP_EOCD_SIGNATURE) {
+                        val commentLen = tailBuf.getShort(i + 20).toInt() and 0xFFFF
+                        if (i + ZIP_EOCD_MIN_SIZE + commentLen == maxSearch) {
+                            eocdOffsetInTail = i
+                            break
+                        }
+                    }
+                }
+                if (eocdOffsetInTail < 0) return@use emptySet()
+
+                val cdOffset = tailBuf.getInt(eocdOffsetInTail + 16).toLong() and 0xFFFFFFFFL
+                if (cdOffset < 32L || cdOffset > fileLen) return@use emptySet()
+
+                val footer = ByteArray(24)
+                raf.seek(cdOffset - 24L)
+                raf.readFully(footer)
+                val footerBuf = ByteBuffer.wrap(footer).order(ByteOrder.LITTLE_ENDIAN)
+                val blockSizeFooter = footerBuf.getLong(0)
+                val magicLo = footerBuf.getLong(8)
+                val magicHi = footerBuf.getLong(16)
+                if (magicLo != APK_SIG_BLOCK_MAGIC_LO || magicHi != APK_SIG_BLOCK_MAGIC_HI) {
+                    return@use emptySet()
+                }
+                if (blockSizeFooter < 24L || blockSizeFooter > cdOffset - 8L) return@use emptySet()
+
+                val blockStart = cdOffset - blockSizeFooter - 8L
+                val totalLen = (blockSizeFooter + 8L)
+                if (totalLen > 16L * 1024L * 1024L) return@use emptySet()
+
+                val blockBytes = ByteArray(totalLen.toInt())
+                raf.seek(blockStart)
+                raf.readFully(blockBytes)
+                val blockBuf = ByteBuffer.wrap(blockBytes).order(ByteOrder.LITTLE_ENDIAN)
+                val blockSizeHeader = blockBuf.getLong(0)
+                if (blockSizeHeader != blockSizeFooter) return@use emptySet()
+
+                val endPairs = blockBytes.size - 24
+                var pos = 8
+                val v3Certs = linkedSetOf<String>()
+                val v2Certs = linkedSetOf<String>()
+
+                while (pos + 12 <= endPairs) {
+                    val pairLen = blockBuf.getLong(pos)
+                    pos += 8
+                    if (pairLen < 4L || pos + pairLen > endPairs) break
+                    val id = blockBuf.getInt(pos)
+                    val valueStart = pos + 4
+                    val valueLen = (pairLen - 4L).toInt()
+                    if (id == APK_SIGNATURE_SCHEME_V3_BLOCK_ID || id == APK_SIGNATURE_SCHEME_V2_BLOCK_ID) {
+                        val target = if (id == APK_SIGNATURE_SCHEME_V3_BLOCK_ID) v3Certs else v2Certs
+                        extractCertsFromSchemeBlock(blockBytes, valueStart, valueLen, target)
+                    }
+                    pos += pairLen.toInt()
+                }
+                if (v3Certs.isNotEmpty()) v3Certs else v2Certs
+            }
+        }.getOrDefault(emptySet())
+    }
+
+    private fun extractCertsFromSchemeBlock(
+        src: ByteArray,
+        offset: Int,
+        length: Int,
+        out: MutableSet<String>,
+    ) {
+        if (length < 4 || offset < 0 || offset + length > src.size) return
+        val buf = ByteBuffer.wrap(src, offset, length).order(ByteOrder.LITTLE_ENDIAN)
+        val signersLen = buf.int
+        if (signersLen <= 0 || signersLen > buf.remaining()) return
+        val signersEnd = buf.position() + signersLen
+        while (buf.position() + 4 <= signersEnd) {
+            val signerLen = buf.int
+            if (signerLen <= 0 || signerLen > signersEnd - buf.position()) break
+            val signerEnd = buf.position() + signerLen
+            // First length-prefixed field in signer is signedData
+            if (buf.position() + 4 > signerEnd) break
+            val signedDataLen = buf.int
+            if (signedDataLen <= 0 || signedDataLen > signerEnd - buf.position()) {
+                buf.position(signerEnd)
+                continue
+            }
+            val signedDataEnd = buf.position() + signedDataLen
+            // Inside signedData: 1) digests (skip), 2) certificates
+            if (buf.position() + 4 > signedDataEnd) {
+                buf.position(signerEnd)
+                continue
+            }
+            val digestsLen = buf.int
+            if (digestsLen < 0 || digestsLen > signedDataEnd - buf.position()) {
+                buf.position(signerEnd)
+                continue
+            }
+            buf.position(buf.position() + digestsLen)
+            if (buf.position() + 4 > signedDataEnd) {
+                buf.position(signerEnd)
+                continue
+            }
+            val certsLen = buf.int
+            if (certsLen <= 0 || certsLen > signedDataEnd - buf.position()) {
+                buf.position(signerEnd)
+                continue
+            }
+            val certsEnd = buf.position() + certsLen
+            while (buf.position() + 4 <= certsEnd) {
+                val certLen = buf.int
+                if (certLen <= 0 || certLen > certsEnd - buf.position()) break
+                val certBytes = ByteArray(certLen)
+                buf.get(certBytes)
+                out += sha256CertFingerprint(certBytes)
+            }
+            buf.position(signerEnd)
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -314,7 +482,24 @@ object ApkInstallVerifier {
             certs = extractSignaturesFromPackageInfo(legacyArchiveInfo)
         }
 
-        val resolvedInfo = archiveInfo ?: legacyArchiveInfo ?: return null
+        // Fallback: parse v2/v3 APK Signing Block directly if PackageManager still returned no certificates.
+        if (certs.isEmpty()) {
+            certs = readSigningCertsFromApkSigningBlock(apkFile)
+        }
+
+        val resolvedInfo = archiveInfo ?: legacyArchiveInfo
+        if (resolvedInfo == null) {
+            return if (certs.isNotEmpty()) {
+                ParsedApkMetadata(
+                    packageName = null,
+                    versionCode = null,
+                    versionName = null,
+                    signingCertSha256 = certs,
+                )
+            } else {
+                null
+            }
+        }
         val vCode = PackageInfoCompat.getLongVersionCode(resolvedInfo)
         return ParsedApkMetadata(
             packageName = resolvedInfo.packageName,
@@ -410,7 +595,9 @@ object ApkInstallVerifier {
         )
         val packageIdMismatch = archiveMetadata?.packageName != null &&
             archiveMetadata.packageName != installedPackageName
-        val certUnreadable = archiveMetadata == null || certCompare.downloadedFingerprints.isEmpty()
+        val certUnreadable = archiveMetadata == null ||
+            certCompare.downloadedFingerprints.isEmpty() ||
+            (certCompare.installedFingerprints.isEmpty() && !certCompare.matches)
         val certPassed = !packageIdMismatch && !certCompare.mismatchDetected
         val certWarning = if (certPassed && certUnreadable) CERT_UNREADABLE_WARNING_MESSAGE else null
         val certDetail = when {
@@ -534,14 +721,14 @@ object ApkInstallDiagnostics {
             )
         }
 
-        // 2. Signing certificate mismatch
+        // 2. Signing certificate mismatch (ONLY when both certs were read and genuinely differ, or PackageInstaller reported conflict)
         val conflictMentionsCert = installerStatus == PackageInstaller.STATUS_FAILURE_CONFLICT &&
             (combinedLower.contains("sign") ||
                 combinedLower.contains("cert") ||
                 combinedLower.contains("incompat") ||
                 combinedLower.contains("update_incompatible") ||
                 combinedLower.contains("key"))
-        if (preCheck?.signingKeyMismatch == true || conflictMentionsCert || combinedLower.contains("different key")) {
+        if (preCheck?.signingKeyMismatch == true || conflictMentionsCert) {
             val ev = buildList {
                 if (preCheck?.installedCertSha256?.isNotEmpty() == true) {
                     add("Installed cert: ${preCheck.installedCertSha256.first().take(23)}...")

@@ -516,6 +516,7 @@ fun HomeScreenContent(
     state: UsbSwitcherUiState,
     isBaseOtherUsbBusy: Boolean,
     onScanWifi: () -> Unit,
+    onOneTapReady: () -> Unit = onScanWifi,
     onSelectNetwork: (ScannedWifiNetwork) -> Unit,
     onOpenPasswordPrompt: () -> Unit,
     onDismissPasswordPrompt: () -> Unit,
@@ -594,13 +595,25 @@ fun HomeScreenContent(
                     )
                 }
 
-                // 1. Top Dongle & Wi-Fi Status Hero Card (Top glass layer)
-                HomeConnectedHeroCard(
+                // 1. Wi-Fi Networks & One Tap Ready Card directly under the pinned connection bar
+                Mt7601uQuickConnectCard(
                     state = state,
+                    isOtherUsbBusy = isBaseOtherUsbBusy,
+                    onScanWifi = onScanWifi,
+                    onOneTapReady = onOneTapReady,
+                    onSelectNetwork = onSelectNetwork,
+                    onOpenPasswordPrompt = onOpenPasswordPrompt,
+                    onDismissPasswordPrompt = onDismissPasswordPrompt,
+                    onSubmitPasswordPrompt = onSubmitPasswordPrompt,
+                    onUpdateTargetSsid = onUpdateTargetSsid,
+                    onUpdateWpa2Passphrase = onUpdateWpa2Passphrase,
+                    onSetSavePassphraseEncrypted = onSetSavePassphraseEncrypted,
+                    onConnectAll = onQuickConnectAll,
                     onDisconnectAll = onQuickDisconnectAll,
+                    onReportFailure = onReportQuickConnectFailure,
                 )
 
-                // Optional active failure/update banner directly below status
+                // Optional active update/failure banners
                 HomeCompactUpdateCard(
                     updateState = state.updateState,
                     onPrimaryAction = onDownloadUpdate,
@@ -617,43 +630,32 @@ fun HomeScreenContent(
                     )
                 }
 
-            // 2. Compact Live Dongle Speed Meter (tap opens full SpeedPage)
-            HomeSpeedCard(
-                state = state,
-                onOpenSpeedPage = onOpenSpeedPage,
-            )
+                // 2. Dongle & Wi-Fi Status Hero Card
+                HomeConnectedHeroCard(
+                    state = state,
+                    onDisconnectAll = onQuickDisconnectAll,
+                )
 
-            // 3. App-Style Frosted Tile Grid (Speed, Apps, Diagnostics, Update, Dongle Info, Settings, Driver Lab, Speed Debug)
-            HomeAppTilesGrid(
-                state = state,
-                onOpenSpeedPage = onOpenSpeedPage,
-                onOpenAppsPage = onOpenAppsPage,
-                onOpenDiagnosticsPage = onOpenDiagnosticsPage,
-                onOpenUpdate = onOpenUpdateDetails,
-                onOpenDongleInfoPage = onOpenDongleInfoPage,
-                onOpenSettingsPage = onOpenSettingsPage,
-                onOpenDriverLabPage = onOpenDriverLabPage,
-                onOpenSpeedDebugPage = onOpenSpeedDebugPage,
-            )
+                // 3. Compact Live Dongle Speed Meter (tap opens full SpeedPage)
+                HomeSpeedCard(
+                    state = state,
+                    onOpenSpeedPage = onOpenSpeedPage,
+                )
 
-            // 4. Wi-Fi Network Quick Connect card
-            Mt7601uQuickConnectCard(
-                state = state,
-                isOtherUsbBusy = isBaseOtherUsbBusy,
-                onScanWifi = onScanWifi,
-                onSelectNetwork = onSelectNetwork,
-                onOpenPasswordPrompt = onOpenPasswordPrompt,
-                onDismissPasswordPrompt = onDismissPasswordPrompt,
-                onSubmitPasswordPrompt = onSubmitPasswordPrompt,
-                onUpdateTargetSsid = onUpdateTargetSsid,
-                onUpdateWpa2Passphrase = onUpdateWpa2Passphrase,
-                onSetSavePassphraseEncrypted = onSetSavePassphraseEncrypted,
-                onConnectAll = onQuickConnectAll,
-                onDisconnectAll = onQuickDisconnectAll,
-                onReportFailure = onReportQuickConnectFailure,
-            )
+                // 4. App-Style Frosted Tile Grid (Speed, Apps, Diagnostics, Update, Dongle Info, Settings, Driver Lab, Speed Debug)
+                HomeAppTilesGrid(
+                    state = state,
+                    onOpenSpeedPage = onOpenSpeedPage,
+                    onOpenAppsPage = onOpenAppsPage,
+                    onOpenDiagnosticsPage = onOpenDiagnosticsPage,
+                    onOpenUpdate = onOpenUpdateDetails,
+                    onOpenDongleInfoPage = onOpenDongleInfoPage,
+                    onOpenSettingsPage = onOpenSettingsPage,
+                    onOpenDriverLabPage = onOpenDriverLabPage,
+                    onOpenSpeedDebugPage = onOpenSpeedDebugPage,
+                )
 
-            Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(6.dp))
         }
         }
     }
@@ -1928,7 +1930,7 @@ fun BringupMatrixOverlay(
                             .fillMaxWidth()
                             .testTag("bringup_overlay_step_list"),
                         contentPadding = PaddingValues(vertical = 2.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.Bottom),
                     ) {
                         itemsIndexed(
                             items = overlayState.steps,

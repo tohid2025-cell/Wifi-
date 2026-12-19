@@ -46,6 +46,11 @@ object PlainErrorFormatter {
                 lower.contains("psk") ->
                 "Wi-Fi password looks wrong. Check the password and try again."
 
+            // Local certificate unreadable / unverified warning (non-blocking — must run before generic "signing" check)
+            lower.contains("could not verify the signature") ||
+                lower.contains("could not read the update signing certificate") ->
+                "Could not verify the signature, Android will verify it during install"
+
             // APK signing mismatch
             lower.contains("different key") ||
                 lower.contains("status_failure_conflict") ||
@@ -97,10 +102,6 @@ object PlainErrorFormatter {
             lower.contains("coming soon") ||
                 lower.contains("asset not ready") ->
                 "Update is still uploading. Please wait for the countdown."
-
-            // Local certificate unreadable warning (non-blocking)
-            lower.contains("could not read the update signing certificate") ->
-                "Could not check the update signature locally. Android will check it when installing."
 
             // Stage stuck / watchdog
             lower.contains("stuck at ") ->

@@ -186,6 +186,9 @@ object BackgroundPersistencePrefs {
     private const val PREFS_NAME = "mt7601u_background_prefs"
     private const val KEY_KEEP_RUNNING_IN_BACKGROUND = "keep_running_in_background"
     private const val KEY_FLOATING_BUBBLE_ENABLED = "floating_signal_bubble_enabled"
+    private const val KEY_FLOATING_BUBBLE_SIZE_DP = "floating_signal_bubble_size_dp"
+    private const val KEY_FLOATING_BUBBLE_STYLE = "floating_signal_bubble_style"
+    private const val KEY_FLOATING_BUBBLE_VISIBILITY_MODE = "floating_signal_bubble_visibility_mode"
     private const val KEY_ACTIVE_RESTORE_PENDING = "active_restore_pending"
     private const val KEY_ACTIVE_RESTORE_SSID = "active_restore_ssid"
     private const val KEY_ACTIVE_RESTORE_VPN_ACTIVE = "active_restore_vpn_active"
@@ -215,6 +218,45 @@ object BackgroundPersistencePrefs {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_FLOATING_BUBBLE_ENABLED, enabled)
+            .apply()
+    }
+
+    fun getFloatingBubbleSizeDp(context: Context): Int {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getInt(KEY_FLOATING_BUBBLE_SIZE_DP, FloatingBubblePolicy.DEFAULT_SIZE_DP)
+        return FloatingBubblePolicy.clampSizeDp(raw)
+    }
+
+    fun setFloatingBubbleSizeDp(context: Context, sizeDp: Int) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_FLOATING_BUBBLE_SIZE_DP, FloatingBubblePolicy.clampSizeDp(sizeDp))
+            .apply()
+    }
+
+    fun getFloatingBubbleStyle(context: Context): FloatingBubbleStyle {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return FloatingBubbleStyle.fromId(prefs.getString(KEY_FLOATING_BUBBLE_STYLE, null))
+    }
+
+    fun setFloatingBubbleStyle(context: Context, style: FloatingBubbleStyle) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_FLOATING_BUBBLE_STYLE, style.id)
+            .apply()
+    }
+
+    fun getFloatingBubbleVisibilityMode(context: Context): FloatingBubbleVisibilityMode {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return FloatingBubbleVisibilityMode.fromId(
+            prefs.getString(KEY_FLOATING_BUBBLE_VISIBILITY_MODE, null),
+        )
+    }
+
+    fun setFloatingBubbleVisibilityMode(context: Context, mode: FloatingBubbleVisibilityMode) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_FLOATING_BUBBLE_VISIBILITY_MODE, mode.id)
             .apply()
     }
 

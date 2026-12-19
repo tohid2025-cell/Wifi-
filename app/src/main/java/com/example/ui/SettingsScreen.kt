@@ -11,8 +11,12 @@ import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -41,11 +45,19 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -73,8 +85,13 @@ import com.example.update.ApkUpdateInstaller
 import com.example.update.GitHubRepoConfig
 import com.example.update.UpdateErrorKind
 import com.example.update.UpdateUiState
+import com.example.usb.FloatingBubblePolicy
+import com.example.usb.FloatingBubbleStyle
+import com.example.usb.FloatingBubbleVisibilityMode
 import com.example.usb.FloatingSignalBubbleManager
+import kotlin.math.roundToInt
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     keepRunningInBackground: Boolean,
@@ -82,6 +99,12 @@ fun SettingsScreen(
     onShowMessage: (String) -> Unit,
     floatingSignalBubbleEnabled: Boolean = false,
     onSetFloatingSignalBubbleEnabled: (Boolean) -> Unit = {},
+    floatingBubbleSizeDp: Int = FloatingBubblePolicy.DEFAULT_SIZE_DP,
+    onSetFloatingBubbleSizeDp: (Int) -> Unit = {},
+    floatingBubbleStyle: FloatingBubbleStyle = FloatingBubbleStyle.BARS,
+    onSetFloatingBubbleStyle: (FloatingBubbleStyle) -> Unit = {},
+    floatingBubbleVisibilityMode: FloatingBubbleVisibilityMode = FloatingBubbleVisibilityMode.ONLY_WHEN_DONGLE_CONNECTED,
+    onSetFloatingBubbleVisibilityMode: (FloatingBubbleVisibilityMode) -> Unit = {},
     updateState: UpdateUiState = UpdateUiState(),
     onCheckUpdatesNow: () -> Unit = {},
     onSetAutoUpdate: (Boolean) -> Unit = {},
@@ -462,6 +485,174 @@ fun SettingsScreen(
                                 }
                             }
                         }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
+
+                        // Bubble size slider (live update 40–120 dp)
+                        val clampedBubbleSizeDp = FloatingBubblePolicy.clampSizeDp(floatingBubbleSizeDp)
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.label_bubble_size),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    text = "$clampedBubbleSizeDp dp",
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                    ),
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.testTag("settings_bubble_size_value"),
+                                )
+                            }
+                            Slider(
+                                value = clampedBubbleSizeDp.toFloat(),
+                                onValueChange = { raw ->
+                                    onSetFloatingBubbleSizeDp(FloatingBubblePolicy.clampSizeDp(raw.roundToInt()))
+                                },
+                                valueRange = FloatingBubblePolicy.MIN_SIZE_DP.toFloat()..FloatingBubblePolicy.MAX_SIZE_DP.toFloat(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("settings_bubble_size_slider"),
+                            )
+                        }
+
+                        // Extensible icon style picker with live Canvas preview
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.label_bubble_icon_style),
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                FloatingBubbleStyle.ALL_STYLES.forEach { style ->
+                                    val selected = style == floatingBubbleStyle
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = if (selected) {
+                                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
+                                        } else {
+                                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f)
+                                        },
+                                        border = BorderStroke(
+                                            width = if (selected) 1.5.dp else 1.dp,
+                                            color = if (selected) {
+                                                MaterialTheme.colorScheme.primary
+                                            } else {
+                                                MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
+                                            },
+                                        ),
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .clickable { onSetFloatingBubbleStyle(style) }
+                                            .testTag("settings_bubble_style_${style.id}"),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            BubbleStyleMiniPreview(
+                                                style = style,
+                                                activeColor = if (selected) {
+                                                    Color(0xFF4ADE80)
+                                                } else {
+                                                    MaterialTheme.colorScheme.primary
+                                                },
+                                                modifier = Modifier.size(26.dp),
+                                            )
+                                            Text(
+                                                text = style.label,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = if (selected) {
+                                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurface
+                                                },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Visibility mode picker
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.label_bubble_visibility_mode),
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            FloatingBubbleVisibilityMode.ALL_MODES.forEach { mode ->
+                                val selected = mode == floatingBubbleVisibilityMode
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (selected) {
+                                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f)
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.28f)
+                                    },
+                                    border = BorderStroke(
+                                        width = if (selected) 1.dp else 0.5.dp,
+                                        color = if (selected) {
+                                            MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
+                                        } else {
+                                            MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
+                                        },
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .minimumInteractiveComponentSize()
+                                        .clickable { onSetFloatingBubbleVisibilityMode(mode) }
+                                        .testTag("settings_bubble_mode_${mode.id}"),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        RadioButton(
+                                            selected = selected,
+                                            onClick = { onSetFloatingBubbleVisibilityMode(mode) },
+                                        )
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(1.dp),
+                                        ) {
+                                            Text(
+                                                text = mode.label,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                            )
+                                            Text(
+                                                text = mode.description,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -787,3 +978,108 @@ private fun readNotificationPermissionGranted(context: Context): Boolean {
         true
     }
 }
+
+@Composable
+private fun BubbleStyleMiniPreview(
+    style: FloatingBubbleStyle,
+    activeColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    val trackColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.2f)
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val cx = w / 2f
+        val cy = h / 2f
+        when (style) {
+            FloatingBubbleStyle.BARS -> {
+                val barW = w * 0.14f
+                val gap = w * 0.08f
+                val startX = (w - (4 * barW + 3 * gap)) / 2f
+                val heights = listOf(0.28f, 0.48f, 0.68f, 0.88f)
+                heights.forEachIndexed { idx, frac ->
+                    val bh = h * frac * 0.8f
+                    val x = startX + idx * (barW + gap)
+                    val y = h * 0.9f - bh
+                    drawRoundRect(
+                        color = if (idx < 3) activeColor else trackColor,
+                        topLeft = Offset(x, y),
+                        size = Size(barW, bh),
+                        cornerRadius = CornerRadius(barW / 2f, barW / 2f),
+                    )
+                }
+            }
+            FloatingBubbleStyle.ARC_GAUGE -> {
+                val stroke = w * 0.13f
+                val inset = stroke * 0.8f
+                val arcSize = Size(w - inset * 2f, h - inset * 2f)
+                drawArc(
+                    color = trackColor,
+                    startAngle = 140f,
+                    sweepAngle = 260f,
+                    useCenter = false,
+                    topLeft = Offset(inset, inset),
+                    size = arcSize,
+                    style = Stroke(width = stroke, cap = StrokeCap.Round),
+                )
+                drawArc(
+                    color = activeColor,
+                    startAngle = 140f,
+                    sweepAngle = 195f,
+                    useCenter = false,
+                    topLeft = Offset(inset, inset),
+                    size = arcSize,
+                    style = Stroke(width = stroke, cap = StrokeCap.Round),
+                )
+            }
+            FloatingBubbleStyle.WIFI_FILL -> {
+                val stroke = w * 0.1f
+                val radii = listOf(w * 0.44f, w * 0.30f, w * 0.17f)
+                radii.forEachIndexed { idx, r ->
+                    drawArc(
+                        color = if (idx == 0) trackColor else activeColor,
+                        startAngle = 225f,
+                        sweepAngle = 90f,
+                        useCenter = false,
+                        topLeft = Offset(cx - r, h * 0.82f - r),
+                        size = Size(r * 2f, r * 2f),
+                        style = Stroke(width = stroke, cap = StrokeCap.Round),
+                    )
+                }
+                drawCircle(
+                    color = activeColor,
+                    radius = w * 0.08f,
+                    center = Offset(cx, h * 0.8f),
+                )
+            }
+            FloatingBubbleStyle.DOT_NUMBER -> {
+                drawCircle(
+                    color = activeColor,
+                    radius = w * 0.16f,
+                    center = Offset(cx - w * 0.24f, cy),
+                )
+                drawRoundRect(
+                    color = activeColor.copy(alpha = 0.85f),
+                    topLeft = Offset(cx + w * 0.02f, cy - h * 0.12f),
+                    size = Size(w * 0.34f, h * 0.24f),
+                    cornerRadius = CornerRadius(h * 0.08f, h * 0.08f),
+                )
+            }
+            FloatingBubbleStyle.NUMBER_ONLY -> {
+                drawRoundRect(
+                    color = trackColor,
+                    topLeft = Offset(w * 0.08f, h * 0.18f),
+                    size = Size(w * 0.84f, h * 0.64f),
+                    cornerRadius = CornerRadius(h * 0.22f, h * 0.22f),
+                )
+                drawRoundRect(
+                    color = activeColor,
+                    topLeft = Offset(w * 0.22f, h * 0.4f),
+                    size = Size(w * 0.56f, h * 0.2f),
+                    cornerRadius = CornerRadius(h * 0.08f, h * 0.08f),
+                )
+            }
+        }
+    }
+}
+

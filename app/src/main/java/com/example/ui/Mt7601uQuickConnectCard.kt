@@ -27,6 +27,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ErrorOutline
@@ -92,6 +93,7 @@ fun Mt7601uQuickConnectCard(
     state: UsbSwitcherUiState,
     isOtherUsbBusy: Boolean,
     onScanWifi: () -> Unit,
+    onOneTapReady: () -> Unit = onScanWifi,
     onSelectNetwork: (ScannedWifiNetwork) -> Unit,
     onOpenPasswordPrompt: () -> Unit,
     onDismissPasswordPrompt: () -> Unit,
@@ -230,7 +232,83 @@ fun Mt7601uQuickConnectCard(
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
                     )
+                    if (state.adapterReadyThisSession) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.8f),
+                            modifier = Modifier.testTag("adapter_ready_badge"),
+                        ) {
+                            Text(
+                                text = "Ready",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
+                }
+
+                // Prominent One Tap Ready primary action (Steps 1–11 + automatic Wi-Fi scan)
+                Button(
+                    onClick = {
+                        expandedNetworkKey = null
+                        onOneTapReady()
+                    },
+                    enabled = !isOtherUsbBusy && !isConnectingOrScanning && !isSessionOrVpnActive,
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (state.adapterReadyThisSession) {
+                            MaterialTheme.colorScheme.tertiary
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        },
+                        contentColor = if (state.adapterReadyThisSession) {
+                            MaterialTheme.colorScheme.onTertiary
+                        } else {
+                            MaterialTheme.colorScheme.onPrimary
+                        },
+                    ),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("one_tap_ready_button"),
+                ) {
+                    if (isConnectingOrScanning) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Bolt,
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Column(horizontalAlignment = Alignment.Start) {
+                        Text(
+                            text = stringResource(R.string.action_one_tap_ready),
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                        )
+                        Text(
+                            text = if (state.adapterReadyThisSession) {
+                                stringResource(R.string.status_adapter_ready_session)
+                            } else {
+                                stringResource(R.string.subtitle_one_tap_ready)
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
 
                 Row(

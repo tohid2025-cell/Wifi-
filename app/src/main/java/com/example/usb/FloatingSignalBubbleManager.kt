@@ -4,25 +4,109 @@ import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.RectF
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
-import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
-import android.widget.LinearLayout
-import android.widget.TextView
+import android.widget.FrameLayout
 import kotlin.math.abs
+import kotlin.math.min
+
+/**
+ * Visibility rules for the floating signal bubble overlay.
+ */
+enum class FloatingBubbleVisibilityMode(
+    val id: String,
+    val label: String,
+    val description: String,
+) {
+    ONLY_WHEN_DONGLE_CONNECTED(
+        id = "dongle_connected",
+        label = "Only when dongle connected",
+        description = "Shows while the USB Wi-Fi dongle is linked to a router.",
+    ),
+    ONLY_WHEN_VPN_ACTIVE(
+        id = "vpn_active",
+        label = "Only when internet connected (VPN active)",
+        description = "Shows only when the dongle VPN tunnel is active.",
+    ),
+    ALWAYS_ON(
+        id = "always_on",
+        label = "Always on",
+        description = "Stays visible and shows a grey -- state when disconnected.",
+    );
+
+    companion object {
+        val ALL_MODES: List<FloatingBubbleVisibilityMode> = entries
+
+        fun fromId(id: String?): FloatingBubbleVisibilityMode =
+            entries.firstOrNull { it.id == id } ?: ONLY_WHEN_DONGLE_CONNECTED
+    }
+}
+
+/**
+ * Extensible registry of built-in floating signal bubble icon styles.
+ * Add a new entry here and implement its draw branch in [BubbleIconView] to extend later.
+ */
+enum class FloatingBubbleStyle(
+    val id: String,
+    val label: String,
+) {
+    BARS("bars", "Signal bars"),
+    ARC_GAUGE("arc_gauge", "Arc gauge"),
+    WIFI_FILL("wifi_fill", "Wi-Fi fill"),
+    DOT_NUMBER("dot_number", "Dot & number"),
+    NUMBER_ONLY("number_only", "Number only");
+
+    companion object {
+        val ALL_STYLES: List<FloatingBubbleStyle> = entries
+
+        fun fromId(id: String?): FloatingBubbleStyle =
+            entries.firstOrNull { it.id == id } ?: BARS
+    }
+}
 
 object FloatingBubblePolicy {
+    const val MIN_SIZE_DP = 40
+    const val MAX_SIZE_DP = 120
+    const val DEFAULT_SIZE_DP = 64
+
+    fun clampSizeDp(sizeDp: Int): Int = sizeDp.coerceIn(MIN_SIZE_DP, MAX_SIZE_DP)
+
+    fun shouldShowBubble(
+        enabled: Boolean,
+        mode: FloatingBubbleVisibilityMode,
+        sessionState: SessionConnectionState,
+        vpnState: VpnBridgeState,
+        canDrawOverlays: Boolean,
+    ): Boolean {
+        if (!enabled || !canDrawOverlays) return false
+        return when (mode) {
+            FloatingBubbleVisibilityMode.ONLY_WHEN_DONGLE_CONNECTED ->
+                sessionState == SessionConnectionState.CONNECTED
+            FloatingBubbleVisibilityMode.ONLY_WHEN_VPN_ACTIVE ->
+                sessionState == SessionConnectionState.CONNECTED && vpnState == VpnBridgeState.ACTIVE
+            FloatingBubbleVisibilityMode.ALWAYS_ON -> true
+        }
+    }
+
+    fun isDisconnectedPlaceholder(
+        sessionState: SessionConnectionState,
+    ): Boolean = sessionState != SessionConnectionState.CONNECTED
+
     fun snapTargetX(
         currentX: Int,
         bubbleWidthPx: Int,
@@ -39,6 +123,9 @@ object FloatingBubblePolicy {
         state: SessionConnectionState,
         previousTier: BackgroundPersistencePolicy.SignalQualityTier? = null,
     ): Pair<String, String> {
+        if (state != SessionConnectionState.CONNECTED) {
+            return "--" to "--"
+        }
         val tier = BackgroundPersistencePolicy.classifySignalTier(rssiDbm, state, previousTier)
         val dbmText = rssiDbm?.let { "$it dBm" } ?: "--"
         val shortTier = when (tier) {
@@ -46,16 +133,202 @@ object FloatingBubblePolicy {
             BackgroundPersistencePolicy.SignalQualityTier.GOOD -> "3/4"
             BackgroundPersistencePolicy.SignalQualityTier.MEDIUM -> "2/4"
             BackgroundPersistencePolicy.SignalQualityTier.WEAK -> "1/4"
-            BackgroundPersistencePolicy.SignalQualityTier.DISCONNECTED -> "OFF"
+            BackgroundPersistencePolicy.SignalQualityTier.DISCONNECTED -> "--"
         }
         return dbmText to shortTier
+    }
+
+    fun formatShortNumber(rssiDbm: Int?, state: SessionConnectionState): String {
+        if (state != SessionConnectionState.CONNECTED) return "--"
+        return rssiDbm?.toString() ?: "--"
     }
 }
 
 /**
- * Manages the optional draggable circular signal-strength overlay bubble displayed while connected.
- * Shows ONLY signal tier/bars/dBm and green/yellow/red ring color (never the SSID).
- * Safely catches MIUI/HyperOS overlay denial / BadTokenException / SecurityException.
+ * Custom Canvas view rendering all built-in floating signal bubble icon styles.
+ * Scales smoothly from 40 dp to 120 dp and supports 4 signal levels plus grey "--" disconnected state.
+ */
+class BubbleIconView(context: Context) : View(context) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+    }
+    private val arcRect = RectF()
+
+    private var style: FloatingBubbleStyle = FloatingBubbleStyle.BARS
+    private var levelBars: Int = 0
+    private var accentColor: Int = Color.parseColor("#94A3B8")
+    private var numberText: String = "--"
+    private var disconnected: Boolean = true
+
+    fun render(
+        style: FloatingBubbleStyle,
+        levelBars: Int,
+        accentColor: Int,
+        numberText: String,
+        disconnected: Boolean,
+    ) {
+        this.style = style
+        this.levelBars = levelBars.coerceIn(0, 4)
+        this.accentColor = accentColor
+        this.numberText = numberText
+        this.disconnected = disconnected
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+        val cx = w / 2f
+        val cy = h / 2f
+        val unit = min(w, h)
+        val mutedColor = Color.argb(72, 148, 163, 184)
+
+        when (style) {
+            FloatingBubbleStyle.BARS -> drawBars(canvas, cx, cy, unit, mutedColor)
+            FloatingBubbleStyle.ARC_GAUGE -> drawArcGauge(canvas, cx, cy, unit, mutedColor)
+            FloatingBubbleStyle.WIFI_FILL -> drawWifiFill(canvas, cx, cy, unit, mutedColor)
+            FloatingBubbleStyle.DOT_NUMBER -> drawDotNumber(canvas, cx, cy, unit)
+            FloatingBubbleStyle.NUMBER_ONLY -> drawNumberOnly(canvas, cx, cy, unit)
+        }
+    }
+
+    private fun drawBars(canvas: Canvas, cx: Float, cy: Float, unit: Float, mutedColor: Int) {
+        if (disconnected) {
+            drawDisconnectedDash(canvas, cx, cy, unit)
+            return
+        }
+        val barWidth = unit * 0.095f
+        val gap = unit * 0.055f
+        val totalW = barWidth * 4f + gap * 3f
+        val startX = cx - totalW / 2f
+        val baseY = cy + unit * 0.14f
+        val maxH = unit * 0.36f
+        paint.style = Paint.Style.FILL
+        for (i in 0 until 4) {
+            val bh = maxH * ((i + 1) / 4f)
+            val left = startX + i * (barWidth + gap)
+            paint.color = if (i < levelBars) accentColor else mutedColor
+            canvas.drawRoundRect(left, baseY - bh, left + barWidth, baseY, barWidth * 0.4f, barWidth * 0.4f, paint)
+        }
+        textPaint.color = accentColor
+        textPaint.textSize = unit * 0.19f
+        canvas.drawText(numberText, cx, cy + unit * 0.34f, textPaint)
+    }
+
+    private fun drawArcGauge(canvas: Canvas, cx: Float, cy: Float, unit: Float, mutedColor: Int) {
+        val radius = unit * 0.33f
+        val stroke = (unit * 0.09f).coerceAtLeast(3f)
+        arcRect.set(cx - radius, cy - radius, cx + radius, cy + radius)
+        paint.style = Paint.Style.STROKE
+        paint.strokeCap = Paint.Cap.ROUND
+        paint.strokeWidth = stroke
+        paint.color = mutedColor
+        canvas.drawArc(arcRect, 135f, 270f, false, paint)
+
+        if (!disconnected && levelBars > 0) {
+            paint.color = accentColor
+            canvas.drawArc(arcRect, 135f, 270f * (levelBars / 4f), false, paint)
+        }
+        textPaint.color = accentColor
+        textPaint.textSize = unit * 0.25f
+        val baseline = cy - (textPaint.descent() + textPaint.ascent()) / 2f
+        canvas.drawText(numberText, cx, baseline, textPaint)
+    }
+
+    private fun drawWifiFill(canvas: Canvas, cx: Float, cy: Float, unit: Float, mutedColor: Int) {
+        if (disconnected) {
+            drawDisconnectedDash(canvas, cx, cy, unit)
+            return
+        }
+        val originY = cy + unit * 0.20f
+        val stroke = (unit * 0.075f).coerceAtLeast(2.5f)
+        paint.style = Paint.Style.STROKE
+        paint.strokeCap = Paint.Cap.ROUND
+        paint.strokeWidth = stroke
+        // 3 arcs + center dot = 4 levels
+        val radii = floatArrayOf(unit * 0.17f, unit * 0.29f, unit * 0.41f)
+        for (i in radii.indices) {
+            val r = radii[i]
+            arcRect.set(cx - r, originY - r, cx + r, originY + r)
+            paint.color = if (levelBars >= i + 2) accentColor else mutedColor
+            canvas.drawArc(arcRect, 225f, 90f, false, paint)
+        }
+        paint.style = Paint.Style.FILL
+        paint.color = if (levelBars >= 1) accentColor else mutedColor
+        canvas.drawCircle(cx, originY, unit * 0.065f, paint)
+    }
+
+    private fun drawDotNumber(canvas: Canvas, cx: Float, cy: Float, unit: Float) {
+        paint.style = Paint.Style.FILL
+        paint.color = accentColor
+        canvas.drawCircle(cx, cy - unit * 0.16f, unit * 0.11f, paint)
+        textPaint.color = accentColor
+        textPaint.textSize = unit * 0.26f
+        canvas.drawText(numberText, cx, cy + unit * 0.23f, textPaint)
+    }
+
+    private fun drawNumberOnly(canvas: Canvas, cx: Float, cy: Float, unit: Float) {
+        textPaint.color = accentColor
+        textPaint.textSize = unit * 0.34f
+        val baseline = cy - (textPaint.descent() + textPaint.ascent()) / 2f
+        canvas.drawText(numberText, cx, baseline, textPaint)
+    }
+
+    private fun drawDisconnectedDash(canvas: Canvas, cx: Float, cy: Float, unit: Float) {
+        textPaint.color = accentColor
+        textPaint.textSize = unit * 0.32f
+        val baseline = cy - (textPaint.descent() + textPaint.ascent()) / 2f
+        canvas.drawText("--", cx, baseline, textPaint)
+    }
+}
+
+/**
+ * Process-wide singleton host so both UsbSwitcherViewModel and Mt7601uSessionService
+ * control the exact same floating bubble instance without duplicates.
+ */
+object FloatingSignalBubbleHost {
+    @Volatile
+    private var instance: FloatingSignalBubbleManager? = null
+
+    private fun getOrCreate(context: Context): FloatingSignalBubbleManager {
+        val existing = instance
+        if (existing != null) return existing
+        return synchronized(this) {
+            instance ?: FloatingSignalBubbleManager(context.applicationContext).also { instance = it }
+        }
+    }
+
+    fun updateFromPrefs(
+        context: Context,
+        sessionState: SessionConnectionState,
+        vpnState: VpnBridgeState,
+        rssiDbm: Int?,
+    ) {
+        val mgr = getOrCreate(context)
+        mgr.update(
+            enabled = BackgroundPersistencePrefs.isFloatingBubbleEnabled(context),
+            visibilityMode = BackgroundPersistencePrefs.getFloatingBubbleVisibilityMode(context),
+            style = BackgroundPersistencePrefs.getFloatingBubbleStyle(context),
+            sizeDp = BackgroundPersistencePrefs.getFloatingBubbleSizeDp(context),
+            sessionState = sessionState,
+            vpnState = vpnState,
+            rssiDbm = rssiDbm,
+        )
+    }
+
+    fun hide() {
+        instance?.hide()
+    }
+}
+
+/**
+ * Manages the optional draggable circular signal-strength overlay bubble.
+ * Shows ONLY signal tier/bars/dBm and green/yellow/red (or grey "--" when Always-on & disconnected),
+ * never the SSID. Safely catches MIUI/HyperOS overlay denial / BadTokenException / SecurityException.
  */
 class FloatingSignalBubbleManager(private val context: Context) {
 
@@ -64,10 +337,10 @@ class FloatingSignalBubbleManager(private val context: Context) {
         runCatching { context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager }.getOrNull()
     }
 
-    private var bubbleView: LinearLayout? = null
-    private var primaryText: TextView? = null
-    private var secondaryText: TextView? = null
+    private var bubbleView: FrameLayout? = null
+    private var iconView: BubbleIconView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
+    private var currentSizePx: Int = 0
     private var lastRenderedKey: String? = null
     private var lastSignalTier: BackgroundPersistencePolicy.SignalQualityTier? = null
     private var lastRenderedDbm: Int? = null
@@ -80,13 +353,42 @@ class FloatingSignalBubbleManager(private val context: Context) {
         state: SessionConnectionState,
         rssiDbm: Int?,
     ) {
+        update(
+            enabled = enabled,
+            visibilityMode = FloatingBubbleVisibilityMode.ONLY_WHEN_DONGLE_CONNECTED,
+            style = FloatingBubbleStyle.BARS,
+            sizeDp = FloatingBubblePolicy.DEFAULT_SIZE_DP,
+            sessionState = state,
+            vpnState = VpnBridgeState.IDLE,
+            rssiDbm = rssiDbm,
+        )
+    }
+
+    fun update(
+        enabled: Boolean,
+        visibilityMode: FloatingBubbleVisibilityMode,
+        style: FloatingBubbleStyle,
+        sizeDp: Int,
+        sessionState: SessionConnectionState,
+        vpnState: VpnBridgeState,
+        rssiDbm: Int?,
+    ) {
         mainHandler.post {
-            if (!enabled || state != SessionConnectionState.CONNECTED || !canDrawOverlays()) {
+            val shouldShow = FloatingBubblePolicy.shouldShowBubble(
+                enabled = enabled,
+                mode = visibilityMode,
+                sessionState = sessionState,
+                vpnState = vpnState,
+                canDrawOverlays = canDrawOverlays(),
+            )
+            if (!shouldShow) {
                 hideInternal()
                 return@post
             }
-            ensureAttachedInternal()
-            applySignalVisualInternal(rssiDbm, state)
+            val safeSizeDp = FloatingBubblePolicy.clampSizeDp(sizeDp)
+            ensureAttachedInternal(safeSizeDp)
+            applySizeIfChangedInternal(safeSizeDp)
+            applySignalVisualInternal(rssiDbm, sessionState, style, safeSizeDp)
         }
     }
 
@@ -101,9 +403,9 @@ class FloatingSignalBubbleManager(private val context: Context) {
         snapAnimator = null
         val view = bubbleView
         bubbleView = null
-        primaryText = null
-        secondaryText = null
+        iconView = null
         layoutParams = null
+        currentSizePx = 0
         lastRenderedKey = null
         lastSignalTier = null
         lastRenderedDbm = null
@@ -112,12 +414,29 @@ class FloatingSignalBubbleManager(private val context: Context) {
         }
     }
 
+    private fun applySizeIfChangedInternal(sizeDp: Int) {
+        val view = bubbleView ?: return
+        val params = layoutParams ?: return
+        val wm = windowManager ?: return
+        val density = context.resources.displayMetrics.density
+        val newSizePx = (sizeDp * density).toInt().coerceAtLeast(1)
+        if (newSizePx == currentSizePx) return
+        currentSizePx = newSizePx
+        params.width = newSizePx
+        params.height = newSizePx
+        val maxX = (context.resources.displayMetrics.widthPixels - newSizePx).coerceAtLeast(0)
+        val maxY = (context.resources.displayMetrics.heightPixels - newSizePx).coerceAtLeast(0)
+        params.x = params.x.coerceIn(0, maxX)
+        params.y = params.y.coerceIn(0, maxY)
+        runCatching { wm.updateViewLayout(view, params) }
+    }
+
     @SuppressLint("ClickableViewAccessibility")
-    private fun ensureAttachedInternal() {
+    private fun ensureAttachedInternal(initialSizeDp: Int) {
         if (bubbleView != null) return
         val wm = windowManager ?: return
         val density = context.resources.displayMetrics.density
-        val sizePx = (64f * density).toInt()
+        val sizePx = (initialSizeDp * density).toInt()
         val marginPx = (12f * density).toInt()
         val screenWidth = context.resources.displayMetrics.widthPixels.coerceAtLeast(sizePx * 2)
         val screenHeight = context.resources.displayMetrics.heightPixels.coerceAtLeast(sizePx * 4)
@@ -142,9 +461,7 @@ class FloatingSignalBubbleManager(private val context: Context) {
             y = (screenHeight * 0.28f).toInt()
         }
 
-        val container = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
+        val container = FrameLayout(context).apply {
             val pad = (4f * density).toInt()
             setPadding(pad, pad, pad, pad)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
@@ -152,21 +469,14 @@ class FloatingSignalBubbleManager(private val context: Context) {
             }
         }
 
-        val dbmTv = TextView(context).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            paint.isFakeBoldText = true
-            maxLines = 1
-        }
-        val barsTv = TextView(context).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-            setTextColor(Color.parseColor("#D8E6F8"))
-            gravity = Gravity.CENTER
-            maxLines = 1
-        }
-        container.addView(dbmTv)
-        container.addView(barsTv)
+        val customIcon = BubbleIconView(context)
+        container.addView(
+            customIcon,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ),
+        )
 
         var downRawX = 0f
         var downRawY = 0f
@@ -177,6 +487,7 @@ class FloatingSignalBubbleManager(private val context: Context) {
 
         container.setOnTouchListener { _, event ->
             val currentParams = layoutParams ?: return@setOnTouchListener false
+            val activeSize = currentSizePx.coerceAtLeast(sizePx)
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     snapAnimator?.cancel()
@@ -194,8 +505,8 @@ class FloatingSignalBubbleManager(private val context: Context) {
                         dragging = true
                     }
                     if (dragging) {
-                        val maxX = (context.resources.displayMetrics.widthPixels - sizePx).coerceAtLeast(0)
-                        val maxY = (context.resources.displayMetrics.heightPixels - sizePx).coerceAtLeast(0)
+                        val maxX = (context.resources.displayMetrics.widthPixels - activeSize).coerceAtLeast(0)
+                        val maxY = (context.resources.displayMetrics.heightPixels - activeSize).coerceAtLeast(0)
                         currentParams.x = (startX + dx.toInt()).coerceIn(0, maxX)
                         currentParams.y = (startY + dy.toInt()).coerceIn(0, maxY)
                         runCatching { wm.updateViewLayout(container, currentParams) }
@@ -203,10 +514,10 @@ class FloatingSignalBubbleManager(private val context: Context) {
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    val dispWidth = context.resources.displayMetrics.widthPixels.coerceAtLeast(sizePx * 2)
+                    val dispWidth = context.resources.displayMetrics.widthPixels.coerceAtLeast(activeSize * 2)
                     val targetX = FloatingBubblePolicy.snapTargetX(
                         currentX = currentParams.x,
-                        bubbleWidthPx = sizePx,
+                        bubbleWidthPx = activeSize,
                         screenWidthPx = dispWidth,
                         edgeMarginPx = marginPx,
                     )
@@ -235,52 +546,63 @@ class FloatingSignalBubbleManager(private val context: Context) {
 
         if (added) {
             bubbleView = container
-            primaryText = dbmTv
-            secondaryText = barsTv
+            iconView = customIcon
             layoutParams = params
+            currentSizePx = sizePx
         } else {
             // Gracefully stay hidden if OEM (MIUI/HyperOS) blocks background/popup window
             lastRenderedKey = null
         }
     }
 
-    private fun applySignalVisualInternal(rssiDbm: Int?, state: SessionConnectionState) {
+    private fun applySignalVisualInternal(
+        rssiDbm: Int?,
+        state: SessionConnectionState,
+        style: FloatingBubbleStyle,
+        sizeDp: Int,
+    ) {
         val view = bubbleView ?: return
-        val dbmTv = primaryText ?: return
-        val barsTv = secondaryText ?: return
+        val icon = iconView ?: return
+        val disconnected = FloatingBubblePolicy.isDisconnectedPlaceholder(state)
         val tier = BackgroundPersistencePolicy.classifySignalTier(rssiDbm, state, lastSignalTier)
-        val dbmChanged = rssiDbm != lastRenderedDbm
-        val tierChanged = tier != lastSignalTier
-        if (lastRenderedKey != null && !dbmChanged && !tierChanged) return
+        val numberText = FloatingBubblePolicy.formatShortNumber(rssiDbm, state)
+        val colorKey = if (disconnected) {
+            "GREY"
+        } else {
+            BackgroundPersistencePolicy.bubbleColorForRssi(rssiDbm, state, tier).name
+        }
+        val renderKey = "$colorKey:${tier.name}:${style.id}:$sizeDp:$numberText:$disconnected"
+        if (renderKey == lastRenderedKey && rssiDbm == lastRenderedDbm) return
         lastSignalTier = tier
         lastRenderedDbm = rssiDbm
-
-        val bubbleColor = BackgroundPersistencePolicy.bubbleColorForRssi(rssiDbm, state, tier)
-        val (line1, line2) = FloatingBubblePolicy.formatBubbleLines(rssiDbm, state, tier)
-        val renderKey = "${bubbleColor.name}:${tier.name}:$line1:$line2"
-        if (renderKey == lastRenderedKey) return
         lastRenderedKey = renderKey
 
         val density = context.resources.displayMetrics.density
-        val strokeColor = when (bubbleColor) {
-            BackgroundPersistencePolicy.BubbleSignalColor.GREEN -> Color.parseColor("#34D399")
-            BackgroundPersistencePolicy.BubbleSignalColor.YELLOW -> Color.parseColor("#FBBF24")
-            BackgroundPersistencePolicy.BubbleSignalColor.RED -> Color.parseColor("#F87171")
+        val (strokeColor, fillColor) = if (disconnected) {
+            Color.parseColor("#94A3B8") to Color.parseColor("#D91A2230")
+        } else {
+            when (BackgroundPersistencePolicy.bubbleColorForRssi(rssiDbm, state, tier)) {
+                BackgroundPersistencePolicy.BubbleSignalColor.GREEN ->
+                    Color.parseColor("#34D399") to Color.parseColor("#D90D231C")
+                BackgroundPersistencePolicy.BubbleSignalColor.YELLOW ->
+                    Color.parseColor("#FBBF24") to Color.parseColor("#D9261E0B")
+                BackgroundPersistencePolicy.BubbleSignalColor.RED ->
+                    Color.parseColor("#F87171") to Color.parseColor("#D9291014")
+            }
         }
-        val fillColor = when (bubbleColor) {
-            BackgroundPersistencePolicy.BubbleSignalColor.GREEN -> Color.parseColor("#D90D231C")
-            BackgroundPersistencePolicy.BubbleSignalColor.YELLOW -> Color.parseColor("#D9261E0B")
-            BackgroundPersistencePolicy.BubbleSignalColor.RED -> Color.parseColor("#D9291014")
-        }
-        val bg = GradientDrawable().apply {
+        val strokeWidth = (sizeDp * 0.036f * density).toInt().coerceAtLeast((2f * density).toInt())
+        view.background = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
             setColor(fillColor)
-            setStroke((2.2f * density).toInt(), strokeColor)
+            setStroke(strokeWidth, strokeColor)
         }
-        view.background = bg
-        dbmTv.text = line1
-        dbmTv.setTextColor(strokeColor)
-        barsTv.text = line2
+        icon.render(
+            style = style,
+            levelBars = if (disconnected) 0 else tier.bars,
+            accentColor = strokeColor,
+            numberText = numberText,
+            disconnected = disconnected,
+        )
     }
 
     companion object {

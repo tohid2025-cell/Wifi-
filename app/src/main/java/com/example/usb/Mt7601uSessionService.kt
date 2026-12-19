@@ -389,7 +389,6 @@ class Mt7601uSessionService : Service() {
     private val lockGuard = Any()
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
-    private var floatingBubble: FloatingSignalBubbleManager? = null
     @Volatile
     private var lastPostedNotificationKey: String? = null
     @Volatile
@@ -453,8 +452,6 @@ class Mt7601uSessionService : Service() {
             ContextCompat.RECEIVER_EXPORTED,
         )
 
-        floatingBubble = FloatingSignalBubbleManager(applicationContext)
-
         serviceScope.launch {
             Mt7601uSessionController.snapshot.collect { snap ->
                 if (BackgroundPersistencePolicy.shouldAcquireConnectionLocks(snap.state)) {
@@ -462,8 +459,14 @@ class Mt7601uSessionService : Service() {
                     refreshConnectedNotificationFromControllers(force = true)
                 } else {
                     releaseConnectionLocks()
-                    floatingBubble?.hide()
+                    refreshFloatingBubbleFromControllers()
                 }
+            }
+        }
+
+        serviceScope.launch {
+            Mt7601uVpnController.snapshot.collect {
+                refreshFloatingBubbleFromControllers()
             }
         }
 
@@ -484,7 +487,7 @@ class Mt7601uSessionService : Service() {
                 if (snap.state == SessionConnectionState.CONNECTED) {
                     refreshConnectedNotificationFromControllers(force = false)
                 } else {
-                    floatingBubble?.hide()
+                    refreshFloatingBubbleFromControllers()
                 }
                 delay(2_500L)
             }
@@ -553,12 +556,7 @@ class Mt7601uSessionService : Service() {
                 return stickyMode
             }
             ACTION_REFRESH_BUBBLE -> {
-                val snap = Mt7601uSessionController.snapshot.value
-                floatingBubble?.update(
-                    enabled = BackgroundPersistencePrefs.isFloatingBubbleEnabled(this),
-                    state = snap.state,
-                    rssiDbm = snap.apRssiDbm,
-                )
+                refreshFloatingBubbleFromControllers()
                 return stickyMode
             }
         }
@@ -588,20 +586,27 @@ class Mt7601uSessionService : Service() {
         }
     }
 
+    private fun refreshFloatingBubbleFromControllers() {
+        val sSnap = Mt7601uSessionController.snapshot.value
+        val vSnap = Mt7601uVpnController.snapshot.value
+        FloatingSignalBubbleHost.updateFromPrefs(
+            context = this,
+            sessionState = sSnap.state,
+            vpnState = vSnap.state,
+            rssiDbm = sSnap.apRssiDbm,
+        )
+    }
+
     private fun refreshConnectedNotificationFromControllers(force: Boolean = false) {
         val sSnap = Mt7601uSessionController.snapshot.value
         if (sSnap.state != SessionConnectionState.CONNECTED) {
             lastSignalTier = null
             lastNotificationDbm = null
             lastNotificationTitle = null
-            floatingBubble?.hide()
+            refreshFloatingBubbleFromControllers()
             return
         }
-        floatingBubble?.update(
-            enabled = BackgroundPersistencePrefs.isFloatingBubbleEnabled(this),
-            state = sSnap.state,
-            rssiDbm = sSnap.apRssiDbm,
-        )
+        refreshFloatingBubbleFromControllers()
         val nowMs = System.currentTimeMillis()
         if (!force && nowMs - lastNotificationRefreshMs < 2_000L) {
             return
@@ -863,7 +868,7 @@ class Mt7601uSessionService : Service() {
                     refreshConnectedNotificationFromControllers(force = true)
                 } else {
                     releaseConnectionLocks()
-                    floatingBubble?.hide()
+                    refreshFloatingBubbleFromControllers()
                     if (!cfg.exitOnDropForSupervisor && !Mt7601uSessionController.shouldHoldForeground()) {
                         updateNotification(
                             title = BackgroundPersistencePolicy.NOTIFICATION_CHANNEL_NAME,
@@ -950,7 +955,11 @@ class Mt7601uSessionService : Service() {
 
     private fun stopSelfCleanly(removeNotification: Boolean) {
         releaseConnectionLocks()
-        floatingBubble?.hide()
+        if (BackgroundPersistencePrefs.getFloatingBubbleVisibilityMode(this) != FloatingBubbleVisibilityMode.ALWAYS_ON) {
+            FloatingSignalBubbleHost.hide()
+        } else {
+            refreshFloatingBubbleFromControllers()
+        }
         lastPostedNotificationKey = null
         lastSignalTier = null
         lastNotificationDbm = null
@@ -1015,8 +1024,11 @@ class Mt7601uSessionService : Service() {
         Mt7601uSessionController.setSupervisorHoldForeground(false)
         Mt7601uSessionController.consumePendingConfig()?.zeroPassphrase()
         releaseConnectionLocks()
-        floatingBubble?.hide()
-        floatingBubble = null
+        if (BackgroundPersistencePrefs.getFloatingBubbleVisibilityMode(this) != FloatingBubbleVisibilityMode.ALWAYS_ON) {
+            FloatingSignalBubbleHost.hide()
+        } else {
+            refreshFloatingBubbleFromControllers()
+        }
         runCatching { unregisterReceiver(usbDetachReceiver) }
         stickyRestoreJob?.cancel()
         stickyRestoreJob = null
