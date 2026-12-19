@@ -104,6 +104,7 @@ class MainActivity : ComponentActivity() {
                     onInstallDownloadedApk = viewModel::installDownloadedApk,
                     onOpenUnknownSourcesSettings = viewModel::openUnknownSourcesSettings,
                     onDismissFailureReport = viewModel::dismissFailureReport,
+                    onDismissExitNotice = viewModel::dismissExitNotice,
                     onRequestDriverStage1Probe = viewModel::requestUsbPermissionAndProbeDriver,
                     onSetKeepRunningInBackground = viewModel::setKeepRunningInBackground,
                     onSetFloatingSignalBubbleEnabled = viewModel::setFloatingSignalBubbleEnabled,

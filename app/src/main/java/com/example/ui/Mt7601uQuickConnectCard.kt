@@ -295,9 +295,21 @@ fun Mt7601uQuickConnectCard(
                 }
             }
 
-            // Do NOT show duplicate green Connected banner below the hero card
-            if (qStatus !is QuickConnectStatus.Idle && qStatus !is QuickConnectStatus.Connected) {
+            // Do NOT show duplicate Connected or Connecting banner (connection state is pinned at top of Home)
+            if (qStatus !is QuickConnectStatus.Idle &&
+                qStatus !is QuickConnectStatus.Connected &&
+                qStatus !is QuickConnectStatus.Connecting
+            ) {
                 QuickConnectStatusBanner(status = qStatus)
+            }
+
+            if (state.showRestartScanHint) {
+                Text(
+                    text = "App restarted, tap Scan Wi-Fi to refresh nearby networks.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.testTag("quick_connect_restart_hint"),
+                )
             }
 
             // Expandable Network List (no always-visible SSID/password boxes)
@@ -309,7 +321,11 @@ fun Mt7601uQuickConnectCard(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
-                        text = "Tap \"Scan Wi-Fi\" to list nearby 2.4 GHz networks, then tap any network to enter its password and connect.",
+                        text = if (state.showRestartScanHint) {
+                            "App restarted, tap \"Scan Wi-Fi\" to list nearby 2.4 GHz networks."
+                        } else {
+                            "Tap \"Scan Wi-Fi\" to list nearby 2.4 GHz networks, then tap any network to enter its password and connect."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(14.dp),

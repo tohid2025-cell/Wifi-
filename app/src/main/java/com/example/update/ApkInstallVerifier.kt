@@ -15,6 +15,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.zip.ZipFile
 
 data class PreInstallCheckItem(
     val id: String,
@@ -47,6 +48,15 @@ data class PreInstallVerificationResult(
     val downloadedVersionCode: Long? = null,
     val availableStorageBytes: Long? = null,
     val requiredStorageBytes: Long = 0L,
+    val certUnreadableWarning: Boolean = false,
+    val warningMessage: String? = null,
+)
+
+data class ApkZipValidationResult(
+    val valid: Boolean,
+    val hasZipMagic: Boolean,
+    val hasAndroidManifest: Boolean,
+    val reason: String,
 )
 
 data class SignatureComparisonResult(
@@ -61,6 +71,10 @@ object ApkInstallVerifier {
 
     const val DIFFERENT_SIGNING_KEY_MESSAGE =
         "Signed with a different key. Uninstall once, then install; later updates work in-app"
+    const val INCOMPLETE_DOWNLOAD_MESSAGE =
+        "Download incomplete, try again"
+    const val CERT_UNREADABLE_WARNING_MESSAGE =
+        "Could not read the update signing certificate locally. Android will verify the signature during install."
 
     fun normalizeSha256Hex(raw: String?): String? {
         if (raw.isNullOrBlank()) return null
@@ -145,50 +159,167 @@ object ApkInstallVerifier {
         }
     }
 
+    fun hasZipMagicHeader(file: File): Boolean {
+        if (!file.isFile || file.length() < 4L) return false
+        return runCatching {
+            val header = ByteArray(4)
+            FileInputStream(file).use { input ->
+                var total = 0
+                while (total < 4) {
+                    val r = input.read(header, total, 4 - total)
+                    if (r <= 0) break
+                    total += r
+                }
+                total == 4 &&
+                    header[0] == 0x50.toByte() && // 'P'
+                    header[1] == 0x4B.toByte() && // 'K'
+                    header[2] == 0x03.toByte() &&
+                    header[3] == 0x04.toByte()
+            }
+        }.getOrDefault(false)
+    }
+
+    fun isValidZipApk(file: File): ApkZipValidationResult {
+        if (!file.isFile || file.length() <= 0L) {
+            return ApkZipValidationResult(
+                valid = false,
+                hasZipMagic = false,
+                hasAndroidManifest = false,
+                reason = "$INCOMPLETE_DOWNLOAD_MESSAGE (file missing or empty)",
+            )
+        }
+        val magicOk = hasZipMagicHeader(file)
+        if (!magicOk) {
+            return ApkZipValidationResult(
+                valid = false,
+                hasZipMagic = false,
+                hasAndroidManifest = false,
+                reason = "$INCOMPLETE_DOWNLOAD_MESSAGE (not a valid APK/ZIP header)",
+            )
+        }
+        return runCatching {
+            ZipFile(file).use { zip ->
+                val hasManifest = zip.getEntry("AndroidManifest.xml") != null
+                if (!hasManifest) {
+                    ApkZipValidationResult(
+                        valid = false,
+                        hasZipMagic = true,
+                        hasAndroidManifest = false,
+                        reason = "$INCOMPLETE_DOWNLOAD_MESSAGE (missing AndroidManifest.xml)",
+                    )
+                } else {
+                    ApkZipValidationResult(
+                        valid = true,
+                        hasZipMagic = true,
+                        hasAndroidManifest = true,
+                        reason = "Valid APK ZIP archive with AndroidManifest.xml",
+                    )
+                }
+            }
+        }.getOrElse { err ->
+            ApkZipValidationResult(
+                valid = false,
+                hasZipMagic = true,
+                hasAndroidManifest = false,
+                reason = "$INCOMPLETE_DOWNLOAD_MESSAGE (${err.message ?: err::class.java.simpleName})",
+            )
+        }
+    }
+
+    /**
+     * Pure-JVM fallback selector for signing certificate byte arrays:
+     * prefers apkContentsSigners -> signingCertificateHistory -> legacy signatures.
+     */
+    fun selectSignerByteArrays(
+        apkContentsSigners: List<ByteArray>?,
+        signingCertificateHistory: List<ByteArray>?,
+        legacySignatures: List<ByteArray>?,
+    ): List<ByteArray> {
+        val fromContents = apkContentsSigners?.filter { it.isNotEmpty() }.orEmpty()
+        if (fromContents.isNotEmpty()) return fromContents
+        val fromHistory = signingCertificateHistory?.filter { it.isNotEmpty() }.orEmpty()
+        if (fromHistory.isNotEmpty()) return fromHistory
+        return legacySignatures?.filter { it.isNotEmpty() }.orEmpty()
+    }
+
     @Suppress("DEPRECATION")
     fun extractSignaturesFromPackageInfo(pkgInfo: PackageInfo?): Set<String> {
         if (pkgInfo == null) return emptySet()
-        val sigs: List<Signature> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        val api28Contents: List<ByteArray>?
+        val api28History: List<ByteArray>?
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             val signingInfo = pkgInfo.signingInfo
-            val arr = signingInfo?.apkContentsSigners ?: signingInfo?.signingCertificateHistory
-            arr?.toList().orEmpty()
+            api28Contents = signingInfo?.apkContentsSigners?.map { it.toByteArray() }
+            api28History = signingInfo?.signingCertificateHistory?.map { it.toByteArray() }
         } else {
-            pkgInfo.signatures?.toList().orEmpty()
+            api28Contents = null
+            api28History = null
         }
-        return sigs.map { sha256CertFingerprint(it.toByteArray()) }.toSet()
+        val legacy = pkgInfo.signatures?.map { it.toByteArray() }
+        val chosen = selectSignerByteArrays(api28Contents, api28History, legacy)
+        return chosen.map { sha256CertFingerprint(it) }.toSet()
     }
 
     @Suppress("DEPRECATION")
     fun readInstalledSigningCerts(context: Context): Set<String> {
         val pm = context.packageManager
-        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            PackageManager.GET_SIGNING_CERTIFICATES
-        } else {
-            PackageManager.GET_SIGNATURES
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val info = runCatching {
+                pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+            }.getOrNull()
+            val modern = extractSignaturesFromPackageInfo(info)
+            if (modern.isNotEmpty()) return modern
         }
-        val info = runCatching { pm.getPackageInfo(context.packageName, flags) }.getOrNull()
-        return extractSignaturesFromPackageInfo(info)
+        val legacyInfo = runCatching {
+            pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES)
+        }.getOrNull()
+        return extractSignaturesFromPackageInfo(legacyInfo)
     }
 
     @Suppress("DEPRECATION")
     fun readApkArchiveMetadata(context: Context, apkFile: File): ParsedApkMetadata? {
         if (!apkFile.isFile) return null
         val pm = context.packageManager
-        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        val absPath = apkFile.absolutePath
+        val primaryFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_META_DATA
         } else {
             PackageManager.GET_SIGNATURES or PackageManager.GET_META_DATA
         }
         val archiveInfo = runCatching {
-            pm.getPackageArchiveInfo(apkFile.absolutePath, flags)
-        }.getOrNull() ?: return null
+            pm.getPackageArchiveInfo(absPath, primaryFlags)
+        }.getOrNull()
 
-        val certs = extractSignaturesFromPackageInfo(archiveInfo)
-        val vCode = PackageInfoCompat.getLongVersionCode(archiveInfo)
+        archiveInfo?.applicationInfo?.let { appInfo ->
+            appInfo.sourceDir = absPath
+            appInfo.publicSourceDir = absPath
+        }
+
+        var certs = extractSignaturesFromPackageInfo(archiveInfo)
+
+        // Fallback on Xiaomi/MIUI & quirky OEM ROMs where GET_SIGNING_CERTIFICATES returns empty
+        val legacyArchiveInfo = if (archiveInfo == null || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && certs.isEmpty())) {
+            runCatching {
+                pm.getPackageArchiveInfo(absPath, PackageManager.GET_SIGNATURES or PackageManager.GET_META_DATA)
+            }.getOrNull()?.also { info ->
+                info.applicationInfo?.let { appInfo ->
+                    appInfo.sourceDir = absPath
+                    appInfo.publicSourceDir = absPath
+                }
+            }
+        } else {
+            null
+        }
+        if (certs.isEmpty() && legacyArchiveInfo != null) {
+            certs = extractSignaturesFromPackageInfo(legacyArchiveInfo)
+        }
+
+        val resolvedInfo = archiveInfo ?: legacyArchiveInfo ?: return null
+        val vCode = PackageInfoCompat.getLongVersionCode(resolvedInfo)
         return ParsedApkMetadata(
-            packageName = archiveInfo.packageName,
+            packageName = resolvedInfo.packageName,
             versionCode = vCode,
-            versionName = archiveInfo.versionName,
+            versionName = resolvedInfo.versionName,
             signingCertSha256 = certs,
         )
     }
@@ -230,9 +361,10 @@ object ApkInstallVerifier {
         val sizePassed = apkFile.isFile && actualSize > 0L &&
             (expectedAssetSizeBytes <= 0L || actualSize == expectedAssetSizeBytes)
         val sizeDetail = when {
-            !apkFile.isFile -> "Downloaded APK file missing on disk"
+            !apkFile.isFile -> "$INCOMPLETE_DOWNLOAD_MESSAGE (file missing on disk)"
+            actualSize <= 0L -> "$INCOMPLETE_DOWNLOAD_MESSAGE (0 bytes)"
             expectedAssetSizeBytes > 0L && actualSize != expectedAssetSizeBytes ->
-                "File size check failed: downloaded $actualSize B != published $expectedAssetSizeBytes B"
+                "$INCOMPLETE_DOWNLOAD_MESSAGE (got $actualSize B, expected $expectedAssetSizeBytes B)"
             expectedAssetSizeBytes > 0L -> "Matched published asset size ($actualSize B)"
             else -> "Downloaded APK size: $actualSize B"
         }
@@ -243,15 +375,24 @@ object ApkInstallVerifier {
             detail = sizeDetail,
         )
 
+        // 2b. Valid ZIP/APK container with AndroidManifest.xml (rejects HTML / partial files)
+        val zipCheck = isValidZipApk(apkFile)
+        checks += PreInstallCheckItem(
+            id = "apk_zip",
+            label = "APK archive integrity",
+            passed = zipCheck.valid,
+            detail = zipCheck.reason,
+        )
+
         // 3. Published SHA-256 checksum (if published on release)
         val normalizedExpectedSha = normalizeSha256Hex(expectedSha256)
         val actualSha = computeFileSha256Hex(apkFile)
         val shaPassed = normalizedExpectedSha == null || (actualSha != null && actualSha == normalizedExpectedSha)
         val shaDetail = when {
             normalizedExpectedSha == null -> "No SHA-256 published with release (skipped)"
-            actualSha == null -> "SHA-256 check failed: could not hash downloaded APK"
+            actualSha == null -> "$INCOMPLETE_DOWNLOAD_MESSAGE (could not hash APK)"
             actualSha == normalizedExpectedSha -> "SHA-256 matched (${actualSha.take(12)}...)"
-            else -> "SHA-256 checksum mismatch: got ${actualSha.take(12)}..., expected ${normalizedExpectedSha.take(12)}..."
+            else -> "$INCOMPLETE_DOWNLOAD_MESSAGE (SHA-256 mismatch)"
         }
         checks += PreInstallCheckItem(
             id = "sha256",
@@ -261,31 +402,42 @@ object ApkInstallVerifier {
         )
 
         // 4. Signing certificate comparison (installed vs downloaded APK)
+        // If certificate cannot be read locally (e.g. Xiaomi/MIUI PackageManager quirk),
+        // do NOT block install — record a clear warning and let Android PackageInstaller verify.
         val certCompare = compareSigningCertificates(
             installedCertsRaw = installedCerts,
             downloadedCertsRaw = archiveMetadata?.signingCertSha256.orEmpty(),
         )
-        val certPassed = archiveMetadata != null && !certCompare.mismatchDetected &&
-            (certCompare.matches || installedCerts.isEmpty())
-        val certDetail = when {
-            archiveMetadata == null -> "Could not parse downloaded APK package or certificate"
-            !archiveMetadata.packageName.isNullOrBlank() && archiveMetadata.packageName != installedPackageName ->
-                "Package ID conflict: APK is ${archiveMetadata.packageName}, installed is $installedPackageName"
-            else -> certCompare.message
-        }
         val packageIdMismatch = archiveMetadata?.packageName != null &&
             archiveMetadata.packageName != installedPackageName
+        val certUnreadable = archiveMetadata == null || certCompare.downloadedFingerprints.isEmpty()
+        val certPassed = !packageIdMismatch && !certCompare.mismatchDetected
+        val certWarning = if (certPassed && certUnreadable) CERT_UNREADABLE_WARNING_MESSAGE else null
+        val certDetail = when {
+            packageIdMismatch ->
+                "Package ID conflict: APK is ${archiveMetadata?.packageName}, installed is $installedPackageName"
+            certCompare.mismatchDetected -> certCompare.message
+            certUnreadable -> CERT_UNREADABLE_WARNING_MESSAGE
+            else -> certCompare.message
+        }
         checks += PreInstallCheckItem(
             id = "signing_cert",
             label = "Signing key verification",
-            passed = certPassed && !packageIdMismatch,
+            passed = certPassed,
             detail = certDetail,
         )
 
         // 5. Version code strictly higher than installed
+        // If archive metadata couldn't be parsed at all on a valid ZIP, let Android decide with warning.
         val dlCode = archiveMetadata?.versionCode
-        val versionPassed = dlCode != null && dlCode > installedVersionCode
+        val versionPassed = if (dlCode == null && zipCheck.valid) {
+            true
+        } else {
+            dlCode != null && dlCode > installedVersionCode
+        }
         val versionDetail = when {
+            dlCode == null && zipCheck.valid ->
+                "Could not read APK versionCode locally; Android will verify during install."
             dlCode == null -> "Could not read downloaded APK versionCode"
             dlCode <= installedVersionCode ->
                 "Version check failed: downloaded versionCode ($dlCode) <= installed ($installedVersionCode)"
@@ -333,6 +485,8 @@ object ApkInstallVerifier {
             downloadedVersionCode = dlCode,
             availableStorageBytes = availableStorageBytes,
             requiredStorageBytes = requiredBytes,
+            certUnreadableWarning = certUnreadable && firstFailed == null,
+            warningMessage = certWarning,
         )
     }
 

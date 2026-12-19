@@ -85,6 +85,41 @@ object PlainErrorFormatter {
             lower.contains("dhcp") ->
                 "Could not get an IP address from the router. Try connecting again."
 
+            // APK download incomplete / invalid ZIP
+            lower.contains("download incomplete") ||
+                lower.contains("not a valid apk") ||
+                lower.contains("missing androidmanifest") ||
+                lower.contains("html instead of apk") ||
+                lower.contains("sha-256 mismatch") ->
+                "Update file is incomplete, try downloading again."
+
+            // Update coming soon
+            lower.contains("coming soon") ||
+                lower.contains("asset not ready") ->
+                "Update is still uploading. Please wait for the countdown."
+
+            // Local certificate unreadable warning (non-blocking)
+            lower.contains("could not read the update signing certificate") ->
+                "Could not check the update signature locally. Android will check it when installing."
+
+            // Stage stuck / watchdog
+            lower.contains("stuck at ") ->
+                raw
+
+            // Previous exit reasons
+            lower.contains("low_memory") ||
+                lower.contains("out of memory") ||
+                lower.contains("lmk") ->
+                "App closed because the system ran out of memory."
+
+            lower.contains("reason_anr") ||
+                lower.contains("stopped responding") ->
+                "App closed because it stopped responding."
+
+            lower.contains("crash_native") ||
+                lower.contains("low-level crash") ->
+                "App closed due to a low-level system error."
+
             // Timeout
             lower.contains("timeout") ||
                 lower.contains("timed out") ->

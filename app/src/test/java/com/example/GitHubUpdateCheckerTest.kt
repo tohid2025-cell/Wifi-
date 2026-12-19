@@ -141,7 +141,11 @@ class GitHubUpdateCheckerTest {
     fun `pre-install verification validates size sha256 cert versionCode and free storage individually`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val tempApk = File(context.cacheDir, "test_update.apk")
-        tempApk.writeBytes("APK_PAYLOAD_BYTES_FOR_HASH_TEST".repeat(500).toByteArray())
+        java.util.zip.ZipOutputStream(java.io.FileOutputStream(tempApk)).use { zos ->
+            zos.putNextEntry(java.util.zip.ZipEntry("AndroidManifest.xml"))
+            zos.write("APK_PAYLOAD_BYTES_FOR_HASH_TEST".repeat(500).toByteArray())
+            zos.closeEntry()
+        }
         val expectedSha = ApkInstallVerifier.computeFileSha256Hex(tempApk)!!
         val expectedSize = tempApk.length()
         val certA = "FA:3E:80:DF:63:92:93:15:CF:44:82:D1:41:7E:5B:04:88:0E:66:31:19:1C:30:DB:DD:A3:C9:11:9B:15:55:34"

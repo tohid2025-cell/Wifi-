@@ -61,6 +61,7 @@ import com.example.ui.theme.GlassTopCard
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.update.ApkUpdateInstaller
 import com.example.update.GitHubRepoConfig
+import com.example.update.UpdateCooldownStateMachine
 import com.example.update.UpdateErrorKind
 import com.example.update.UpdateUiState
 import com.example.usb.DiagnosticDomain
@@ -287,8 +288,15 @@ fun UpdatePage(
                                         modifier = Modifier.padding(10.dp),
                                         verticalArrangement = Arrangement.spacedBy(4.dp),
                                     ) {
+                                        val isComingSoon = updateState.updateAvailable &&
+                                            (updateState.isUpdateComingSoon || !updateState.assetReady)
+                                        val countdown = UpdateCooldownStateMachine.formatCountdown(updateState.comingSoonRemainingSec)
                                         val displayStatus = when {
                                             hasError -> PlainErrorFormatter.toPlainMessage(updateState.statusMessage)
+                                            isComingSoon -> {
+                                                val wf = updateState.workflowRunStatus?.let { " · build: $it" }.orEmpty()
+                                                "Update coming soon — rechecking in $countdown$wf"
+                                            }
                                             else -> updateState.statusMessage
                                                 ?: "Tap Check Now to check ${GitHubRepoConfig.PRIMARY_REPO}."
                                         }
@@ -301,6 +309,14 @@ fun UpdatePage(
                                                 else -> MaterialTheme.colorScheme.onSurface
                                             },
                                         )
+                                        if (!updateState.certWarningMessage.isNullOrBlank()) {
+                                            Text(
+                                                text = updateState.certWarningMessage,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = Color(0xFFFFC107),
+                                                modifier = Modifier.testTag("update_page_cert_warning"),
+                                            )
+                                        }
                                         if (updateState.apkSizeBytes > 0L) {
                                             Text(
                                                 text = "APK size: ${"%.2f".format(Locale.US, updateState.apkSizeBytes / (1024.0 * 1024.0))} MB",
@@ -356,6 +372,8 @@ fun UpdatePage(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
                                     if (updateState.updateAvailable) {
+                                        val isComingSoonBtn = updateState.isUpdateComingSoon || !updateState.assetReady
+                                        val btnCountdown = UpdateCooldownStateMachine.formatCountdown(updateState.comingSoonRemainingSec)
                                         Button(
                                             onClick = {
                                                 when {
@@ -365,7 +383,7 @@ fun UpdatePage(
                                                     else -> onOpenReleasePage()
                                                 }
                                             },
-                                            enabled = !updateState.isDownloadingApk && !updateState.isInstallingApk,
+                                            enabled = !updateState.isDownloadingApk && !updateState.isInstallingApk && !isComingSoonBtn,
                                             shape = RoundedCornerShape(12.dp),
                                             modifier = Modifier
                                                 .weight(1f)
@@ -382,6 +400,7 @@ fun UpdatePage(
                                                 when {
                                                     updateState.isDownloadingApk -> "Downloading ${updateState.downloadProgressPercent}%"
                                                     updateState.isInstallingApk -> "Installing..."
+                                                    isComingSoonBtn -> "Coming soon ($btnCountdown)"
                                                     updateState.needsUnknownSourcesPermission -> stringResource(R.string.action_allow_unknown_apps)
                                                     updateState.downloadedApkPath != null -> stringResource(R.string.action_install_apk)
                                                     updateState.hasDirectApkAsset -> stringResource(R.string.action_download_install_update)

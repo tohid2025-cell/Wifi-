@@ -63,10 +63,67 @@ data class RemoteReleaseCandidate(
     val apkSizeBytes: Long,
     val expectedApkSha256: String? = null,
     val sha256AssetUrl: String? = null,
+    val assetState: String? = null,
+    val assetReady: Boolean = apkDownloadUrl != null && apkSizeBytes > 0L,
 ) {
     val cleanVersionLabel: String
         get() = tagName.trim().removePrefix("v").removePrefix("V")
 }
+
+data class UpdateCooldownState(
+    val isComingSoon: Boolean = false,
+    val retryCount: Int = 0,
+    val untilMs: Long = 0L,
+    val remainingSec: Long = 0L,
+)
+
+object UpdateCooldownStateMachine {
+    const val FIRST_COOLDOWN_MS = 180_000L // 3 minutes
+    const val RETRY_COOLDOWN_MS = 300_000L // 5 minutes
+
+    fun durationForAttempt(nextRetryCount: Int): Long =
+        if (nextRetryCount <= 1) FIRST_COOLDOWN_MS else RETRY_COOLDOWN_MS
+
+    fun onAssetNotReady(current: UpdateCooldownState, nowMs: Long): UpdateCooldownState {
+        val nextCount = current.retryCount + 1
+        val durationMs = durationForAttempt(nextCount)
+        return UpdateCooldownState(
+            isComingSoon = true,
+            retryCount = nextCount,
+            untilMs = nowMs + durationMs,
+            remainingSec = (durationMs + 999L) / 1000L,
+        )
+    }
+
+    fun onAssetReady(): UpdateCooldownState = UpdateCooldownState()
+
+    /**
+     * Returns updated cooldown state and whether the timer expired (caller should auto-recheck).
+     */
+    fun tick(current: UpdateCooldownState, nowMs: Long): Pair<UpdateCooldownState, Boolean> {
+        if (!current.isComingSoon || current.untilMs <= 0L) {
+            return current.copy(remainingSec = 0L) to false
+        }
+        val diffMs = current.untilMs - nowMs
+        if (diffMs <= 0L) {
+            return current.copy(remainingSec = 0L, untilMs = 0L) to true
+        }
+        val remSec = (diffMs + 999L) / 1000L
+        return current.copy(remainingSec = remSec) to false
+    }
+
+    fun formatCountdown(remainingSec: Long): String {
+        val safe = remainingSec.coerceAtLeast(0L)
+        val min = safe / 60L
+        val sec = safe % 60L
+        return String.format(Locale.US, "%d:%02d", min, sec)
+    }
+}
+
+data class CacheCleanupReport(
+    val deletedFiles: List<String>,
+    val bytesFreed: Long,
+)
 
 object UpdateVersionComparator {
 
@@ -375,6 +432,11 @@ object GitHubRepoConfig {
         )
 
         val remoteId = "${newest.repoFullName}:${newest.tagName}"
+        val workflowRunStatus = if (updateAvailable && !newest.assetReady) {
+            fetchLatestWorkflowRunStatus(newest.repoFullName, fetcher)
+        } else {
+            null
+        }
         return GitHubUpdateOutcome.Success(
             repoFullName = newest.repoFullName,
             remoteIdentifier = remoteId,
@@ -390,7 +452,28 @@ object GitHubRepoConfig {
             expectedApkSha256 = newest.expectedApkSha256,
             updateAvailable = updateAvailable,
             checkedRepos = TRACKED_REPOS,
+            assetReady = newest.assetReady,
+            workflowRunStatus = workflowRunStatus,
         )
+    }
+
+    internal fun fetchLatestWorkflowRunStatus(repoFullName: String, fetcher: GitHubApiFetcher): String? {
+        val url = "https://api.github.com/repos/$repoFullName/actions/runs?per_page=1"
+        val resp = runCatching { fetcher.get(url) }.getOrNull() ?: return null
+        if (resp.code !in 200..299 || resp.body.isNullOrBlank()) return null
+        return runCatching {
+            val root = JSONObject(resp.body)
+            val runs = root.optJSONArray("workflow_runs") ?: return@runCatching null
+            if (runs.length() == 0) return@runCatching null
+            val first = runs.optJSONObject(0) ?: return@runCatching null
+            val status = first.optString("status").trim()
+            val conclusion = first.optString("conclusion").trim()
+            when {
+                status.equals("completed", ignoreCase = true) && conclusion.isNotBlank() -> conclusion.lowercase(Locale.US)
+                status.isNotBlank() -> status.lowercase(Locale.US)
+                else -> null
+            }
+        }.getOrNull()
     }
 
     internal fun parseReleaseJson(repoFullName: String, rawJson: String): RemoteReleaseCandidate? {
@@ -407,6 +490,7 @@ object GitHubRepoConfig {
             var apkName: String? = null
             var apkSize = 0L
             var assetDigest: String? = null
+            var assetState: String? = null
             var sha256AssetUrl: String? = null
 
             val assets = json.optJSONArray("assets")
@@ -419,11 +503,16 @@ object GitHubRepoConfig {
                         apkName = name
                         apkSize = asset.optLong("size", 0L)
                         assetDigest = asset.optString("digest").trim().takeIf { it.isNotBlank() }
+                        assetState = asset.optString("state").trim().takeIf { it.isNotBlank() }
                     } else if (sha256AssetUrl == null && name.endsWith(".sha256", ignoreCase = true)) {
                         sha256AssetUrl = asset.optString("browser_download_url").trim().takeIf { it.isNotBlank() }
                     }
                 }
             }
+
+            val assetReady = !apkUrl.isNullOrBlank() &&
+                apkSize > 0L &&
+                (assetState.isNullOrBlank() || assetState.equals("uploaded", ignoreCase = true))
 
             RemoteReleaseCandidate(
                 repoFullName = repoFullName,
@@ -439,6 +528,8 @@ object GitHubRepoConfig {
                 apkSizeBytes = apkSize,
                 expectedApkSha256 = UpdateVersionComparator.extractPublishedApkSha256(body, assetDigest),
                 sha256AssetUrl = sha256AssetUrl,
+                assetState = assetState,
+                assetReady = assetReady,
             )
         }.getOrNull()
     }
@@ -489,38 +580,78 @@ object ApkUpdateInstaller {
 
     fun updateCacheDir(context: Context): File = File(context.cacheDir, UPDATE_CACHE_DIR_NAME)
 
+    private fun apkCacheDirs(context: Context): List<File> = buildList {
+        add(updateCacheDir(context))
+        add(File(context.filesDir, UPDATE_CACHE_DIR_NAME))
+        context.externalCacheDir?.let { add(File(it, UPDATE_CACHE_DIR_NAME)) }
+    }
+
+    private fun rootStaleApkFiles(context: Context): List<File> = buildList {
+        listOfNotNull(context.cacheDir, context.filesDir, context.externalCacheDir).forEach { root ->
+            if (root.exists() && root.isDirectory) {
+                root.listFiles()?.forEach { f ->
+                    if (f.isFile && f.name.endsWith(".apk", ignoreCase = true)) {
+                        add(f)
+                    }
+                }
+            }
+        }
+    }
+
     fun getUpdateCacheSizeBytes(context: Context): Long {
-        val dir = updateCacheDir(context)
-        if (!dir.exists() || !dir.isDirectory) return 0L
-        return dir.walkTopDown()
-            .filter { it.isFile }
-            .sumOf { it.length().coerceAtLeast(0L) }
+        var total = 0L
+        apkCacheDirs(context).forEach { dir ->
+            if (dir.exists() && dir.isDirectory) {
+                total += dir.walkTopDown()
+                    .filter { it.isFile }
+                    .sumOf { it.length().coerceAtLeast(0L) }
+            }
+        }
+        rootStaleApkFiles(context).forEach { file ->
+            total += file.length().coerceAtLeast(0L)
+        }
+        return total
     }
 
     /**
-     * Deletes any cached update APK files in cacheDir/apk_updates and returns bytes freed.
+     * Deletes any cached update APK files in cacheDir/apk_updates, filesDir/apk_updates,
+     * externalCacheDir/apk_updates, and stale *.apk files in those root dirs.
      */
-    fun cleanupUpdateCache(context: Context): Long {
-        val dir = updateCacheDir(context)
-        if (!dir.exists() || !dir.isDirectory) return 0L
+    fun cleanupUpdateCacheWithReport(context: Context): CacheCleanupReport {
+        val deletedNames = mutableListOf<String>()
         var freed = 0L
-        dir.listFiles()?.forEach { child ->
-            freed += deleteRecursivelyAndCount(child)
+        apkCacheDirs(context).forEach { dir ->
+            if (dir.exists() && dir.isDirectory) {
+                dir.listFiles()?.forEach { child ->
+                    freed += deleteRecursivelyAndCount(child, deletedNames)
+                }
+            }
         }
-        return freed
+        rootStaleApkFiles(context).forEach { file ->
+            val len = file.length().coerceAtLeast(0L)
+            if (runCatching { file.delete() }.getOrDefault(false)) {
+                freed += len
+                deletedNames += file.name
+            }
+        }
+        return CacheCleanupReport(deletedFiles = deletedNames, bytesFreed = freed)
     }
 
-    private fun deleteRecursivelyAndCount(target: File): Long {
+    fun cleanupUpdateCache(context: Context): Long =
+        cleanupUpdateCacheWithReport(context).bytesFreed
+
+    private fun deleteRecursivelyAndCount(target: File, deletedNames: MutableList<String>): Long {
         var bytes = 0L
         if (target.isDirectory) {
             target.listFiles()?.forEach { child ->
-                bytes += deleteRecursivelyAndCount(child)
+                bytes += deleteRecursivelyAndCount(child, deletedNames)
             }
             runCatching { target.delete() }
         } else if (target.isFile) {
             val len = target.length().coerceAtLeast(0L)
             if (runCatching { target.delete() }.getOrDefault(false)) {
                 bytes += len
+                deletedNames += target.name
             }
         }
         return bytes
@@ -540,18 +671,20 @@ object ApkUpdateInstaller {
         context: Context,
         downloadUrl: String,
         versionLabel: String,
+        expectedSizeBytes: Long = 0L,
+        expectedSha256: String? = null,
         onProgressPercent: (Int) -> Unit,
     ): Result<File> = withContext(Dispatchers.IO) {
-        runCatching {
-            val dir = updateCacheDir(context).apply { mkdirs() }
-            dir.listFiles()?.forEach { old ->
-                if (old.isFile && old.name.endsWith(".apk")) {
-                    old.delete()
-                }
+        val dir = updateCacheDir(context).apply { mkdirs() }
+        dir.listFiles()?.forEach { old ->
+            if (old.isFile && old.name.endsWith(".apk", ignoreCase = true)) {
+                old.delete()
             }
-            val safeTag = versionLabel.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "latest" }
-            val outFile = File(dir, "USB-Switcher-$safeTag.apk")
+        }
+        val safeTag = versionLabel.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "latest" }
+        val outFile = File(dir, "USB-Switcher-$safeTag.apk")
 
+        runCatching {
             val conn = (URL(downloadUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 instanceFollowRedirects = true
@@ -566,9 +699,9 @@ object ApkUpdateInstaller {
                 }
                 val contentType = conn.contentType.orEmpty().lowercase(Locale.US)
                 if (contentType.contains("text/html")) {
-                    error("Release URL did not return a direct APK binary ($downloadUrl)")
+                    error("${ApkInstallVerifier.INCOMPLETE_DOWNLOAD_MESSAGE} (server returned HTML instead of APK)")
                 }
-                val totalBytes = conn.contentLengthLong
+                val totalBytes = if (conn.contentLengthLong > 0L) conn.contentLengthLong else expectedSizeBytes
                 var downloaded = 0L
                 val buf = ByteArray(16 * 1024)
                 conn.inputStream.use { input ->
@@ -586,14 +719,31 @@ object ApkUpdateInstaller {
                         output.flush()
                     }
                 }
-                if (!outFile.exists() || outFile.length() < 10_000L) {
-                    error("Downloaded APK file is incomplete (${outFile.length()} bytes)")
+                val actualLen = outFile.length()
+                if (!outFile.exists() || actualLen < 10_000L) {
+                    error("${ApkInstallVerifier.INCOMPLETE_DOWNLOAD_MESSAGE} (got $actualLen B)")
+                }
+                if (expectedSizeBytes > 0L && actualLen != expectedSizeBytes) {
+                    error("${ApkInstallVerifier.INCOMPLETE_DOWNLOAD_MESSAGE} (got $actualLen B, expected $expectedSizeBytes B)")
+                }
+                val zipCheck = ApkInstallVerifier.isValidZipApk(outFile)
+                if (!zipCheck.valid) {
+                    error(zipCheck.reason)
+                }
+                val normExpectedSha = ApkInstallVerifier.normalizeSha256Hex(expectedSha256)
+                if (normExpectedSha != null) {
+                    val actualSha = ApkInstallVerifier.computeFileSha256Hex(outFile)
+                    if (actualSha == null || actualSha != normExpectedSha) {
+                        error("${ApkInstallVerifier.INCOMPLETE_DOWNLOAD_MESSAGE} (SHA-256 mismatch)")
+                    }
                 }
                 onProgressPercent(100)
                 outFile
             } finally {
                 conn.disconnect()
             }
+        }.onFailure {
+            runCatching { if (outFile.exists()) outFile.delete() }
         }
     }
 
@@ -684,6 +834,8 @@ sealed interface GitHubUpdateOutcome {
         val expectedApkSha256: String?,
         val updateAvailable: Boolean,
         val checkedRepos: List<String>,
+        val assetReady: Boolean = hasDirectApkAsset && apkSizeBytes > 0L,
+        val workflowRunStatus: String? = null,
     ) : GitHubUpdateOutcome
 
     data class Error(
@@ -728,4 +880,11 @@ data class UpdateUiState(
     val lastInstallerStatusMessage: String? = null,
     val installFailureReport: FailureDiagnosticsReport? = null,
     val updateCacheSizeBytes: Long = 0L,
+    val assetReady: Boolean = true,
+    val isUpdateComingSoon: Boolean = false,
+    val comingSoonRetryCount: Int = 0,
+    val comingSoonUntilMs: Long = 0L,
+    val comingSoonRemainingSec: Long = 0L,
+    val workflowRunStatus: String? = null,
+    val certWarningMessage: String? = null,
 )

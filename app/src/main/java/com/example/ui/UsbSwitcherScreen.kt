@@ -253,6 +253,7 @@ fun UsbSwitcherScreen(
     onInstallDownloadedApk: () -> Unit,
     onOpenUnknownSourcesSettings: () -> Unit,
     onDismissFailureReport: () -> Unit,
+    onDismissExitNotice: () -> Unit = {},
     onRequestDriverStage1Probe: (String) -> Unit,
     onSetKeepRunningInBackground: (Boolean) -> Unit,
     onSetFloatingSignalBubbleEnabled: (Boolean) -> Unit = {},
@@ -742,6 +743,11 @@ fun UsbSwitcherScreen(
                                 onOpenFastComError = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
                                 onCopySummaryLogs = copySummaryWithToast,
                                 onDismissFailureReport = onDismissFailureReport,
+                                onDismissExitNotice = onDismissExitNotice,
+                                onCopyExitDetails = { notice ->
+                                    clipboard.setText(AnnotatedString(notice.formatCopyDetails()))
+                                    Toast.makeText(context, "Copied exit details", Toast.LENGTH_SHORT).show()
+                                },
                                 onOpenSpeedPage = { showSpeedPage = true },
                                 onOpenAppsPage = {
                                     onRefreshAppsTraffic()

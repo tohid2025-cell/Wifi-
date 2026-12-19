@@ -1154,5 +1154,8 @@ data class UsbSwitcherUiState(
     val dongleHistory: List<DongleHistoryEntry> = emptyList(),
     val driverAssessmentsByVidPid: Map<String, DeviceDriverAssessment> = emptyMap(),
     val latestFailureReport: FailureDiagnosticsReport? = null,
+    val lastExitNotice: ExitReasonNotice? = null,
+    val showRestartScanHint: Boolean = false,
+    val hasCachedScanResults: Boolean = false,
     val logs: List<LogEntry> = emptyList(),
 )

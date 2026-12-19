@@ -73,6 +73,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -109,11 +110,13 @@ import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.MatrixCodeBg
 import com.example.ui.theme.MatrixCodeBright
 import com.example.ui.theme.MatrixCodeTail
+import com.example.update.UpdateCooldownStateMachine
 import com.example.update.UpdateErrorKind
 import com.example.update.UpdateUiState
 import com.example.usb.BringupOverlayState
 import com.example.usb.ChipDriverSupportLevel
 import com.example.usb.DiagnosticDomain
+import com.example.usb.ExitReasonNotice
 import com.example.usb.FailureDiagnosticInput
 import com.example.usb.FailureDiagnosticsEngine
 import com.example.usb.QuickConnectStatus
@@ -529,6 +532,8 @@ fun HomeScreenContent(
     onOpenFastComError: (String) -> Unit = {},
     onCopySummaryLogs: () -> Unit = {},
     onDismissFailureReport: () -> Unit = {},
+    onDismissExitNotice: () -> Unit = {},
+    onCopyExitDetails: (ExitReasonNotice) -> Unit = {},
     onOpenSpeedPage: () -> Unit = {},
     onOpenAppsPage: () -> Unit = {},
     onOpenDiagnosticsPage: () -> Unit = {},
@@ -539,56 +544,78 @@ fun HomeScreenContent(
     modifier: Modifier = Modifier,
 ) {
     Column(
-        modifier = modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 14.dp),
+        modifier = modifier.fillMaxSize(),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
+        // Always-visible pinned connection state bar above scrollable content
+        HomePinnedConnectionBar(
+            state = state,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+        )
+
         Column(
             modifier = Modifier
-                .widthIn(max = 720.dp)
-                .fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            if (!state.isUsbHostSupported) {
-                GlassSurface(
-                    containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.72f),
-                    borderColor = MaterialTheme.colorScheme.error.copy(alpha = 0.55f),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        text = stringResource(R.string.usb_host_unsupported),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                        modifier = Modifier.padding(12.dp),
+            Column(
+                modifier = Modifier
+                    .widthIn(max = 720.dp)
+                    .fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                if (!state.isUsbHostSupported) {
+                    GlassSurface(
+                        containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.72f),
+                        borderColor = MaterialTheme.colorScheme.error.copy(alpha = 0.55f),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.usb_host_unsupported),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(12.dp),
+                        )
+                    }
+                }
+
+                // Previous abnormal exit reason card (shown after crash / ANR / LMK / stuck stage)
+                state.lastExitNotice?.let { notice ->
+                    HomeExitReasonCard(
+                        notice = notice,
+                        onDismiss = onDismissExitNotice,
+                        onCopyDetails = { onCopyExitDetails(notice) },
                     )
                 }
-            }
 
-            // 1. Top Dongle & Wi-Fi Status Hero Card (Top glass layer)
-            HomeConnectedHeroCard(
-                state = state,
-                onDisconnectAll = onQuickDisconnectAll,
-            )
-
-            // Optional active failure/update banner directly below status
-            HomeCompactUpdateCard(
-                updateState = state.updateState,
-                onPrimaryAction = onDownloadUpdate,
-                onOpenDetails = onOpenUpdateDetails,
-                onDismissUpdated = onDismissUpdatedBanner,
-                onCopySummary = onCopySummaryLogs,
-            )
-
-            state.latestFailureReport?.let { report ->
-                FailureDiagnosticsCard(
-                    report = report,
-                    onCopySummary = onCopySummaryLogs,
-                    onDismiss = onDismissFailureReport,
+                // 1. Top Dongle & Wi-Fi Status Hero Card (Top glass layer)
+                HomeConnectedHeroCard(
+                    state = state,
+                    onDisconnectAll = onQuickDisconnectAll,
                 )
-            }
+
+                // Optional active failure/update banner directly below status
+                HomeCompactUpdateCard(
+                    updateState = state.updateState,
+                    onPrimaryAction = onDownloadUpdate,
+                    onOpenDetails = onOpenUpdateDetails,
+                    onDismissUpdated = onDismissUpdatedBanner,
+                    onCopySummary = onCopySummaryLogs,
+                )
+
+                state.latestFailureReport?.let { report ->
+                    FailureDiagnosticsCard(
+                        report = report,
+                        onCopySummary = onCopySummaryLogs,
+                        onDismiss = onDismissFailureReport,
+                    )
+                }
 
             // 2. Compact Live Dongle Speed Meter (tap opens full SpeedPage)
             HomeSpeedCard(
@@ -627,6 +654,160 @@ fun HomeScreenContent(
             )
 
             Spacer(Modifier.height(6.dp))
+        }
+        }
+    }
+}
+
+@Composable
+private fun HomePinnedConnectionBar(
+    state: UsbSwitcherUiState,
+    modifier: Modifier = Modifier,
+) {
+    val sState = state.sessionSnapshot.state
+    val vState = state.vpnSnapshot.state
+    val qStatus = state.quickConnectStatus
+
+    val isConnected = sState == SessionConnectionState.CONNECTED && vState == VpnBridgeState.ACTIVE
+    val isConnecting = sState == SessionConnectionState.CONNECTING ||
+        sState == SessionConnectionState.RECONNECTING ||
+        vState == VpnBridgeState.STARTING ||
+        qStatus is QuickConnectStatus.Connecting ||
+        qStatus is QuickConnectStatus.Scanning ||
+        state.isQuickScanOrConnectRunning
+
+    val label = when {
+        isConnected -> "Connected"
+        isConnecting -> "Connecting"
+        else -> "Disconnected"
+    }
+    val stageText = when {
+        isConnected -> state.sessionSnapshot.ssid?.takeIf { it.isNotBlank() }?.let { "$it · VPN active" }
+            ?: "VPN active"
+        qStatus is QuickConnectStatus.Connecting -> qStatus.detail
+        qStatus is QuickConnectStatus.Scanning -> qStatus.detail
+        vState == VpnBridgeState.STARTING -> "Starting VPN tunnel..."
+        sState == SessionConnectionState.CONNECTING || sState == SessionConnectionState.RECONNECTING ->
+            state.sessionSnapshot.statusText.ifBlank { "Connecting to Wi-Fi..." }
+        state.showRestartScanHint -> "App restarted, tap Scan Wi-Fi"
+        state.targetWifiDevice != null -> "Dongle ready · tap a network"
+        else -> "Plug in MT7601U dongle"
+    }
+    val dotColor = when {
+        isConnected -> MaterialTheme.colorScheme.tertiary
+        isConnecting -> MaterialTheme.colorScheme.primary
+        else -> MaterialTheme.colorScheme.error.copy(alpha = 0.85f)
+    }
+
+    Box(
+        modifier = modifier.fillMaxWidth(),
+        contentAlignment = Alignment.Center,
+    ) {
+        GlassSurface(
+            modifier = Modifier
+                .widthIn(max = 720.dp)
+                .fillMaxWidth()
+                .testTag("home_pinned_connection_bar"),
+            shape = RoundedCornerShape(12.dp),
+            containerColor = dotColor.copy(alpha = 0.14f),
+            borderColor = dotColor.copy(alpha = 0.48f),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(9.dp)
+                        .clip(CircleShape)
+                        .background(dotColor),
+                )
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = dotColor,
+                    maxLines = 1,
+                )
+                Text(
+                    text = "·",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    text = stageText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HomeExitReasonCard(
+    notice: ExitReasonNotice,
+    onDismiss: () -> Unit,
+    onCopyDetails: () -> Unit,
+) {
+    GlassCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("home_exit_reason_card"),
+        shape = RoundedCornerShape(14.dp),
+        accentBorderColor = MaterialTheme.colorScheme.error,
+        accentBorderAlpha = 0.55f,
+        containerColor = Color(0xFF28121B).copy(alpha = 0.68f),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.ErrorOutline,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = notice.formatBannerText(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton(
+                    onClick = onCopyDetails,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("home_exit_copy_button"),
+                ) {
+                    Text("Copy details", style = MaterialTheme.typography.labelSmall)
+                }
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("home_exit_dismiss_button"),
+                ) {
+                    Text("Dismiss", style = MaterialTheme.typography.labelSmall)
+                }
+            }
         }
     }
 }
@@ -942,14 +1123,18 @@ private fun HomeCompactUpdateCard(
                     modifier = Modifier.size(18.dp),
                 )
                 Column(modifier = Modifier.weight(1f)) {
+                    val isComingSoon = updateState.updateAvailable &&
+                        (updateState.isUpdateComingSoon || !updateState.assetReady)
                     val versionLabel = updateState.cleanVersionLabel?.let { "v$it" }
                         ?: updateState.releaseTag
                         ?: "Latest"
+                    val countdownText = UpdateCooldownStateMachine.formatCountdown(updateState.comingSoonRemainingSec)
                     Text(
                         text = when {
                             showUpdatedSuccess -> "Updated to ${updateState.updatedToVersionLabel}"
                             updateState.isDownloadingApk -> "Downloading $versionLabel (${updateState.downloadProgressPercent}%)"
                             updateState.isInstallingApk -> "Installing $versionLabel..."
+                            isComingSoon -> "Update coming soon"
                             updateState.updateAvailable -> "Update available $versionLabel"
                             hasActiveInstallOrManualError -> "Update problem"
                             else -> "App Update"
@@ -963,6 +1148,11 @@ private fun HomeCompactUpdateCard(
                     val subtitle = when {
                         hasActiveInstallOrManualError -> PlainErrorFormatter.toPlainMessage(updateState.statusMessage)
                         showUpdatedSuccess -> "Signed updates from ${updateState.sourceRepo ?: "tohid2025-cell/Wifi-"}"
+                        isComingSoon -> {
+                            val wf = updateState.workflowRunStatus?.let { " · build: $it" }.orEmpty()
+                            "Rechecking in $countdownText$wf"
+                        }
+                        !updateState.certWarningMessage.isNullOrBlank() -> updateState.certWarningMessage
                         else -> listOfNotNull(
                             updateState.sourceRepo ?: "tohid2025-cell/Wifi-",
                             updateState.parsedVersionCode?.let { "code $it" },
@@ -996,6 +1186,8 @@ private fun HomeCompactUpdateCard(
                         )
                     }
                 } else {
+                    val isComingSoonBtn = updateState.updateAvailable &&
+                        (updateState.isUpdateComingSoon || !updateState.assetReady)
                     if (updateState.updateAvailable || hasActiveInstallOrManualError) {
                         OutlinedButton(
                             onClick = onOpenDetails,
@@ -1011,7 +1203,7 @@ private fun HomeCompactUpdateCard(
                     if (updateState.updateAvailable) {
                         Button(
                             onClick = onPrimaryAction,
-                            enabled = !updateState.isDownloadingApk && !updateState.isInstallingApk,
+                            enabled = !updateState.isDownloadingApk && !updateState.isInstallingApk && !isComingSoonBtn,
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
                                 .testTag("banner_download_update_button"),
@@ -1040,6 +1232,7 @@ private fun HomeCompactUpdateCard(
                                 text = when {
                                     updateState.isDownloadingApk -> "${updateState.downloadProgressPercent}%"
                                     updateState.isInstallingApk -> "Installing"
+                                    isComingSoonBtn -> UpdateCooldownStateMachine.formatCountdown(updateState.comingSoonRemainingSec)
                                     updateState.needsUnknownSourcesPermission -> stringResource(R.string.action_allow_unknown_apps)
                                     updateState.downloadedApkPath != null -> stringResource(R.string.action_install_apk)
                                     updateState.hasDirectApkAsset -> stringResource(R.string.action_download_install_update)
