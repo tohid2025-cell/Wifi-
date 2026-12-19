@@ -459,6 +459,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         // Move blocking disk/Keystore/PackageManager work off the main thread
         viewModelScope.launch(Dispatchers.IO) {
             val initStart = System.currentTimeMillis()
+            loadCachedFirmwareOnStartup()
             val remember = PassphraseKeystore.isRememberEnabled(appContext)
             val vault = if (remember) PassphraseKeystore.loadSavedVault(appContext) else PassphraseKeystore.SavedWifiVault()
             val savedSsids = vault.credentialsBySsid.keys
@@ -500,7 +501,6 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 )
             }
             appendLog(LogLevel.INFO, "Background startup init finished (${elapsedMs}ms)", "cachedNetworks=${cachedScan.networks.size}")
-            loadCachedFirmwareOnStartup()
         }
 
         refreshDevices(silent = false)

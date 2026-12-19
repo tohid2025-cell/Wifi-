@@ -72,6 +72,15 @@ class ExampleRobolectricTest {
         val firstLog = viewModel.uiState.value.logs.firstOrNull()
         assertTrue("First log entry must exist and include v1.45", firstLog != null && firstLog.title.contains("v1.45"))
         assertEquals(11, viewModel.uiState.value.startupInitState.steps.size)
+        // Bundled firmware loads asynchronously on Dispatchers.IO since v1.45 to keep startup off the main thread.
+        val waitDeadlineMs = System.currentTimeMillis() + 5_000L
+        while (
+            (!viewModel.uiState.value.firmwareState.isBundled ||
+                viewModel.uiState.value.firmwareState.bundledLicenseText.isBlank()) &&
+            System.currentTimeMillis() < waitDeadlineMs
+        ) {
+            Thread.sleep(25L)
+        }
         assertTrue(viewModel.uiState.value.firmwareState.isBundled)
         assertTrue(viewModel.uiState.value.firmwareState.bundledLicenseText.isNotBlank())
         assertFalse(viewModel.uiState.value.updateState.showUpdateDialog)
