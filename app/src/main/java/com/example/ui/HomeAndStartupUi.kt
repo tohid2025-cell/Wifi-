@@ -1081,6 +1081,7 @@ private fun HomeCompactUpdateCard(
     val shouldShow = updateState.updateAvailable ||
         updateState.isDownloadingApk ||
         updateState.isInstallingApk ||
+        updateState.isRateLimited ||
         hasActiveInstallOrManualError ||
         showUpdatedSuccess
     if (!shouldShow) return
@@ -1112,11 +1113,13 @@ private fun HomeCompactUpdateCard(
 
     val accentColor = when {
         hasActiveInstallOrManualError -> MaterialTheme.colorScheme.error
+        updateState.isRateLimited && !updateState.updateAvailable -> Color(0xFFFFC107)
         updateState.updateAvailable || showUpdatedSuccess -> MaterialTheme.colorScheme.tertiary
         else -> MaterialTheme.colorScheme.primary
     }
     val containerColor = when {
         hasActiveInstallOrManualError -> Color(0xFF28121B).copy(alpha = 0.72f)
+        updateState.isRateLimited && !updateState.updateAvailable -> Color(0xFF262010).copy(alpha = 0.72f)
         updateState.updateAvailable || showUpdatedSuccess -> MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.50f)
         else -> GlassCardFill.copy(alpha = 0.70f)
     }
@@ -1163,6 +1166,7 @@ private fun HomeCompactUpdateCard(
                             updateState.isInstallingApk -> "Installing $versionLabel..."
                             isComingSoon -> "Update coming soon"
                             updateState.updateAvailable -> "Update available $versionLabel"
+                            updateState.isRateLimited -> "Update check paused"
                             hasActiveInstallOrManualError -> "Update problem"
                             else -> "App Update"
                         },
@@ -1174,6 +1178,10 @@ private fun HomeCompactUpdateCard(
                     )
                     val subtitle = when {
                         hasActiveInstallOrManualError -> PlainErrorFormatter.toPlainMessage(updateState.statusMessage)
+                        updateState.isRateLimited -> {
+                            val mins = com.example.update.GitHubRepoConfig.formatRateLimitRemainingMinutes(updateState.rateLimitResetUntilMs)
+                            if (mins > 0L) "Too many checks. Will check again in $mins min" else updateState.statusMessage.orEmpty()
+                        }
                         showUpdatedSuccess -> "Signed updates from ${updateState.sourceRepo ?: "tohid2025-cell/Wifi-"}"
                         isComingSoon -> {
                             val wf = updateState.workflowRunStatus?.let { " · build: $it" }.orEmpty()
@@ -1188,10 +1196,10 @@ private fun HomeCompactUpdateCard(
                     Text(
                         text = subtitle,
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (hasActiveInstallOrManualError) {
-                            MaterialTheme.colorScheme.error
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
+                        color = when {
+                            hasActiveInstallOrManualError -> MaterialTheme.colorScheme.error
+                            updateState.isRateLimited -> Color(0xFFFFC107)
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
                         },
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,

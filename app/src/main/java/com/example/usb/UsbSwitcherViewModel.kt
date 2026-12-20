@@ -149,10 +149,41 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             firmwareState = FirmwareUiState(
                 downloadUrl = Mt7601uFirmwareStorage.getSavedUrl(appContext),
             ),
-            updateState = UpdateUiState(
-                autoCheckEnabled = GitHubRepoConfig.isAutoCheckEnabled(appContext),
-                updatedToVersionLabel = GitHubRepoConfig.detectUpdatedVersionBanner(appContext),
-            ),
+            updateState = run {
+                val cached = GitHubRepoConfig.loadCachedSnapshot(appContext)?.toSuccessOutcome(
+                    installedVersionCode = BuildConfig.VERSION_CODE,
+                    installedVersionName = BuildConfig.VERSION_NAME,
+                    fromCache = true,
+                )
+                val rlUntil = GitHubRepoConfig.getRateLimitResetUntilMs(appContext)
+                val now = System.currentTimeMillis()
+                val rlActive = rlUntil > now
+                val rlMins = if (rlActive) GitHubRepoConfig.formatRateLimitRemainingMinutes(rlUntil, now) else 0L
+                UpdateUiState(
+                    autoCheckEnabled = GitHubRepoConfig.isAutoCheckEnabled(appContext),
+                    updatedToVersionLabel = GitHubRepoConfig.detectUpdatedVersionBanner(appContext),
+                    updateAvailable = cached?.updateAvailable ?: false,
+                    sourceRepo = cached?.repoFullName,
+                    remoteIdentifier = cached?.remoteIdentifier,
+                    releaseTag = cached?.releaseTag,
+                    cleanVersionLabel = cached?.cleanVersionLabel,
+                    parsedVersionCode = cached?.parsedVersionCode,
+                    commitShaShort = cached?.releaseTag,
+                    commitMessage = cached?.releaseNotes,
+                    publishedAt = cached?.publishedAt,
+                    downloadUrl = cached?.downloadUrl ?: GitHubRepoConfig.RELEASES_URL,
+                    hasDirectApkAsset = cached?.hasDirectApkAsset ?: false,
+                    apkSizeBytes = cached?.apkSizeBytes ?: 0L,
+                    expectedApkSha256 = cached?.expectedApkSha256,
+                    assetReady = cached?.assetReady ?: true,
+                    updateSourceLabel = cached?.sourceLabel,
+                    lastCheckedAtMs = cached?.checkedAtMs ?: 0L,
+                    isRateLimited = rlActive,
+                    rateLimitResetUntilMs = if (rlActive) rlUntil else 0L,
+                    rateLimitRemainingMin = rlMins,
+                    statusMessage = if (rlActive) GitHubRepoConfig.formatRateLimitMessage(rlUntil, now) else null,
+                )
+            },
             lastExitNotice = AppExitTracker.lastExitNotice,
             showRestartScanHint = AppExitTracker.didRestartAfterAbnormalExit,
         ),
@@ -6007,6 +6038,25 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
     fun checkForAppUpdates(manual: Boolean = true) {
         if (_uiState.value.updateState.isChecking || _uiState.value.updateState.isDownloadingApk) return
+        val nowMs = System.currentTimeMillis()
+        val persistedRlUntil = GitHubRepoConfig.getRateLimitResetUntilMs(appContext)
+        if (!manual && persistedRlUntil > nowMs) {
+            val mins = GitHubRepoConfig.formatRateLimitRemainingMinutes(persistedRlUntil, nowMs)
+            _uiState.update { cur ->
+                cur.copy(
+                    updateState = cur.updateState.copy(
+                        isChecking = false,
+                        isRateLimited = true,
+                        rateLimitResetUntilMs = persistedRlUntil,
+                        rateLimitRemainingMin = mins,
+                        errorKind = UpdateErrorKind.NONE,
+                        statusMessage = GitHubRepoConfig.formatRateLimitMessage(persistedRlUntil, nowMs),
+                    ),
+                )
+            }
+            return
+        }
+
         _uiState.update {
             it.copy(
                 updateState = it.updateState.copy(
@@ -6020,16 +6070,20 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     lastInstallerStatusCode = null,
                     lastInstallerStatusMessage = null,
                     installFailureReport = null,
-                    statusMessage = "Checking ${GitHubRepoConfig.PRIMARY_REPO} releases...",
+                    statusMessage = if (it.updateState.isRateLimited && persistedRlUntil > nowMs) {
+                        GitHubRepoConfig.formatRateLimitMessage(persistedRlUntil, nowMs)
+                    } else {
+                        "Checking ${GitHubRepoConfig.PRIMARY_REPO} releases..."
+                    },
                 ),
             )
         }
 
         viewModelScope.launch {
-            when (val outcome = GitHubRepoConfig.checkLatestUpdate(appContext)) {
+            when (val outcome = GitHubRepoConfig.checkLatestUpdate(appContext, manual = manual)) {
                 is GitHubUpdateOutcome.Success -> {
                     val label = "v${outcome.cleanVersionLabel}"
-                    if (manual || outcome.updateAvailable) {
+                    if (!outcome.fromCache && (manual || outcome.updateAvailable)) {
                         appendLog(
                             if (outcome.updateAvailable) LogLevel.SUCCESS else LogLevel.INFO,
                             if (outcome.updateAvailable) {
@@ -6054,7 +6108,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     } else {
                         UpdateCooldownStateMachine.onAssetReady()
                     }
-                    if (outcome.updateAvailable && !assetReadyNow) {
+                    if (!outcome.fromCache && outcome.updateAvailable && !assetReadyNow) {
                         val wfPart = outcome.workflowRunStatus?.let { " (build: $it)" }.orEmpty()
                         appendLog(
                             LogLevel.INFO,
@@ -6097,6 +6151,11 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                                 errorKind = UpdateErrorKind.NONE,
                                 lastHttpStatusCode = null,
                                 rateLimitRemaining = null,
+                                isRateLimited = false,
+                                rateLimitResetUntilMs = 0L,
+                                rateLimitRemainingMin = 0L,
+                                updateSourceLabel = outcome.sourceLabel,
+                                lastCheckedAtMs = outcome.checkedAtMs,
                                 lastErrorWasManual = false,
                                 isNoticeDismissed = false,
                                 preInstallVerification = null,
@@ -6109,6 +6168,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                                         "Update coming soon ($label is still uploading$wfPart)"
                                     }
                                     outcome.updateAvailable -> "Update available $label (${outcome.repoFullName})"
+                                    outcome.fromCache -> "Up to date (v${BuildConfig.VERSION_NAME} · latest $label, cached)"
                                     else -> "Up to date (v${BuildConfig.VERSION_NAME} · latest $label)"
                                 },
                             ),
@@ -6122,17 +6182,61 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     }
                 }
 
+                is GitHubUpdateOutcome.RateLimited -> {
+                    // Log rate-limit warning strictly ONCE per reset window.
+                    if (outcome.shouldLogWarning) {
+                        appendLog(
+                            LogLevel.WARN,
+                            "Update check paused: ${outcome.message}",
+                            "HTTP ${outcome.httpStatusCode ?: 429} · paused until reset window",
+                        )
+                    }
+                    updateCooldownJob?.cancel()
+                    updateCooldownJob = null
+                    val last = outcome.lastKnownResult
+                    _uiState.update { cur ->
+                        val prev = cur.updateState
+                        cur.copy(
+                            updateState = prev.copy(
+                                isChecking = false,
+                                // Keep the last known result visible!
+                                updateAvailable = last?.updateAvailable ?: prev.updateAvailable,
+                                sourceRepo = last?.repoFullName ?: prev.sourceRepo,
+                                remoteIdentifier = last?.remoteIdentifier ?: prev.remoteIdentifier,
+                                releaseTag = last?.releaseTag ?: prev.releaseTag,
+                                cleanVersionLabel = last?.cleanVersionLabel ?: prev.cleanVersionLabel,
+                                parsedVersionCode = last?.parsedVersionCode ?: prev.parsedVersionCode,
+                                downloadUrl = last?.downloadUrl ?: prev.downloadUrl,
+                                hasDirectApkAsset = last?.hasDirectApkAsset ?: prev.hasDirectApkAsset,
+                                apkSizeBytes = last?.apkSizeBytes ?: prev.apkSizeBytes,
+                                expectedApkSha256 = last?.expectedApkSha256 ?: prev.expectedApkSha256,
+                                assetReady = last?.assetReady ?: prev.assetReady,
+                                // Calm cooldown state instead of a red error
+                                errorKind = UpdateErrorKind.NONE,
+                                isRateLimited = true,
+                                rateLimitResetUntilMs = outcome.resetUntilMs,
+                                rateLimitRemainingMin = outcome.remainingMinutes,
+                                lastHttpStatusCode = outcome.httpStatusCode,
+                                rateLimitRemaining = outcome.rateLimitRemaining,
+                                lastErrorWasManual = false,
+                                isNoticeDismissed = false,
+                                installFailureReport = null,
+                                statusMessage = outcome.message,
+                            ),
+                        )
+                    }
+                }
+
                 is GitHubUpdateOutcome.Error -> {
                     if (manual) {
                         appendLog(LogLevel.WARN, "GitHub update check failed", outcome.message)
                     }
                     // Keep background startup check errors off Home (silent), only show full panel on manual check or install failure
-                    _uiState.update {
-                        it.copy(
-                            updateState = it.updateState.copy(
+                    _uiState.update { cur ->
+                        cur.copy(
+                            updateState = cur.updateState.copy(
                                 isChecking = false,
-                                updateAvailable = false,
-                                assetReady = false,
+                                isRateLimited = false,
                                 errorKind = outcome.errorKind,
                                 lastHttpStatusCode = outcome.httpStatusCode,
                                 rateLimitRemaining = outcome.rateLimitRemaining,

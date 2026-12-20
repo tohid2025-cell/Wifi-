@@ -76,6 +76,8 @@ object DomainFilter {
     @Volatile
     private var blocklistDomains: HashSet<String> = HashSet()
 
+    private val blocklistGeneration = AtomicLong(0L)
+
     @Volatile
     private var userAllowDomains: LinkedHashSet<String> = LinkedHashSet()
 
@@ -132,6 +134,8 @@ object DomainFilter {
         publishSnapshot()
     }
 
+    fun getBlocklistGeneration(): Long = blocklistGeneration.get()
+
     fun replaceBlocklistDomains(domains: Collection<String>, maxSize: Int = MAX_BLOCKLIST_DOMAINS): Int {
         val capped = HashSet<String>(minOf(domains.size, maxSize).coerceAtLeast(16))
         for (raw in domains) {
@@ -141,9 +145,39 @@ object DomainFilter {
         }
         synchronized(lock) {
             blocklistDomains = capped
+            blocklistGeneration.incrementAndGet()
         }
         publishSnapshot()
         return capped.size
+    }
+
+    /**
+     * Atomically replaces the blocklist only if no newer [replaceBlocklistDomains] or
+     * [resetForTesting] call happened since [expectedGeneration] was read.
+     * Prevents stale background disk loads from clobbering newer in-memory lists.
+     */
+    fun replaceBlocklistDomainsIfUnchanged(
+        domains: Collection<String>,
+        expectedGeneration: Long,
+        maxSize: Int = MAX_BLOCKLIST_DOMAINS,
+    ): Boolean {
+        val capped = HashSet<String>(minOf(domains.size, maxSize).coerceAtLeast(16))
+        for (raw in domains) {
+            if (capped.size >= maxSize) break
+            val norm = normalizeDomain(raw) ?: continue
+            capped.add(norm)
+        }
+        val replaced = synchronized(lock) {
+            if (blocklistGeneration.get() != expectedGeneration) {
+                false
+            } else {
+                blocklistDomains = capped
+                blocklistGeneration.incrementAndGet()
+                true
+            }
+        }
+        if (replaced) publishSnapshot()
+        return replaced
     }
 
     fun addAllowDomain(rawDomain: String, context: Context? = prefsContext): Boolean {
@@ -273,6 +307,7 @@ object DomainFilter {
         synchronized(lock) {
             enabled = false
             blocklistDomains = HashSet()
+            blocklistGeneration.incrementAndGet()
             userAllowDomains = LinkedHashSet()
             userBlockDomains = LinkedHashSet()
             currentDayStamp = todayStamp()

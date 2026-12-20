@@ -65,9 +65,14 @@ class GitHubUpdateCheckerTest {
             fetcher = fetcher,
         )
         assertEquals(
-            listOf("https://api.github.com/repos/tohid2025-cell/Wifi-/releases/latest"),
+            listOf(
+                GitHubRepoConfig.UPDATE_JSON_URL,
+                GitHubRepoConfig.LATEST_RELEASE_REDIRECT_URL,
+                "https://api.github.com/repos/tohid2025-cell/Wifi-/releases/latest",
+            ),
             requestedUrls,
         )
+        assertTrue(requestedUrls.all { it.contains("tohid2025-cell/Wifi-") })
         assertFalse(requestedUrls.any { it.contains("Wifi-2.0") })
 
         assertTrue(outcomeNewer is GitHubUpdateOutcome.Success)
@@ -288,10 +293,12 @@ class GitHubUpdateCheckerTest {
                 )
             },
         )
-        assertTrue(rateLimitedOutcome is GitHubUpdateOutcome.Error)
-        rateLimitedOutcome as GitHubUpdateOutcome.Error
-        assertEquals(UpdateErrorKind.RATE_LIMITED, rateLimitedOutcome.errorKind)
+        assertTrue(rateLimitedOutcome is GitHubUpdateOutcome.RateLimited)
+        rateLimitedOutcome as GitHubUpdateOutcome.RateLimited
         assertEquals(403, rateLimitedOutcome.httpStatusCode)
+        assertEquals(0, rateLimitedOutcome.rateLimitRemaining)
+        assertTrue(rateLimitedOutcome.remainingMinutes >= 1L)
+        assertTrue(rateLimitedOutcome.message.startsWith("Too many checks. Will check again in "))
 
         val offlineOutcome = GitHubRepoConfig.checkLatestUpdateSync(
             installedVersionCode = 43,

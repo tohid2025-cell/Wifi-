@@ -43,10 +43,96 @@ data class GitHubHttpResponse(
     val rateLimitResetEpochSec: Long? = null,
     val errorDetail: String? = null,
     val isOfflineOrNetworkError: Boolean = false,
+    val etag: String? = null,
+    val retryAfterSec: Long? = null,
+    val locationHeader: String? = null,
 )
 
 fun interface GitHubApiFetcher {
     fun get(url: String): GitHubHttpResponse
+
+    fun getWithHeaders(
+        url: String,
+        ifNoneMatch: String? = null,
+        headOnly: Boolean = false,
+    ): GitHubHttpResponse = get(url)
+}
+
+data class RateLimitInfo(
+    val httpStatusCode: Int,
+    val remaining: Int?,
+    val resetUntilMs: Long,
+    val detail: String,
+)
+
+data class CachedUpdateSnapshot(
+    val repoFullName: String,
+    val remoteIdentifier: String,
+    val releaseTag: String,
+    val cleanVersionLabel: String,
+    val parsedVersionCode: Int?,
+    val releaseTitle: String?,
+    val releaseNotes: String?,
+    val publishedAt: String?,
+    val downloadUrl: String,
+    val hasDirectApkAsset: Boolean,
+    val apkSizeBytes: Long,
+    val expectedApkSha256: String?,
+    val assetReady: Boolean,
+    val workflowRunStatus: String? = null,
+    val checkedAtMs: Long,
+    val etag: String? = null,
+    val sourceLabel: String = "cache",
+) {
+    fun toSuccessOutcome(
+        installedVersionCode: Int,
+        installedVersionName: String,
+        fromCache: Boolean,
+        sourceOverride: String? = null,
+    ): GitHubUpdateOutcome.Success {
+        val candidate = RemoteReleaseCandidate(
+            repoFullName = repoFullName,
+            tagName = releaseTag,
+            releaseName = releaseTitle,
+            releaseNotes = releaseNotes,
+            publishedAt = publishedAt,
+            parsedVersionCode = parsedVersionCode,
+            semverParts = UpdateVersionComparator.parseSemverParts(releaseTag),
+            apkDownloadUrl = downloadUrl.takeIf { hasDirectApkAsset },
+            htmlUrl = GitHubRepoConfig.RELEASES_URL,
+            apkAssetName = null,
+            apkSizeBytes = apkSizeBytes,
+            expectedApkSha256 = expectedApkSha256,
+            assetReady = assetReady,
+        )
+        val updateAvailable = UpdateVersionComparator.isNewerThanInstalled(
+            candidate = candidate,
+            installedVersionCode = installedVersionCode,
+            installedVersionName = installedVersionName,
+        )
+        return GitHubUpdateOutcome.Success(
+            repoFullName = repoFullName,
+            remoteIdentifier = remoteIdentifier,
+            releaseTag = releaseTag,
+            cleanVersionLabel = cleanVersionLabel,
+            parsedVersionCode = parsedVersionCode,
+            releaseTitle = releaseTitle,
+            releaseNotes = releaseNotes,
+            publishedAt = publishedAt,
+            downloadUrl = downloadUrl,
+            hasDirectApkAsset = hasDirectApkAsset,
+            apkSizeBytes = apkSizeBytes,
+            expectedApkSha256 = expectedApkSha256,
+            updateAvailable = updateAvailable,
+            checkedRepos = GitHubRepoConfig.TRACKED_REPOS,
+            assetReady = assetReady,
+            workflowRunStatus = workflowRunStatus,
+            fromCache = fromCache,
+            checkedAtMs = checkedAtMs,
+            etag = etag,
+            sourceLabel = sourceOverride ?: sourceLabel,
+        )
+    }
 }
 
 data class RemoteReleaseCandidate(
@@ -233,11 +319,37 @@ object GitHubRepoConfig {
 
     const val REPO_URL = "https://github.com/$OWNER/$REPO"
     const val RELEASES_URL = "https://github.com/$OWNER/$REPO/releases"
+    const val UPDATE_JSON_URL = "https://raw.githubusercontent.com/$OWNER/$REPO/main/update.json"
+    const val LATEST_RELEASE_REDIRECT_URL = "https://github.com/$OWNER/$REPO/releases/latest"
+
+    const val AUTO_CHECK_CACHE_MS = 30L * 60_000L // 30 minutes
+    const val MANUAL_CHECK_MIN_INTERVAL_MS = 2L * 60_000L // 2 minutes
+    const val DEFAULT_RATE_LIMIT_COOLDOWN_MS = 45L * 60_000L // 45 minutes fallback
+
     private const val PREFS_NAME = "usb_switcher_update_prefs"
     private const val KEY_AUTO_CHECK = "auto_check_updates"
     private const val KEY_LAST_SEEN_VERSION_CODE = "last_seen_version_code"
     private const val KEY_PENDING_UPDATE_VERSION_CODE = "pending_update_version_code"
     private const val KEY_UPDATED_BANNER_VERSION = "updated_banner_version"
+    private const val KEY_CACHE_REPO = "cache_repo"
+    private const val KEY_CACHE_REMOTE_ID = "cache_remote_id"
+    private const val KEY_CACHE_TAG = "cache_tag"
+    private const val KEY_CACHE_LABEL = "cache_label"
+    private const val KEY_CACHE_CODE = "cache_code"
+    private const val KEY_CACHE_TITLE = "cache_title"
+    private const val KEY_CACHE_NOTES = "cache_notes"
+    private const val KEY_CACHE_PUBLISHED_AT = "cache_published_at"
+    private const val KEY_CACHE_DOWNLOAD_URL = "cache_download_url"
+    private const val KEY_CACHE_HAS_DIRECT_APK = "cache_has_direct_apk"
+    private const val KEY_CACHE_APK_SIZE = "cache_apk_size"
+    private const val KEY_CACHE_APK_SHA256 = "cache_apk_sha256"
+    private const val KEY_CACHE_ASSET_READY = "cache_asset_ready"
+    private const val KEY_CACHE_WORKFLOW_STATUS = "cache_workflow_status"
+    private const val KEY_CACHE_CHECKED_AT_MS = "cache_checked_at_ms"
+    private const val KEY_CACHE_ETAG = "cache_etag"
+    private const val KEY_CACHE_SOURCE = "cache_source"
+    private const val KEY_RATE_LIMIT_RESET_UNTIL_MS = "rate_limit_reset_until_ms"
+    private const val KEY_RATE_LIMIT_LOGGED_RESET_MS = "rate_limit_logged_reset_ms"
     private const val TIMEOUT_MS = 7000
 
     fun isAutoCheckEnabled(context: Context): Boolean =
@@ -310,36 +422,258 @@ object GitHubRepoConfig {
         return banner
     }
 
+    fun loadCachedSnapshot(context: Context): CachedUpdateSnapshot? {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val tag = prefs.getString(KEY_CACHE_TAG, null)?.takeIf { it.isNotBlank() } ?: return null
+        val checkedAt = prefs.getLong(KEY_CACHE_CHECKED_AT_MS, 0L)
+        if (checkedAt <= 0L) return null
+        val codeRaw = prefs.getInt(KEY_CACHE_CODE, -1)
+        return CachedUpdateSnapshot(
+            repoFullName = prefs.getString(KEY_CACHE_REPO, PRIMARY_REPO) ?: PRIMARY_REPO,
+            remoteIdentifier = prefs.getString(KEY_CACHE_REMOTE_ID, "$PRIMARY_REPO:$tag") ?: "$PRIMARY_REPO:$tag",
+            releaseTag = tag,
+            cleanVersionLabel = prefs.getString(KEY_CACHE_LABEL, tag.removePrefix("v").removePrefix("V"))
+                ?: tag.removePrefix("v").removePrefix("V"),
+            parsedVersionCode = codeRaw.takeIf { it > 0 },
+            releaseTitle = prefs.getString(KEY_CACHE_TITLE, null),
+            releaseNotes = prefs.getString(KEY_CACHE_NOTES, null),
+            publishedAt = prefs.getString(KEY_CACHE_PUBLISHED_AT, null),
+            downloadUrl = prefs.getString(KEY_CACHE_DOWNLOAD_URL, RELEASES_URL) ?: RELEASES_URL,
+            hasDirectApkAsset = prefs.getBoolean(KEY_CACHE_HAS_DIRECT_APK, false),
+            apkSizeBytes = prefs.getLong(KEY_CACHE_APK_SIZE, 0L),
+            expectedApkSha256 = prefs.getString(KEY_CACHE_APK_SHA256, null),
+            assetReady = prefs.getBoolean(KEY_CACHE_ASSET_READY, false),
+            workflowRunStatus = prefs.getString(KEY_CACHE_WORKFLOW_STATUS, null),
+            checkedAtMs = checkedAt,
+            etag = prefs.getString(KEY_CACHE_ETAG, null),
+            sourceLabel = prefs.getString(KEY_CACHE_SOURCE, "cache") ?: "cache",
+        )
+    }
+
+    fun saveCachedSnapshot(context: Context, outcome: GitHubUpdateOutcome.Success) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_CACHE_REPO, outcome.repoFullName)
+            .putString(KEY_CACHE_REMOTE_ID, outcome.remoteIdentifier)
+            .putString(KEY_CACHE_TAG, outcome.releaseTag)
+            .putString(KEY_CACHE_LABEL, outcome.cleanVersionLabel)
+            .putInt(KEY_CACHE_CODE, outcome.parsedVersionCode ?: -1)
+            .putString(KEY_CACHE_TITLE, outcome.releaseTitle)
+            .putString(KEY_CACHE_NOTES, outcome.releaseNotes)
+            .putString(KEY_CACHE_PUBLISHED_AT, outcome.publishedAt)
+            .putString(KEY_CACHE_DOWNLOAD_URL, outcome.downloadUrl)
+            .putBoolean(KEY_CACHE_HAS_DIRECT_APK, outcome.hasDirectApkAsset)
+            .putLong(KEY_CACHE_APK_SIZE, outcome.apkSizeBytes)
+            .putString(KEY_CACHE_APK_SHA256, outcome.expectedApkSha256)
+            .putBoolean(KEY_CACHE_ASSET_READY, outcome.assetReady)
+            .putString(KEY_CACHE_WORKFLOW_STATUS, outcome.workflowRunStatus)
+            .putLong(KEY_CACHE_CHECKED_AT_MS, outcome.checkedAtMs)
+            .putString(KEY_CACHE_ETAG, outcome.etag)
+            .putString(KEY_CACHE_SOURCE, outcome.sourceLabel)
+            .apply()
+    }
+
+    fun getRateLimitResetUntilMs(context: Context): Long =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getLong(KEY_RATE_LIMIT_RESET_UNTIL_MS, 0L)
+
+    fun saveRateLimitResetUntilMs(context: Context, resetUntilMs: Long) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(KEY_RATE_LIMIT_RESET_UNTIL_MS, resetUntilMs)
+            .apply()
+    }
+
+    fun clearRateLimitState(context: Context) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_RATE_LIMIT_RESET_UNTIL_MS)
+            .remove(KEY_RATE_LIMIT_LOGGED_RESET_MS)
+            .apply()
+    }
+
+    /**
+     * Returns true strictly once per rate-limit reset window so logs never spam warnings.
+     */
+    fun consumeRateLimitLogOnce(context: Context, resetUntilMs: Long): Boolean {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val lastLogged = prefs.getLong(KEY_RATE_LIMIT_LOGGED_RESET_MS, 0L)
+        if (lastLogged == resetUntilMs) return false
+        prefs.edit().putLong(KEY_RATE_LIMIT_LOGGED_RESET_MS, resetUntilMs).apply()
+        return true
+    }
+
+    fun clearCacheAndCooldownForTesting(context: Context) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().clear().apply()
+    }
+
+    fun formatRateLimitRemainingMinutes(resetUntilMs: Long, nowMs: Long = System.currentTimeMillis()): Long {
+        val diffMs = (resetUntilMs - nowMs).coerceAtLeast(0L)
+        if (diffMs == 0L) return 0L
+        return ((diffMs + 59_999L) / 60_000L).coerceAtLeast(1L)
+    }
+
+    fun formatRateLimitMessage(resetUntilMs: Long, nowMs: Long = System.currentTimeMillis()): String {
+        val mins = formatRateLimitRemainingMinutes(resetUntilMs, nowMs).coerceAtLeast(1L)
+        return "Too many checks. Will check again in $mins min"
+    }
+
+    fun parseRetryAfterSeconds(headerValue: String?): Long? {
+        val raw = headerValue?.trim().orEmpty()
+        if (raw.isEmpty()) return null
+        return raw.toLongOrNull()?.takeIf { it >= 0L }
+    }
+
+    fun bodyMentionsRateLimit(text: String?): Boolean {
+        if (text.isNullOrBlank()) return false
+        val lower = text.lowercase(Locale.US)
+        return lower.contains("rate limit") ||
+            lower.contains("too many requests") ||
+            lower.contains("secondary rate")
+    }
+
+    fun detectRateLimit(resp: GitHubHttpResponse, nowMs: Long = System.currentTimeMillis()): RateLimitInfo? {
+        val bodyHit = bodyMentionsRateLimit(resp.body) || bodyMentionsRateLimit(resp.errorDetail)
+        val isRateLimited = resp.code == 429 ||
+            resp.code == 403 && (resp.rateLimitRemaining == 0 || resp.retryAfterSec != null || bodyHit || resp.rateLimitResetEpochSec != null || resp.rateLimitRemaining == null) ||
+            resp.rateLimitRemaining == 0 ||
+            (resp.code in 200..299 && bodyHit)
+        if (!isRateLimited) return null
+
+        val resetUntilMs = when {
+            resp.retryAfterSec != null && resp.retryAfterSec > 0L ->
+                nowMs + resp.retryAfterSec * 1000L
+            resp.rateLimitResetEpochSec != null && resp.rateLimitResetEpochSec * 1000L > nowMs ->
+                resp.rateLimitResetEpochSec * 1000L
+            else -> nowMs + DEFAULT_RATE_LIMIT_COOLDOWN_MS
+        }
+        val detail = (resp.errorDetail ?: resp.body ?: "GitHub API rate limit reached (HTTP ${resp.code})")
+            .lineSequence()
+            .firstOrNull()
+            ?.take(160)
+            .orEmpty()
+        return RateLimitInfo(
+            httpStatusCode = resp.code,
+            remaining = resp.rateLimitRemaining ?: 0,
+            resetUntilMs = resetUntilMs,
+            detail = detail,
+        )
+    }
+
     suspend fun checkLatestUpdate(
         context: Context,
         installedVersionCode: Int = BuildConfig.VERSION_CODE,
         installedVersionName: String = BuildConfig.VERSION_NAME,
+        manual: Boolean = true,
         fetcher: GitHubApiFetcher = defaultFetcher,
     ): GitHubUpdateOutcome = withContext(Dispatchers.IO) {
-        checkLatestUpdateSync(
+        val cached = loadCachedSnapshot(context)
+        val rateLimitResetUntilMs = getRateLimitResetUntilMs(context)
+        val nowMs = System.currentTimeMillis()
+        val outcome = checkLatestUpdateSync(
             installedVersionCode = installedVersionCode,
             installedVersionName = installedVersionName,
+            manual = manual,
+            nowMs = nowMs,
+            cachedSnapshot = cached,
+            rateLimitResetUntilMs = rateLimitResetUntilMs,
             fetcher = fetcher,
         )
+        when (outcome) {
+            is GitHubUpdateOutcome.Success -> {
+                if (!outcome.fromCache) {
+                    saveCachedSnapshot(context, outcome)
+                    clearRateLimitState(context)
+                }
+                outcome
+            }
+            is GitHubUpdateOutcome.RateLimited -> {
+                saveRateLimitResetUntilMs(context, outcome.resetUntilMs)
+                val shouldLog = consumeRateLimitLogOnce(context, outcome.resetUntilMs)
+                outcome.copy(shouldLogWarning = shouldLog)
+            }
+            is GitHubUpdateOutcome.Error -> outcome
+        }
     }
 
     internal fun checkLatestUpdateSync(
         installedVersionCode: Int = BuildConfig.VERSION_CODE,
         installedVersionName: String = BuildConfig.VERSION_NAME,
+        manual: Boolean = false,
+        nowMs: Long = System.currentTimeMillis(),
+        cachedSnapshot: CachedUpdateSnapshot? = null,
+        rateLimitResetUntilMs: Long = 0L,
         fetcher: GitHubApiFetcher = defaultFetcher,
     ): GitHubUpdateOutcome {
+        val cachedSuccess = cachedSnapshot?.toSuccessOutcome(
+            installedVersionCode = installedVersionCode,
+            installedVersionName = installedVersionName,
+            fromCache = true,
+        )
+
+        // 1. Respect active rate-limit cooldown: stop ALL checks until reset time.
+        if (rateLimitResetUntilMs > nowMs) {
+            return GitHubUpdateOutcome.RateLimited(
+                message = formatRateLimitMessage(rateLimitResetUntilMs, nowMs),
+                resetUntilMs = rateLimitResetUntilMs,
+                remainingMinutes = formatRateLimitRemainingMinutes(rateLimitResetUntilMs, nowMs),
+                httpStatusCode = 429,
+                rateLimitRemaining = 0,
+                lastKnownResult = cachedSuccess,
+                shouldLogWarning = false,
+            )
+        }
+
+        // 2. Respect cache intervals (30m for auto-check, 2m even for manual "Check Now").
+        if (cachedSnapshot != null) {
+            val ageMs = (nowMs - cachedSnapshot.checkedAtMs).coerceAtLeast(0L)
+            val minInterval = if (manual) MANUAL_CHECK_MIN_INTERVAL_MS else AUTO_CHECK_CACHE_MS
+            if (ageMs < minInterval) {
+                return cachedSuccess!!
+            }
+        }
+
+        // 3. Primary non-API source: update.json on main branch via raw.githubusercontent.com
+        val updateJsonOutcome = tryFetchUpdateJson(
+            repo = PRIMARY_REPO,
+            installedVersionCode = installedVersionCode,
+            installedVersionName = installedVersionName,
+            nowMs = nowMs,
+            fetcher = fetcher,
+        )
+        if (updateJsonOutcome != null) {
+            return updateJsonOutcome
+        }
+
+        // 4. Secondary non-API source: github.com/<repo>/releases/latest redirect Location header
+        val redirectOutcome = tryFetchLatestRedirect(
+            repo = PRIMARY_REPO,
+            installedVersionCode = installedVersionCode,
+            installedVersionName = installedVersionName,
+            nowMs = nowMs,
+            cachedSnapshot = cachedSnapshot,
+            fetcher = fetcher,
+        )
+        if (redirectOutcome != null) {
+            return redirectOutcome
+        }
+
+        // 5. Fallback: GitHub REST API with conditional ETag / If-None-Match & HTTP 304 handling
         val candidates = mutableListOf<RemoteReleaseCandidate>()
         var offlineDetected = false
-        var rateLimitedRemaining: Int? = null
-        var rateLimitedResetSec: Long? = null
-        var rateLimitedHttpCode: Int? = null
+        var detectedRateLimit: RateLimitInfo? = null
         var lastHttpStatus: Int? = null
         var lastErrorMsg: String? = null
+        var latestEtag: String? = cachedSnapshot?.etag
 
         for (repo in TRACKED_REPOS) {
             val apiUrl = "https://api.github.com/repos/$repo/releases/latest"
             val resp = try {
-                fetcher.get(apiUrl)
+                fetcher.getWithHeaders(
+                    url = apiUrl,
+                    ifNoneMatch = cachedSnapshot?.etag,
+                    headOnly = false,
+                )
             } catch (e: Exception) {
                 if (isNetworkException(e)) {
                     offlineDetected = true
@@ -354,12 +688,25 @@ object GitHubRepoConfig {
                 continue
             }
 
-            if (resp.code == 403 || resp.code == 429 || resp.rateLimitRemaining == 0) {
-                rateLimitedHttpCode = resp.code
-                rateLimitedRemaining = resp.rateLimitRemaining ?: 0
-                rateLimitedResetSec = resp.rateLimitResetEpochSec
-                lastHttpStatus = resp.code
-                lastErrorMsg = "GitHub API rate limit exceeded (HTTP ${resp.code})"
+            // HTTP 304 Not Modified: reuse cached result without failing!
+            if (resp.code == 304 && cachedSnapshot != null) {
+                return cachedSnapshot.toSuccessOutcome(
+                    installedVersionCode = installedVersionCode,
+                    installedVersionName = installedVersionName,
+                    fromCache = false,
+                    sourceOverride = "github_api_304",
+                ).copy(
+                    checkedAtMs = nowMs,
+                    etag = resp.etag ?: cachedSnapshot.etag,
+                )
+            }
+
+            // Rate-limit check (403, 429, remaining=0, OR HTTP 200 containing "rate limit")
+            val rl = detectRateLimit(resp, nowMs)
+            if (rl != null) {
+                detectedRateLimit = rl
+                lastHttpStatus = rl.httpStatusCode
+                lastErrorMsg = rl.detail
                 continue
             }
 
@@ -371,6 +718,10 @@ object GitHubRepoConfig {
                 lastHttpStatus = resp.code
                 lastErrorMsg = "HTTP ${resp.code} from $repo: ${resp.errorDetail ?: "unexpected response"}"
                 continue
+            }
+
+            if (!resp.etag.isNullOrBlank()) {
+                latestEtag = resp.etag
             }
 
             val parsed = parseReleaseJson(repo, resp.body) ?: continue
@@ -391,16 +742,15 @@ object GitHubRepoConfig {
         }
 
         if (candidates.isEmpty()) {
-            if (rateLimitedHttpCode != null) {
-                val resetNote = rateLimitedResetSec?.let { epoch ->
-                    val waitMin = (((epoch * 1000L) - System.currentTimeMillis()).coerceAtLeast(0L) / 60_000L) + 1L
-                    " (resets in ~${waitMin}m)"
-                }.orEmpty()
-                return GitHubUpdateOutcome.Error(
-                    message = "GitHub API rate limit reached (HTTP $rateLimitedHttpCode)$resetNote.",
-                    errorKind = UpdateErrorKind.RATE_LIMITED,
-                    httpStatusCode = rateLimitedHttpCode,
-                    rateLimitRemaining = rateLimitedRemaining,
+            if (detectedRateLimit != null) {
+                return GitHubUpdateOutcome.RateLimited(
+                    message = formatRateLimitMessage(detectedRateLimit.resetUntilMs, nowMs),
+                    resetUntilMs = detectedRateLimit.resetUntilMs,
+                    remainingMinutes = formatRateLimitRemainingMinutes(detectedRateLimit.resetUntilMs, nowMs),
+                    httpStatusCode = detectedRateLimit.httpStatusCode,
+                    rateLimitRemaining = detectedRateLimit.remaining,
+                    lastKnownResult = cachedSuccess,
+                    shouldLogWarning = true,
                 )
             }
             if (offlineDetected) {
@@ -454,7 +804,171 @@ object GitHubRepoConfig {
             checkedRepos = TRACKED_REPOS,
             assetReady = newest.assetReady,
             workflowRunStatus = workflowRunStatus,
+            fromCache = false,
+            checkedAtMs = nowMs,
+            etag = latestEtag,
+            sourceLabel = "github_api",
         )
+    }
+
+    private fun tryFetchUpdateJson(
+        repo: String,
+        installedVersionCode: Int,
+        installedVersionName: String,
+        nowMs: Long,
+        fetcher: GitHubApiFetcher,
+    ): GitHubUpdateOutcome.Success? {
+        val resp = runCatching { fetcher.getWithHeaders(UPDATE_JSON_URL, ifNoneMatch = null, headOnly = false) }
+            .getOrNull() ?: return null
+        if (resp.code !in 200..299 || resp.body.isNullOrBlank()) return null
+        if (bodyMentionsRateLimit(resp.body)) return null
+        val candidate = parseUpdateJson(repo, resp.body) ?: return null
+        val updateAvailable = UpdateVersionComparator.isNewerThanInstalled(
+            candidate = candidate,
+            installedVersionCode = installedVersionCode,
+            installedVersionName = installedVersionName,
+        )
+        return GitHubUpdateOutcome.Success(
+            repoFullName = candidate.repoFullName,
+            remoteIdentifier = "${candidate.repoFullName}:${candidate.tagName}",
+            releaseTag = candidate.tagName,
+            cleanVersionLabel = candidate.cleanVersionLabel,
+            parsedVersionCode = candidate.parsedVersionCode,
+            releaseTitle = candidate.releaseName ?: candidate.tagName,
+            releaseNotes = candidate.releaseNotes,
+            publishedAt = candidate.publishedAt,
+            downloadUrl = candidate.apkDownloadUrl ?: candidate.htmlUrl ?: RELEASES_URL,
+            hasDirectApkAsset = !candidate.apkDownloadUrl.isNullOrBlank(),
+            apkSizeBytes = candidate.apkSizeBytes,
+            expectedApkSha256 = candidate.expectedApkSha256,
+            updateAvailable = updateAvailable,
+            checkedRepos = TRACKED_REPOS,
+            assetReady = candidate.assetReady,
+            fromCache = false,
+            checkedAtMs = nowMs,
+            etag = resp.etag,
+            sourceLabel = "update_json",
+        )
+    }
+
+    private fun tryFetchLatestRedirect(
+        repo: String,
+        installedVersionCode: Int,
+        installedVersionName: String,
+        nowMs: Long,
+        cachedSnapshot: CachedUpdateSnapshot?,
+        fetcher: GitHubApiFetcher,
+    ): GitHubUpdateOutcome.Success? {
+        val resp = runCatching {
+            fetcher.getWithHeaders(LATEST_RELEASE_REDIRECT_URL, ifNoneMatch = null, headOnly = true)
+        }.getOrNull() ?: return null
+        if (resp.code !in 300..399) return null
+        val tag = extractTagFromRedirectLocation(resp.locationHeader) ?: return null
+        // Reuse cached metadata if it matches the exact redirected tag
+        if (cachedSnapshot != null && cachedSnapshot.releaseTag.equals(tag, ignoreCase = true)) {
+            return cachedSnapshot.toSuccessOutcome(
+                installedVersionCode = installedVersionCode,
+                installedVersionName = installedVersionName,
+                fromCache = false,
+                sourceOverride = "release_redirect",
+            ).copy(checkedAtMs = nowMs)
+        }
+        val cleanVersion = tag.trim().removePrefix("v").removePrefix("V")
+        val apkUrl = "https://github.com/$repo/releases/download/$tag/USB-Switcher-$tag.apk"
+        val candidate = RemoteReleaseCandidate(
+            repoFullName = repo,
+            tagName = tag,
+            releaseName = "USB Switcher $tag",
+            releaseNotes = null,
+            publishedAt = null,
+            parsedVersionCode = null,
+            semverParts = UpdateVersionComparator.parseSemverParts(tag),
+            apkDownloadUrl = apkUrl,
+            htmlUrl = "https://github.com/$repo/releases/tag/$tag",
+            apkAssetName = "USB-Switcher-$tag.apk",
+            apkSizeBytes = 0L,
+            assetReady = false,
+        )
+        val updateAvailable = UpdateVersionComparator.isNewerThanInstalled(
+            candidate = candidate,
+            installedVersionCode = installedVersionCode,
+            installedVersionName = installedVersionName,
+        )
+        return GitHubUpdateOutcome.Success(
+            repoFullName = repo,
+            remoteIdentifier = "$repo:$tag",
+            releaseTag = tag,
+            cleanVersionLabel = cleanVersion,
+            parsedVersionCode = null,
+            releaseTitle = candidate.releaseName,
+            releaseNotes = null,
+            publishedAt = null,
+            downloadUrl = apkUrl,
+            hasDirectApkAsset = true,
+            apkSizeBytes = 0L,
+            expectedApkSha256 = null,
+            updateAvailable = updateAvailable,
+            checkedRepos = TRACKED_REPOS,
+            assetReady = false,
+            fromCache = false,
+            checkedAtMs = nowMs,
+            sourceLabel = "release_redirect",
+        )
+    }
+
+    internal fun extractTagFromRedirectLocation(locationHeader: String?): String? {
+        val loc = locationHeader?.trim().orEmpty()
+        if (loc.isEmpty()) return null
+        val marker = "/releases/tag/"
+        val idx = loc.indexOf(marker)
+        if (idx < 0) return null
+        val tag = loc.substring(idx + marker.length)
+            .substringBefore('?')
+            .substringBefore('#')
+            .trim('/')
+        return tag.takeIf { it.isNotBlank() && !it.contains('/') }
+    }
+
+    internal fun parseUpdateJson(repoFullName: String, rawJson: String): RemoteReleaseCandidate? {
+        return runCatching {
+            val json = JSONObject(rawJson)
+            val versionName = json.optString("versionName").trim()
+                .ifBlank { json.optString("version").trim() }
+            val releaseTag = json.optString("releaseTag").trim()
+                .ifBlank { if (versionName.isNotBlank()) "v${versionName.removePrefix("v").removePrefix("V")}" else "" }
+            if (releaseTag.isBlank()) return@runCatching null
+
+            val cleanName = versionName.ifBlank { releaseTag.removePrefix("v").removePrefix("V") }
+            val versionCode = json.optInt("versionCode", -1).takeIf { it > 0 }
+            val apkUrl = json.optString("apkUrl").trim()
+                .ifBlank { json.optString("downloadUrl").trim() }
+                .takeIf { it.startsWith("https://") }
+            val size = json.optLong("size", 0L).let { if (it > 0L) it else json.optLong("apkSizeBytes", 0L) }
+            val rawSha = json.optString("sha256").trim()
+                .ifBlank { json.optString("apkSha256").trim() }
+                .takeIf { it.isNotBlank() }
+            val sha256 = ApkInstallVerifier.normalizeSha256Hex(rawSha)
+            val publishedAt = json.optString("publishedAt").trim().takeIf { it.isNotBlank() }
+            val notes = json.optString("releaseNotes").trim().takeIf { it.isNotBlank() }
+            val assetReady = !apkUrl.isNullOrBlank() && size > 0L
+
+            RemoteReleaseCandidate(
+                repoFullName = repoFullName,
+                tagName = releaseTag,
+                releaseName = "USB Switcher v$cleanName",
+                releaseNotes = notes,
+                publishedAt = publishedAt,
+                parsedVersionCode = versionCode,
+                semverParts = UpdateVersionComparator.parseSemverParts(cleanName),
+                apkDownloadUrl = apkUrl,
+                htmlUrl = "https://github.com/$repoFullName/releases/tag/$releaseTag",
+                apkAssetName = apkUrl?.substringAfterLast('/'),
+                apkSizeBytes = size.coerceAtLeast(0L),
+                expectedApkSha256 = sha256,
+                assetState = if (assetReady) "uploaded" else null,
+                assetReady = assetReady,
+            )
+        }.getOrNull()
     }
 
     internal fun fetchLatestWorkflowRunStatus(repoFullName: String, fetcher: GitHubApiFetcher): String? {
@@ -534,35 +1048,61 @@ object GitHubRepoConfig {
         }.getOrNull()
     }
 
-    private val defaultFetcher = GitHubApiFetcher { urlString ->
-        val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = TIMEOUT_MS
-            readTimeout = TIMEOUT_MS
-            setRequestProperty("Accept", "application/vnd.github+json")
-            setRequestProperty("User-Agent", "USBSwitcher-Android/${BuildConfig.VERSION_NAME}")
-        }
-        try {
-            val code = conn.responseCode
-            val remaining = conn.getHeaderField("X-RateLimit-Remaining")?.toIntOrNull()
-            val resetEpoch = conn.getHeaderField("X-RateLimit-Reset")?.toLongOrNull()
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val body = stream?.bufferedReader()?.use { it.readText() }
-            GitHubHttpResponse(
-                code = code,
-                body = if (code in 200..299) body else null,
-                rateLimitRemaining = remaining,
-                rateLimitResetEpochSec = resetEpoch,
-                errorDetail = if (code !in 200..299) body?.take(200) else null,
-            )
-        } catch (e: Exception) {
-            GitHubHttpResponse(
-                code = -1,
-                errorDetail = e.message ?: e::class.java.simpleName,
-                isOfflineOrNetworkError = isNetworkException(e),
-            )
-        } finally {
-            conn.disconnect()
+    private val defaultFetcher: GitHubApiFetcher = object : GitHubApiFetcher {
+        override fun get(url: String): GitHubHttpResponse = getWithHeaders(url, null, false)
+
+        override fun getWithHeaders(
+            url: String,
+            ifNoneMatch: String?,
+            headOnly: Boolean,
+        ): GitHubHttpResponse {
+            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = if (headOnly) "HEAD" else "GET"
+                instanceFollowRedirects = !headOnly
+                connectTimeout = TIMEOUT_MS
+                readTimeout = TIMEOUT_MS
+                when {
+                    url.contains("api.github.com") -> setRequestProperty("Accept", "application/vnd.github+json")
+                    url.endsWith(".json") -> setRequestProperty("Accept", "application/json")
+                    else -> setRequestProperty("Accept", "*/*")
+                }
+                setRequestProperty("User-Agent", "USBSwitcher-Android/${BuildConfig.VERSION_NAME}")
+                if (!ifNoneMatch.isNullOrBlank()) {
+                    setRequestProperty("If-None-Match", ifNoneMatch)
+                }
+            }
+            return try {
+                val code = conn.responseCode
+                val remaining = conn.getHeaderField("X-RateLimit-Remaining")?.toIntOrNull()
+                val resetEpoch = conn.getHeaderField("X-RateLimit-Reset")?.toLongOrNull()
+                val retryAfter = parseRetryAfterSeconds(conn.getHeaderField("Retry-After"))
+                val etag = conn.getHeaderField("ETag")
+                val location = conn.getHeaderField("Location")
+                val body = if (headOnly || code == 304) {
+                    null
+                } else {
+                    val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                    stream?.bufferedReader()?.use { it.readText() }
+                }
+                GitHubHttpResponse(
+                    code = code,
+                    body = if (code in 200..299) body else null,
+                    rateLimitRemaining = remaining,
+                    rateLimitResetEpochSec = resetEpoch,
+                    errorDetail = if (code !in 200..299) body?.take(200) else null,
+                    etag = etag,
+                    retryAfterSec = retryAfter,
+                    locationHeader = location,
+                )
+            } catch (e: Exception) {
+                GitHubHttpResponse(
+                    code = -1,
+                    errorDetail = e.message ?: e::class.java.simpleName,
+                    isOfflineOrNetworkError = isNetworkException(e),
+                )
+            } finally {
+                conn.disconnect()
+            }
         }
     }
 
@@ -836,6 +1376,20 @@ sealed interface GitHubUpdateOutcome {
         val checkedRepos: List<String>,
         val assetReady: Boolean = hasDirectApkAsset && apkSizeBytes > 0L,
         val workflowRunStatus: String? = null,
+        val fromCache: Boolean = false,
+        val checkedAtMs: Long = 0L,
+        val etag: String? = null,
+        val sourceLabel: String = "github_api",
+    ) : GitHubUpdateOutcome
+
+    data class RateLimited(
+        val message: String,
+        val resetUntilMs: Long,
+        val remainingMinutes: Long,
+        val httpStatusCode: Int? = null,
+        val rateLimitRemaining: Int? = 0,
+        val lastKnownResult: Success? = null,
+        val shouldLogWarning: Boolean = true,
     ) : GitHubUpdateOutcome
 
     data class Error(
@@ -871,6 +1425,11 @@ data class UpdateUiState(
     val errorKind: UpdateErrorKind = UpdateErrorKind.NONE,
     val lastHttpStatusCode: Int? = null,
     val rateLimitRemaining: Int? = null,
+    val isRateLimited: Boolean = false,
+    val rateLimitResetUntilMs: Long = 0L,
+    val rateLimitRemainingMin: Long = 0L,
+    val updateSourceLabel: String? = null,
+    val lastCheckedAtMs: Long = 0L,
     val statusMessage: String? = null,
     val lastErrorWasManual: Boolean = false,
     val isNoticeDismissed: Boolean = false,

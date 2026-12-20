@@ -954,6 +954,10 @@ fun SettingsScreen(
                             val statusText = when {
                                 updateState.updateAvailable ->
                                     "Update available v${updateState.cleanVersionLabel ?: updateState.releaseTag ?: "New"} (${updateState.sourceRepo ?: GitHubRepoConfig.PRIMARY_REPO})"
+                                updateState.isRateLimited -> {
+                                    val mins = GitHubRepoConfig.formatRateLimitRemainingMinutes(updateState.rateLimitResetUntilMs)
+                                    if (mins > 0L) "Too many checks. Will check again in $mins min" else updateState.statusMessage ?: "Too many checks. Will check again shortly."
+                                }
                                 updateState.errorKind == UpdateErrorKind.NONE && !updateState.updatedToVersionLabel.isNullOrBlank() ->
                                     "Updated to ${updateState.updatedToVersionLabel}"
                                 updateState.errorKind != UpdateErrorKind.NONE && updateState.isNoticeDismissed ->
@@ -975,6 +979,7 @@ fun SettingsScreen(
                                     overflow = TextOverflow.Ellipsis,
                                     color = when {
                                         hasVisibleError -> MaterialTheme.colorScheme.error
+                                        updateState.isRateLimited -> Color(0xFFFFC107)
                                         updateState.updateAvailable ||
                                             (updateState.errorKind == UpdateErrorKind.NONE && !updateState.updatedToVersionLabel.isNullOrBlank()) ->
                                             MaterialTheme.colorScheme.tertiary

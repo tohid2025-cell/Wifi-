@@ -80,6 +80,9 @@ object PlainErrorFormatter {
                 "Not enough free storage space. Free some space and try again."
 
             // GitHub rate limit
+            lower.contains("too many checks. will check again") ->
+                raw
+
             lower.contains("rate limit") ||
                 lower.contains("http 429") ||
                 lower.contains("429") ||

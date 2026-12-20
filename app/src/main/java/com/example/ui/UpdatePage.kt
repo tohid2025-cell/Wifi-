@@ -136,6 +136,7 @@ fun UpdatePage(
 
     val accentColor = when {
         hasError -> MaterialTheme.colorScheme.error
+        updateState.isRateLimited -> Color(0xFFFFC107)
         updateState.updateAvailable -> MaterialTheme.colorScheme.tertiary
         else -> MaterialTheme.colorScheme.primary
     }
@@ -293,6 +294,14 @@ fun UpdatePage(
                                         val countdown = UpdateCooldownStateMachine.formatCountdown(updateState.comingSoonRemainingSec)
                                         val displayStatus = when {
                                             hasError -> PlainErrorFormatter.toPlainMessage(updateState.statusMessage)
+                                            updateState.isRateLimited -> {
+                                                val mins = GitHubRepoConfig.formatRateLimitRemainingMinutes(updateState.rateLimitResetUntilMs)
+                                                if (mins > 0L) {
+                                                    "Too many checks. Will check again in $mins min"
+                                                } else {
+                                                    updateState.statusMessage ?: "Too many checks. Please try again shortly."
+                                                }
+                                            }
                                             isComingSoon -> {
                                                 val wf = updateState.workflowRunStatus?.let { " · build: $it" }.orEmpty()
                                                 "Update coming soon — rechecking in $countdown$wf"
@@ -305,6 +314,7 @@ fun UpdatePage(
                                             style = MaterialTheme.typography.bodySmall,
                                             color = when {
                                                 hasError -> MaterialTheme.colorScheme.error
+                                                updateState.isRateLimited -> Color(0xFFFFC107)
                                                 updateState.updateAvailable -> MaterialTheme.colorScheme.tertiary
                                                 else -> MaterialTheme.colorScheme.onSurface
                                             },

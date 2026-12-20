@@ -86,6 +86,64 @@ class V147FeaturesTest {
     }
 
     @Test
+    fun `domain filter edge cases trailing dot mixed case lookalikes allow subdomain and malformed inputs`() {
+        DomainFilter.replaceBlocklistDomains(listOf("bad.com", "Tracker.Net."))
+        DomainFilter.setEnabled(true)
+
+        // Trailing dot and mixed case
+        assertTrue(DomainFilter.check("BaD.CoM.").blocked)
+        assertTrue(DomainFilter.check("SuB.BaD.CoM.").blocked)
+        assertTrue(DomainFilter.check("a.b.TRACKER.net.").blocked)
+
+        // Look-alike domains must NOT be blocked
+        assertFalse(DomainFilter.check("notbad.com").blocked)
+        assertFalse(DomainFilter.check("bad.com.example.org").blocked)
+        assertFalse(DomainFilter.check("mytracker.net").blocked)
+        assertFalse(DomainFilter.check("tracker.net.safe.org").blocked)
+
+        // Allow list beats block list for both exact and subdomains
+        DomainFilter.addBlockDomain("corp.example")
+        assertTrue(DomainFilter.check("corp.example").blocked)
+        assertTrue(DomainFilter.check("app.corp.example").blocked)
+        DomainFilter.addAllowDomain("corp.example")
+        assertFalse(DomainFilter.check("corp.example").blocked)
+        assertFalse(DomainFilter.check("app.corp.example").blocked)
+        assertFalse(DomainFilter.check("deep.sub.corp.example.").blocked)
+
+        // Empty and malformed inputs never crash and are not blocked
+        val malformed = listOf(
+            "",
+            "   ",
+            ".",
+            "...",
+            "bad..com",
+            "-bad.com",
+            "bad-.com",
+            "http://bad.com",
+            "bad.com/path",
+            "192.168.1.1",
+            "localhost",
+            null,
+        )
+        for (input in malformed) {
+            val res = DomainFilter.check(input)
+            assertFalse("Malformed input should not be blocked: '$input'", res.blocked)
+        }
+    }
+
+    @Test
+    fun `domain filter generation guard prevents stale async load from wiping newer blocklist`() {
+        val staleGen = DomainFilter.getBlocklistGeneration()
+        DomainFilter.replaceBlocklistDomains(listOf("fresh-bad.example"))
+        DomainFilter.setEnabled(true)
+
+        // Simulate stale background BlocklistManager.loadCachedOffline finishing late with empty set
+        val applied = DomainFilter.replaceBlocklistDomainsIfUnchanged(emptyList(), staleGen)
+        assertFalse("Stale generation swap must be rejected", applied)
+        assertTrue("Newer blocklist must remain intact", DomainFilter.check("fresh-bad.example").blocked)
+    }
+
+    @Test
     fun `blocklist parser handles hosts plain adblock and skips comments localhost and ips`() {
         val raw = """
             # Full-line comment

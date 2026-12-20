@@ -101,7 +101,8 @@ object BlocklistManager {
     @Volatile
     private var loadedFromDisk = false
 
-    fun loadCachedOffline(context: Context) {
+    fun loadCachedOffline(context: Context, allowEmptyReplace: Boolean = false) {
+        val startGen = DomainFilter.getBlocklistGeneration()
         val appCtx = context.applicationContext
         val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val wifiOnly = prefs.getBoolean(KEY_WIFI_ONLY, true)
@@ -135,8 +136,8 @@ object BlocklistManager {
                 lastUpdatedMs = srcUpdated,
             )
         }
-        if (merged.isNotEmpty() || loadedFromDisk) {
-            DomainFilter.replaceBlocklistDomains(merged)
+        if (merged.isNotEmpty() || allowEmptyReplace) {
+            DomainFilter.replaceBlocklistDomainsIfUnchanged(merged, startGen)
         }
         loadedFromDisk = true
         val statusMsg = if (merged.isNotEmpty()) {
@@ -167,7 +168,7 @@ object BlocklistManager {
             .edit()
             .putBoolean(KEY_SRC_ENABLED_PREFIX + sourceId, enabled)
             .apply()
-        loadCachedOffline(appCtx)
+        loadCachedOffline(appCtx, allowEmptyReplace = true)
     }
 
     fun shouldRunDailyAutoUpdate(context: Context, nowMs: Long = System.currentTimeMillis()): Boolean {
