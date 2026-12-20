@@ -309,6 +309,61 @@ class UpdateRateLimitTest {
         assertTrue(r3 is GitHubUpdateOutcome.Success && r3.sourceLabel == "github_api" && r3.releaseTag == "v1.52" && r3.etag == "\"e1\"")
     }
 
+    @Test
+    fun `ci make_update_json script produces valid payload parsed by GitHubUpdateChecker`() {
+        val cwd = java.io.File(".").canonicalFile
+        val repoRoot = listOfNotNull(cwd, cwd.parentFile, cwd.parentFile?.parentFile)
+            .firstOrNull { java.io.File(it, ".github/scripts/make_update_json.py").isFile }
+        assertNotNull("Could not locate .github/scripts/make_update_json.py from $cwd", repoRoot)
+        repoRoot!!
+
+        val script = java.io.File(repoRoot, ".github/scripts/make_update_json.py")
+        val gradleFile = java.io.File(repoRoot, "app/build.gradle.kts")
+        val certFile = java.io.File(repoRoot, "app/release.keystore.sha256")
+        val tempDir = java.nio.file.Files.createTempDirectory("update_json_test").toFile()
+        try {
+            val dummyApk = java.io.File(tempDir, "USB-Switcher.apk").apply {
+                writeBytes("DUMMY_SIGNED_APK_PAYLOAD".repeat(16).toByteArray())
+            }
+            val expectedSha = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(dummyApk.readBytes())
+                .joinToString("") { "%02x".format(it) }
+            val outJson = java.io.File(tempDir, "update.json")
+
+            val proc = ProcessBuilder(
+                "python3",
+                script.absolutePath,
+                "--gradle-file", gradleFile.absolutePath,
+                "--apk", dummyApk.absolutePath,
+                "--cert-fp-file", certFile.absolutePath,
+                "--output", outJson.absolutePath,
+                "--published-at", "2026-12-20T09:00:00Z",
+            ).directory(repoRoot).redirectErrorStream(true).start()
+            val output = proc.inputStream.bufferedReader().readText()
+            val exitCode = proc.waitFor()
+            assertEquals("make_update_json.py failed: $output", 0, exitCode)
+            assertTrue(outJson.isFile)
+
+            val rawJson = outJson.readText()
+            val parsed = GitHubRepoConfig.parseUpdateJson("tohid2025-cell/Wifi-", rawJson)
+            assertNotNull("GitHubUpdateChecker failed to parse generated update.json: $rawJson", parsed)
+            parsed!!
+            assertEquals("1.47", parsed.cleanVersionLabel)
+            assertEquals("v1.47", parsed.tagName)
+            assertEquals(48, parsed.parsedVersionCode)
+            assertEquals(
+                "https://github.com/tohid2025-cell/Wifi-/releases/download/v1.47/USB-Switcher-v1.47.apk",
+                parsed.apkDownloadUrl,
+            )
+            assertEquals(dummyApk.length(), parsed.apkSizeBytes)
+            assertEquals(expectedSha, parsed.expectedApkSha256)
+            assertEquals("2026-12-20T09:00:00Z", parsed.publishedAt)
+            assertTrue(parsed.assetReady)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
     private fun sampleCachedSnapshot(
         checkedAtMs: Long,
         tag: String,

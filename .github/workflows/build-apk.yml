@@ -127,23 +127,13 @@ jobs:
           APK_SHA256=$(sha256sum apk/USB-Switcher.apk | awk '{print $1}')
           APK_SIZE=$(wc -c < apk/USB-Switcher.apk | tr -d '[:space:]')
           CERT_FP=$(tr -d '[:space:]' < app/release.keystore.sha256)
-          PUBLISHED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
           echo "${APK_SHA256}  USB-Switcher-v${VERSION}.apk" > "apk/USB-Switcher-v${VERSION}.apk.sha256"
-          cat > update.json <<EOF
-{
-  "versionName": "${VERSION}",
-  "versionCode": ${VERSION_CODE},
-  "releaseTag": "v${VERSION}",
-  "apkUrl": "https://github.com/tohid2025-cell/Wifi-/releases/download/v${VERSION}/USB-Switcher-v${VERSION}.apk",
-  "size": ${APK_SIZE},
-  "sha256": "${APK_SHA256}",
-  "signingCertSha256": "${CERT_FP}",
-  "publishedAt": "${PUBLISHED_AT}"
-}
-EOF
           echo "apk_sha256=$APK_SHA256" >> "$GITHUB_OUTPUT"
           echo "apk_size=$APK_SIZE" >> "$GITHUB_OUTPUT"
           echo "cert_sha256=$CERT_FP" >> "$GITHUB_OUTPUT"
+
+      - name: Generate update.json metadata
+        run: python3 .github/scripts/make_update_json.py --apk apk/USB-Switcher.apk --output update.json
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
@@ -157,7 +147,7 @@ EOF
           if-no-files-found: error
 
       - name: Commit apk/USB-Switcher.apk and update.json to repository
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         continue-on-error: true
         run: |
           git config user.name "github-actions[bot]"
