@@ -178,4 +178,15 @@
     <string name="label_bubble_show_speed">Show live speed</string>
     <string name="label_bubble_speed_mode">Speed display</string>
     <string name="label_bubble_speed_text_size">Speed text size</string>
+    <string name="action_open_system_installer">Open System Installer</string>
+    <string name="action_scan_qr">Scan QR</string>
+    <string name="title_mac_address">MAC Address</string>
+    <string name="label_active_dongle_mac">Active dongle MAC</string>
+    <string name="label_factory_eeprom_mac">Original EEPROM MAC</string>
+    <string name="label_change_mac_every_connect">Change MAC on every connect</string>
+    <string name="subtitle_change_mac_every_connect">Generate a new random unicast MAC before every connection.</string>
+    <string name="action_randomise_mac">Randomise MAC</string>
+    <string name="action_restore_original_mac">Restore Original</string>
+    <string name="badge_mac_randomised">Randomised</string>
+    <string name="badge_mac_factory">Factory</string>
 </resources>

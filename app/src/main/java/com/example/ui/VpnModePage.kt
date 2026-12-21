@@ -119,18 +119,29 @@ fun VpnModePage(
         contract = ActivityResultContracts.StartActivityForResult(),
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
-            StandaloneVpnController.start(context, vpnSnap.experimentalFullTrafficEnabled)
+            val started = StandaloneVpnController.start(context, vpnSnap.experimentalFullTrafficEnabled)
+            if (!started) {
+                onShowMessage(StandaloneVpnController.NO_INTERNET_MESSAGE)
+            }
         } else {
             onShowMessage("VPN permission was denied. Tap Start to allow it.")
         }
     }
 
     val startStandaloneVpn: () -> Unit = {
-        val prep = runCatching { VpnService.prepare(context) }.getOrNull()
-        if (prep != null) {
-            vpnPrepareLauncher.launch(prep)
+        if (!StandaloneVpnController.hasActiveUnderlyingNetwork(context)) {
+            StandaloneVpnController.setPlainNotice(StandaloneVpnController.NO_INTERNET_MESSAGE)
+            onShowMessage(StandaloneVpnController.NO_INTERNET_MESSAGE)
         } else {
-            StandaloneVpnController.start(context, vpnSnap.experimentalFullTrafficEnabled)
+            val prep = runCatching { VpnService.prepare(context) }.getOrNull()
+            if (prep != null) {
+                vpnPrepareLauncher.launch(prep)
+            } else {
+                val started = StandaloneVpnController.start(context, vpnSnap.experimentalFullTrafficEnabled)
+                if (!started) {
+                    onShowMessage(StandaloneVpnController.NO_INTERNET_MESSAGE)
+                }
+            }
         }
     }
 
@@ -267,14 +278,16 @@ fun VpnModePage(
                                     }
                                 }
 
-                                if (dongleVpnActive && !vpnSnap.running) {
+                                if (!vpnSnap.running) {
                                     GlassSurface(
                                         shape = RoundedCornerShape(10.dp),
                                         borderColor = MaterialTheme.colorScheme.secondary.copy(alpha = 0.6f),
-                                        modifier = Modifier.fillMaxWidth(),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("vpn_mode_start_notice"),
                                     ) {
                                         Text(
-                                            text = "Dongle VPN is active. Only one VPN can run on Android at a time — starting VPN Mode will stop the dongle VPN.",
+                                            text = StandaloneVpnController.START_NOTICE,
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurface,
                                             modifier = Modifier.padding(10.dp),

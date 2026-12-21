@@ -542,6 +542,8 @@ class Mt7601uVpnService : VpnService() {
                 val first = try {
                     rxToTunQueue.poll(100L)
                 } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    WorkerThreadSafety.logInterruptExit("mt7601u-tun-writer")
                     break
                 } ?: continue
                 batch.clear()
@@ -572,6 +574,10 @@ class Mt7601uVpnService : VpnService() {
             }
         }, "mt7601u-tun-writer").apply {
             isDaemon = true
+            uncaughtExceptionHandler = WorkerThreadSafety.makeWorkerExceptionHandler(
+                threadLabel = "mt7601u-tun-writer",
+                isShuttingDown = { stopRequested.get() },
+            )
         }
         tunWriterThread = writer
         writer.start()
@@ -720,7 +726,13 @@ class Mt7601uVpnService : VpnService() {
                 } catch (_: Exception) {
                     if (stopRequested.get()) break
                     txErrors.incrementAndGet()
-                    Thread.sleep(20L)
+                    try {
+                        Thread.sleep(20L)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        WorkerThreadSafety.logInterruptExit("mt7601u-tun-rx")
+                        break
+                    }
                     continue
                 }
                 val readEndNs = System.nanoTime()
@@ -772,6 +784,10 @@ class Mt7601uVpnService : VpnService() {
             }
         }, "mt7601u-tun-rx").apply {
             isDaemon = true
+            uncaughtExceptionHandler = WorkerThreadSafety.makeWorkerExceptionHandler(
+                threadLabel = "mt7601u-tun-rx",
+                isShuttingDown = { stopRequested.get() },
+            )
         }
 
         val sender = Thread({
@@ -781,6 +797,8 @@ class Mt7601uVpnService : VpnService() {
                 val first = try {
                     txQueue.poll(100L)
                 } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    WorkerThreadSafety.logInterruptExit("mt7601u-vpn-tx")
                     break
                 }
                 val now = System.currentTimeMillis()
@@ -874,6 +892,10 @@ class Mt7601uVpnService : VpnService() {
             }
         }, "mt7601u-vpn-tx").apply {
             isDaemon = true
+            uncaughtExceptionHandler = WorkerThreadSafety.makeWorkerExceptionHandler(
+                threadLabel = "mt7601u-vpn-tx",
+                isShuttingDown = { stopRequested.get() },
+            )
         }
 
         tunReaderThread = reader
@@ -894,7 +916,13 @@ class Mt7601uVpnService : VpnService() {
                 } catch (_: Exception) {
                     if (stopRequested.get()) break
                     txErrors.incrementAndGet()
-                    Thread.sleep(5L)
+                    try {
+                        Thread.sleep(5L)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        WorkerThreadSafety.logInterruptExit("mt7601u-tun-rx-fast")
+                        break
+                    }
                     continue
                 }
                 val readEndNs = System.nanoTime()
@@ -943,7 +971,13 @@ class Mt7601uVpnService : VpnService() {
                 }
                 enqueueFastTxPacket(readBuf, ipLen)
             }
-        }, "mt7601u-tun-rx-fast").apply { isDaemon = true }
+        }, "mt7601u-tun-rx-fast").apply {
+            isDaemon = true
+            uncaughtExceptionHandler = WorkerThreadSafety.makeWorkerExceptionHandler(
+                threadLabel = "mt7601u-tun-rx-fast",
+                isShuttingDown = { stopRequested.get() },
+            )
+        }
 
         val sender = Thread({
             var lastExpireCheckMs = System.currentTimeMillis()
@@ -952,6 +986,8 @@ class Mt7601uVpnService : VpnService() {
                 val first = try {
                     fastTxQueue.poll(100L)
                 } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    WorkerThreadSafety.logInterruptExit("mt7601u-vpn-tx-fast")
                     break
                 }
                 val now = System.currentTimeMillis()
@@ -1053,7 +1089,13 @@ class Mt7601uVpnService : VpnService() {
                     }
                 }
             }
-        }, "mt7601u-vpn-tx-fast").apply { isDaemon = true }
+        }, "mt7601u-vpn-tx-fast").apply {
+            isDaemon = true
+            uncaughtExceptionHandler = WorkerThreadSafety.makeWorkerExceptionHandler(
+                threadLabel = "mt7601u-vpn-tx-fast",
+                isShuttingDown = { stopRequested.get() },
+            )
+        }
 
         tunReaderThread = reader
         tunTxThread = sender

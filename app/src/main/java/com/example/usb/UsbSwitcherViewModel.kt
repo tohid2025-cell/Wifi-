@@ -143,6 +143,10 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             floatingBubbleShowSpeed = BackgroundPersistencePrefs.isFloatingBubbleShowSpeed(appContext),
             floatingBubbleSpeedMode = BackgroundPersistencePrefs.getFloatingBubbleSpeedMode(appContext),
             floatingBubbleSpeedTextSize = BackgroundPersistencePrefs.getFloatingBubbleSpeedTextSize(appContext),
+            dongleMacState = DongleMacManager.let {
+                it.loadPrefs(appContext)
+                it.state.value
+            },
             vpnAppRouting = VpnAppRoutingStore.loadUiState(appContext, Mt7601uVpnController.isActive()),
             customHexInput = ScsiBotProtocol.DEFAULT_PRESETS.first().hexPayload,
             secondaryHexInput = ScsiBotProtocol.DEFAULT_PRESETS.first().secondaryHexPayload,
@@ -1802,6 +1806,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             ) {
                 is Mt7601uEepromReader.EepromReadOutcome.Completed -> {
                     val result = outcome.result
+                    recordFactoryMacFromEeprom(result)
                     _uiState.update {
                         it.copy(
                             isReadingEeprom = false,
@@ -4348,6 +4353,160 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         refreshFloatingBubbleLive()
     }
 
+    private fun syncDongleMacState() {
+        _uiState.update { it.copy(dongleMacState = DongleMacManager.state.value) }
+    }
+
+    private fun recordFactoryMacFromEeprom(result: Mt7601uEepromResult) {
+        if (result.rawBytes.size >= Mt7601uEepromReader.MT_EE_MAC_ADDR + 6) {
+            val rawMac = result.rawBytes.copyOfRange(
+                Mt7601uEepromReader.MT_EE_MAC_ADDR,
+                Mt7601uEepromReader.MT_EE_MAC_ADDR + 6,
+            )
+            DongleMacManager.recordFactoryMac(appContext, rawMac)
+            syncDongleMacState()
+        }
+    }
+
+    fun setChangeMacOnEveryConnect(enabled: Boolean) {
+        DongleMacManager.setChangeOnEveryConnect(appContext, enabled)
+        syncDongleMacState()
+        appendBothDirect(
+            LogLevel.INFO,
+            "Dongle MAC: 'Change MAC on every connect' set to ${if (enabled) "ON" else "OFF"}",
+            DongleMacManager.formatSummaryLine(),
+        )
+    }
+
+    fun randomiseDongleMac() {
+        val (prevMac, newMac) = DongleMacManager.randomiseNow(appContext)
+        val connected = Mt7601uSessionController.isActive() || Mt7601uVpnController.isActive()
+        if (connected) {
+            val notice = "Saved new MAC ($newMac). It will apply on your next connect."
+            DongleMacManager.setPendingApply(pending = true, notice = notice)
+            syncDongleMacState()
+            appendBothDirect(
+                LogLevel.INFO,
+                "Dongle MAC randomised (pending next connect): ${prevMac ?: "Factory"} -> $newMac",
+                "Active session kept running. New MAC will be written to MT_MAC_ADDR_DW0/DW1 on next connect.",
+            )
+            return
+        }
+
+        val targetBytes = DongleMacManager.parseMacHex(newMac)
+        applyMacToIdleChipIfAttached(
+            targetBytes = targetBytes,
+            label = "Randomised",
+            newMacDisplay = newMac,
+            previousDisplay = prevMac ?: "Factory",
+            extraNote = null,
+        )
+    }
+
+    fun restoreOriginalDongleMac() {
+        val (prevCustom, factoryMac) = DongleMacManager.restoreOriginal(appContext)
+        val autoRotateNote = if (DongleMacManager.isChangeOnEveryConnectEnabled()) {
+            " Note: 'Change MAC on every connect' is still ON."
+        } else {
+            ""
+        }
+        val targetDisplay = factoryMac ?: "Factory EEPROM MAC"
+        val connected = Mt7601uSessionController.isActive() || Mt7601uVpnController.isActive()
+        if (connected) {
+            val notice = "Restored original MAC ($targetDisplay). It will apply on your next connect.$autoRotateNote"
+            DongleMacManager.setPendingApply(pending = true, notice = notice)
+            syncDongleMacState()
+            appendBothDirect(
+                LogLevel.INFO,
+                "Dongle MAC restored to original (pending next connect): ${prevCustom ?: "N/A"} -> $targetDisplay",
+                "Active session kept running.$autoRotateNote",
+            )
+            return
+        }
+
+        val targetBytes = factoryMac?.let(DongleMacManager::parseMacHex)
+        applyMacToIdleChipIfAttached(
+            targetBytes = targetBytes,
+            label = "Restored original",
+            newMacDisplay = targetDisplay,
+            previousDisplay = prevCustom ?: "Factory",
+            extraNote = autoRotateNote.takeIf { it.isNotBlank() },
+        )
+    }
+
+    private fun applyMacToIdleChipIfAttached(
+        targetBytes: ByteArray?,
+        label: String,
+        newMacDisplay: String,
+        previousDisplay: String,
+        extraNote: String?,
+    ) {
+        val manager = usbManager
+        val device = findTargetWifiUsbDevice()
+        if (manager == null || device == null || !manager.hasPermission(device) || targetBytes == null) {
+            val notice = "Saved $label MAC ($newMacDisplay). Will be written to the dongle chip on next connect.${extraNote.orEmpty()}"
+            DongleMacManager.setPendingApply(pending = true, notice = notice)
+            syncDongleMacState()
+            appendBothDirect(
+                LogLevel.INFO,
+                "Dongle MAC $label: $previousDisplay -> $newMacDisplay (pending chip write on next connect)",
+                DongleMacManager.PHONE_MAC_UNCHANGED_NOTE,
+            )
+            return
+        }
+
+        DongleMacManager.setApplyingToChip(true, "Writing MAC $newMacDisplay to MT7601U registers...")
+        syncDongleMacState()
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = DongleMacManager.writeAndVerifyChipMac(manager, device, targetBytes)
+            when (res) {
+                is MacRegisterApplyResult.Verified -> {
+                    val notice = "Applied $label MAC ($newMacDisplay) to MT7601U registers (verified).${extraNote.orEmpty()}"
+                    DongleMacManager.setApplyingToChip(false, notice)
+                    DongleMacManager.clearPendingFlag()
+                    syncDongleMacState()
+                    appendBothDirect(
+                        LogLevel.SUCCESS,
+                        "Dongle MAC $label: $previousDisplay -> $newMacDisplay (MT_MAC_ADDR_DW0=0x%08X, DW1=0x%08X verified)".format(
+                            res.dw0,
+                            res.dw1,
+                        ),
+                        DongleMacManager.PHONE_MAC_UNCHANGED_NOTE,
+                    )
+                }
+
+                is MacRegisterApplyResult.Mismatch -> {
+                    val notice = "Saved $label MAC ($newMacDisplay), chip read-back differed; it will be retried on next connect.${extraNote.orEmpty()}"
+                    DongleMacManager.setApplyingToChip(false, notice)
+                    DongleMacManager.setPendingApply(true, notice)
+                    syncDongleMacState()
+                    appendBothDirect(
+                        LogLevel.WARN,
+                        "Dongle MAC $label: $previousDisplay -> $newMacDisplay (register read-back mismatch)",
+                        "DW0 exp=0x%08X got=0x%08X | DW1 exp=0x%08X got=0x%08X".format(
+                            res.expectedDw0,
+                            res.readDw0,
+                            res.expectedDw1,
+                            res.readDw1,
+                        ),
+                    )
+                }
+
+                is MacRegisterApplyResult.Failed -> {
+                    val notice = "Saved $label MAC ($newMacDisplay). Will be written to chip on next connect.${extraNote.orEmpty()}"
+                    DongleMacManager.setApplyingToChip(false, notice)
+                    DongleMacManager.setPendingApply(true, notice)
+                    syncDongleMacState()
+                    appendBothDirect(
+                        LogLevel.WARN,
+                        "Dongle MAC $label: $previousDisplay -> $newMacDisplay (deferred to next connect: ${res.reason})",
+                        DongleMacManager.PHONE_MAC_UNCHANGED_NOTE,
+                    )
+                }
+            }
+        }
+    }
+
     fun setFloatingBubbleSpeedTextSize(size: FloatingBubbleSpeedTextSize) {
         BackgroundPersistencePrefs.setFloatingBubbleSpeedTextSize(appContext, size)
         _uiState.update { it.copy(floatingBubbleSpeedTextSize = size) }
@@ -6502,6 +6661,53 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         installApkFile(file)
     }
 
+    fun openSystemInstallerForDownloadedApk() {
+        val path = _uiState.value.updateState.downloadedApkPath ?: return
+        val file = File(path)
+        if (!file.exists()) {
+            _uiState.update {
+                it.copy(
+                    updateState = it.updateState.copy(
+                        downloadedApkPath = null,
+                        systemInstallerFallbackMessage = null,
+                        errorKind = UpdateErrorKind.INSTALL_FAILED,
+                        lastErrorWasManual = true,
+                        statusMessage = "Downloaded update file is missing. Download it again.",
+                    ),
+                )
+            }
+            return
+        }
+        val preCheckPassed = _uiState.value.updateState.preInstallVerification?.passed == true
+        if (!preCheckPassed) {
+            installApkFile(file)
+            return
+        }
+        val launchRes = ApkUpdateInstaller.launchSystemInstaller(appContext, file)
+        launchRes.onSuccess {
+            appendLog(LogLevel.INFO, "Opened system package installer for verified APK")
+            _uiState.update {
+                it.copy(
+                    updateState = it.updateState.copy(
+                        systemInstallerFallbackMessage = ApkUpdateInstaller.SYSTEM_INSTALLER_FALLBACK_MESSAGE,
+                    ),
+                )
+            }
+        }.onFailure { err ->
+            val errMsg = "Could not open system installer: ${err.message ?: err::class.java.simpleName}"
+            appendLog(LogLevel.ERROR, errMsg)
+            _uiState.update {
+                it.copy(
+                    updateState = it.updateState.copy(
+                        errorKind = UpdateErrorKind.INSTALL_FAILED,
+                        lastErrorWasManual = true,
+                        statusMessage = errMsg,
+                    ),
+                )
+            }
+        }
+    }
+
     private fun installApkFile(apkFile: File) {
         val upd = _uiState.value.updateState
         viewModelScope.launch {
@@ -6603,6 +6809,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         lastInstallerStatusMessage = null,
                         installFailureReport = null,
                         certWarningMessage = preCheck.warningMessage,
+                        systemInstallerFallbackMessage = null,
                         statusMessage = if (preCheck.certUnreadableWarning && !preCheck.warningMessage.isNullOrBlank()) {
                             preCheck.warningMessage
                         } else {
@@ -6620,17 +6827,6 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 },
                 onFailure = { err ->
                     activeInstallSessionId = -1
-                    val (cleanupReport, remainingCache) = withContext(Dispatchers.IO) {
-                        val rep = ApkUpdateInstaller.cleanupUpdateCacheWithReport(appContext)
-                        rep to ApkUpdateInstaller.getUpdateCacheSizeBytes(appContext)
-                    }
-                    if (cleanupReport.deletedFiles.isNotEmpty()) {
-                        appendLog(
-                            LogLevel.INFO,
-                            "Cleaned APK cache after install error (${ApkUpdateInstaller.formatCacheSizeBytes(cleanupReport.bytesFreed)})",
-                            "Deleted: ${cleanupReport.deletedFiles.joinToString(", ")}",
-                        )
-                    }
                     val msg = "PackageInstaller failed: ${err.message ?: err::class.java.simpleName}"
                     appendLog(LogLevel.ERROR, msg)
                     val stillCanInstall = ApkUpdateInstaller.canRequestPackageInstalls(appContext)
@@ -6641,17 +6837,54 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         canRequestPackageInstalls = stillCanInstall,
                         fallbackErrorText = msg,
                     )
+                    val hasVerifiedFile = preCheck.passed && apkFile.exists()
+                    val launchedFallback = if (hasVerifiedFile) {
+                        val fbRes = ApkUpdateInstaller.launchSystemInstaller(appContext, apkFile)
+                        if (fbRes.isSuccess) {
+                            appendLog(LogLevel.WARN, "Launched system package installer fallback after PackageInstaller session error")
+                        } else {
+                            appendLog(LogLevel.ERROR, "System installer fallback failed", fbRes.exceptionOrNull()?.message)
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                    val remainingCache = if (launchedFallback) {
+                        ApkUpdateInstaller.getUpdateCacheSizeBytes(appContext)
+                    } else {
+                        val (cleanupReport, rem) = withContext(Dispatchers.IO) {
+                            val rep = ApkUpdateInstaller.cleanupUpdateCacheWithReport(appContext)
+                            rep to ApkUpdateInstaller.getUpdateCacheSizeBytes(appContext)
+                        }
+                        if (cleanupReport.deletedFiles.isNotEmpty()) {
+                            appendLog(
+                                LogLevel.INFO,
+                                "Cleaned APK cache after install error (${ApkUpdateInstaller.formatCacheSizeBytes(cleanupReport.bytesFreed)})",
+                                "Deleted: ${cleanupReport.deletedFiles.joinToString(", ")}",
+                            )
+                        }
+                        rem
+                    }
                     _uiState.update {
                         it.copy(
                             updateState = it.updateState.copy(
                                 isInstallingApk = false,
-                                downloadedApkPath = null,
+                                downloadedApkPath = if (launchedFallback) apkFile.absolutePath else null,
                                 updateCacheSizeBytes = remainingCache,
                                 needsUnknownSourcesPermission = !stillCanInstall,
                                 errorKind = UpdateErrorKind.INSTALL_FAILED,
                                 lastErrorWasManual = true,
                                 installFailureReport = report,
-                                statusMessage = msg,
+                                systemInstallerFallbackMessage = if (launchedFallback) {
+                                    ApkUpdateInstaller.SYSTEM_INSTALLER_FALLBACK_MESSAGE
+                                } else {
+                                    null
+                                },
+                                statusMessage = if (launchedFallback) {
+                                    ApkUpdateInstaller.SYSTEM_INSTALLER_FALLBACK_MESSAGE
+                                } else {
+                                    msg
+                                },
                             ),
                         )
                     }
@@ -6736,6 +6969,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                             lastInstallerStatusCode = PackageInstaller.STATUS_SUCCESS,
                             lastInstallerStatusMessage = null,
                             installFailureReport = null,
+                            systemInstallerFallbackMessage = null,
                             statusMessage = "Updated to $cleanLabel",
                         ),
                     )
@@ -6744,9 +6978,26 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
             else -> {
                 activeInstallSessionId = -1
-                ApkUpdateInstaller.cleanupUpdateCache(appContext)
-                val remainingCache = ApkUpdateInstaller.getUpdateCacheSizeBytes(appContext)
                 val canInstall = ApkUpdateInstaller.canRequestPackageInstalls(appContext)
+                val apkFile = currentUpd.downloadedApkPath?.let { File(it) }?.takeIf { it.exists() }
+                val preCheckPassed = currentUpd.preInstallVerification?.passed == true
+                val useSystemInstallerFallback = preCheckPassed &&
+                    ApkUpdateInstaller.shouldLaunchSystemInstallerFallback(
+                        status = event.status,
+                        statusMessage = event.statusMessage,
+                        hasVerifiedApkFile = apkFile != null,
+                    )
+                if (useSystemInstallerFallback && apkFile != null) {
+                    val fbRes = ApkUpdateInstaller.launchSystemInstaller(appContext, apkFile)
+                    if (fbRes.isSuccess) {
+                        appendLog(LogLevel.WARN, "In-app install blocked; opened system installer fallback")
+                    } else {
+                        appendLog(LogLevel.ERROR, "System installer fallback failed", fbRes.exceptionOrNull()?.message)
+                    }
+                } else {
+                    ApkUpdateInstaller.cleanupUpdateCache(appContext)
+                }
+                val remainingCache = ApkUpdateInstaller.getUpdateCacheSizeBytes(appContext)
                 val report = ApkInstallDiagnostics.analyzeInstallFailure(
                     preCheck = currentUpd.preInstallVerification,
                     installerStatus = event.status,
@@ -6763,7 +7014,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     cur.copy(
                         updateState = cur.updateState.copy(
                             isInstallingApk = false,
-                            downloadedApkPath = null,
+                            downloadedApkPath = if (useSystemInstallerFallback && apkFile != null) apkFile.absolutePath else null,
                             updateCacheSizeBytes = remainingCache,
                             needsUnknownSourcesPermission = !canInstall,
                             errorKind = if (!canInstall) {
@@ -6775,7 +7026,16 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                             lastInstallerStatusCode = event.status,
                             lastInstallerStatusMessage = event.statusMessage,
                             installFailureReport = report,
-                            statusMessage = report.errorText,
+                            systemInstallerFallbackMessage = if (useSystemInstallerFallback) {
+                                ApkUpdateInstaller.SYSTEM_INSTALLER_FALLBACK_MESSAGE
+                            } else {
+                                null
+                            },
+                            statusMessage = if (useSystemInstallerFallback) {
+                                ApkUpdateInstaller.SYSTEM_INSTALLER_FALLBACK_MESSAGE
+                            } else {
+                                report.errorText
+                            },
                         ),
                     )
                 }
@@ -6915,6 +7175,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             vpnResult = snapshot.mt7601uVpnResult,
             failureDiagnosticsReport = snapshot.latestFailureReport,
             lastExitNotice = snapshot.lastExitNotice,
+            dongleMacState = snapshot.dongleMacState,
         )
     }
 
@@ -8236,6 +8497,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             ) {
                 is Mt7601uEepromReader.EepromReadOutcome.Completed -> {
                     val result = eepromOutcome.result
+                    recordFactoryMacFromEeprom(result)
                     _uiState.update {
                         it.copy(
                             isReadingEeprom = false,
@@ -10074,7 +10336,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 savePassphraseEncrypted = remember,
                 hasSavedEncryptedPassphrase = hasSaved,
                 savedSsids = updatedSavedSsids,
-                selectedNetworkIsSecured = true,
+                selectedNetworkIsSecured = passphrase.isNotEmpty(),
                 passwordPromptNetwork = null,
                 scannedNetworks = WifiNetworkListMerger.merge(
                     passiveResult = it.mt7601uPassiveScanResult,
@@ -10717,6 +10979,33 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             "Step 17a: Persistent Session Connect (${nowLogTimestamp()}) -> \"${profile.ssid}\" (OFDM 6..54 Mbps, passphrase len=${profile.passphraseLength()})",
             null,
         )
+
+        val rotated = DongleMacManager.rotateOnConnectIfEnabled(appContext)
+        if (rotated != null) {
+            val (oldMac, newMac) = rotated
+            DongleMacManager.setPendingApply(
+                pending = false,
+                notice = "Auto-randomised MAC on connect: $newMac",
+            )
+            syncDongleMacState()
+            appendBothDirect(
+                LogLevel.INFO,
+                "Auto-randomised dongle MAC on connect: ${oldMac ?: "Factory"} -> $newMac",
+                DongleMacManager.PHONE_MAC_UNCHANGED_NOTE,
+            )
+        } else if (DongleMacManager.state.value.pendingApplyOnNextConnect) {
+            val activeMac = DongleMacManager.state.value.activeMac ?: "Factory EEPROM MAC"
+            DongleMacManager.setPendingApply(
+                pending = false,
+                notice = "Applied dongle MAC on connect: $activeMac",
+            )
+            syncDongleMacState()
+            appendBothDirect(
+                LogLevel.INFO,
+                "Applying pending dongle MAC on connect: $activeMac",
+                DongleMacManager.PHONE_MAC_UNCHANGED_NOTE,
+            )
+        }
 
         val passCopy = profile.copyPassphrase()
         Mt7601uSessionController.startSession(
@@ -11441,7 +11730,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         }
 
         fun failInitStep(stepId: String?, stepTitle: String, errorMsg: String): Result<UsbDevice> {
-            val plainMsg = PlainErrorFormatter.toPlainMessage(errorMsg)
+            val plainMsg = PlainErrorFormatter.toPlainMessage(errorMsg, ErrorCategory.USB)
             if (showOverlay) {
                 if (stepId != null) {
                     val idx = overlaySteps.indexOfFirst { it.id == stepId }
@@ -11618,6 +11907,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             _uiState.update { it.copy(isReadingEeprom = true) }
             when (val res4 = Mt7601uEepromReader.readEepromAndMac(manager, dev4, ::appendLog)) {
                 is Mt7601uEepromReader.EepromReadOutcome.Completed -> {
+                    recordFactoryMacFromEeprom(res4.result)
                     _uiState.update {
                         it.copy(
                             isReadingEeprom = false,

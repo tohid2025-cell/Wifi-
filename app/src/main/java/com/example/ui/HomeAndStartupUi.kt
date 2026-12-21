@@ -85,6 +85,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Alignment
+import com.example.usb.ErrorCategory
 import com.example.usb.PlainErrorFormatter
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -848,9 +849,10 @@ private fun HomeAppTilesGrid(
         state.quickConnectStatus is QuickConnectStatus.Connected
 
     val vpnModeSubtitle = when {
-        standaloneSnap.running -> "Active · ${standaloneSnap.blockedCount} blocked"
-        domainFilterSnap.enabled -> "DNS Guard · ${domainFilterSnap.blockedToday} today"
-        else -> "DNS Guard · Block"
+        standaloneSnap.running && domainFilterSnap.enabled -> "Standalone ON · Blocking ON (${standaloneSnap.blockedCount})"
+        standaloneSnap.running -> "Standalone ON · Blocking OFF"
+        domainFilterSnap.enabled -> "Blocking ON · ${domainFilterSnap.blockedToday} today"
+        else -> "Blocking OFF"
     }
 
     val appsSubtitle = when (state.vpnAppRouting.mode) {
@@ -891,12 +893,11 @@ private fun HomeAppTilesGrid(
             title = stringResource(R.string.tile_vpn_mode),
             subtitle = vpnModeSubtitle,
             icon = Icons.Rounded.Shield,
-            accent = if (standaloneSnap.running) {
-                MaterialTheme.colorScheme.tertiary
-            } else {
-                MaterialTheme.colorScheme.secondary
+            accent = when {
+                standaloneSnap.running || domainFilterSnap.enabled -> MaterialTheme.colorScheme.tertiary
+                else -> MaterialTheme.colorScheme.secondary
             },
-            highlightBadge = standaloneSnap.running,
+            highlightBadge = standaloneSnap.running || domainFilterSnap.enabled,
             onClick = onOpenVpnModePage,
         ),
         HomeTileItem(
@@ -1176,8 +1177,15 @@ private fun HomeCompactUpdateCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    val updateErrCategory = when (updateState.errorKind) {
+                        UpdateErrorKind.INSTALL_FAILED,
+                        UpdateErrorKind.INSTALLER_PERMISSION,
+                        UpdateErrorKind.PRECHECK_FAILED,
+                        -> ErrorCategory.APK_INSTALL
+                        else -> ErrorCategory.UPDATE_CHECK
+                    }
                     val subtitle = when {
-                        hasActiveInstallOrManualError -> PlainErrorFormatter.toPlainMessage(updateState.statusMessage)
+                        hasActiveInstallOrManualError -> PlainErrorFormatter.toPlainMessage(updateState.statusMessage, updateErrCategory)
                         updateState.isRateLimited -> {
                             val mins = com.example.update.GitHubRepoConfig.formatRateLimitRemainingMinutes(updateState.rateLimitResetUntilMs)
                             if (mins > 0L) "Too many checks. Will check again in $mins min" else updateState.statusMessage.orEmpty()
@@ -1343,6 +1351,7 @@ fun HomeConnectedHeroCard(
     val vpn = state.vpnSnapshot
     val qStatus = state.quickConnectStatus
     val telem by SpeedDebugController.telemetry.collectAsStateWithLifecycle()
+    val domainFilterSnap by com.example.usb.DomainFilter.snapshot.collectAsStateWithLifecycle()
 
     val isConnected = snap.state == SessionConnectionState.CONNECTED || qStatus is QuickConnectStatus.Connected
     val isConnecting = snap.state == SessionConnectionState.CONNECTING ||
@@ -1499,7 +1508,7 @@ fun HomeConnectedHeroCard(
 
                     if (!isConnected && qStatus is QuickConnectStatus.Failed) {
                         Text(
-                            text = PlainErrorFormatter.toPlainMessage(qStatus.reason),
+                            text = PlainErrorFormatter.toPlainMessage(qStatus.reason, ErrorCategory.WIFI),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error,
                         )
@@ -1587,6 +1596,20 @@ fun HomeConnectedHeroCard(
                             VpnBridgeState.ACTIVE -> MaterialTheme.colorScheme.tertiary
                             VpnBridgeState.FAIL_CLOSED -> MaterialTheme.colorScheme.error
                             else -> MaterialTheme.colorScheme.secondary
+                        },
+                    )
+                    HeroMetricPill(
+                        icon = Icons.Rounded.Shield,
+                        label = "Safe DNS",
+                        value = if (domainFilterSnap.enabled) {
+                            "ON · ${domainFilterSnap.blockedToday} blocked"
+                        } else {
+                            "OFF"
+                        },
+                        accent = if (domainFilterSnap.enabled) {
+                            MaterialTheme.colorScheme.tertiary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
                         },
                     )
                 }

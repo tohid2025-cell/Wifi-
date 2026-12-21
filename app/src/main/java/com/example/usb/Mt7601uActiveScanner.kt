@@ -221,12 +221,13 @@ object Mt7601uActiveScanner {
             )
         }
 
-        val chipMac = eeprom.copyOfRange(MT_EE_MAC_ADDR, MT_EE_MAC_ADDR + 6)
-        if (!Mt7601uMacInitializer.isValidUnicastMac(chipMac)) {
+        val factoryMac = eeprom.copyOfRange(MT_EE_MAC_ADDR, MT_EE_MAC_ADDR + 6)
+        if (!Mt7601uMacInitializer.isValidUnicastMac(factoryMac)) {
             return TxPowerValidationOutcome(
-                errorReason = "Invalid EEPROM MAC address (${Mt7601uMacInitializer.formatMacBytes(chipMac)})",
+                errorReason = "Invalid EEPROM MAC address (${Mt7601uMacInitializer.formatMacBytes(factoryMac)})",
             )
         }
+        val (chipMac, _) = DongleMacManager.resolveEffectiveMac(factoryMac)
 
         val maxPwr = (alcCfg0Value ushr MT_TX_ALC_CFG_0_LIMIT_0_SHIFT) and MT_TX_ALC_CFG_0_LIMIT_0_MASK
         if (maxPwr <= 0) {

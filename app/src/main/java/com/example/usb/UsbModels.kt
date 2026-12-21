@@ -1145,6 +1145,7 @@ data class UsbSwitcherUiState(
     val floatingBubbleShowSpeed: Boolean = true,
     val floatingBubbleSpeedMode: FloatingBubbleSpeedMode = FloatingBubbleSpeedMode.DOWNLOAD_ONLY,
     val floatingBubbleSpeedTextSize: FloatingBubbleSpeedTextSize = FloatingBubbleSpeedTextSize.SMALL,
+    val dongleMacState: DongleMacUiState = DongleMacUiState(),
     val adapterReadyThisSession: Boolean = false,
     val vpnAppRouting: VpnAppRoutingUiState = VpnAppRoutingUiState(),
     val runAllState: RunAllState = RunAllState(),

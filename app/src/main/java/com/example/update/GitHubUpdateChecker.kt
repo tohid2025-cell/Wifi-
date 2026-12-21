@@ -7,6 +7,7 @@ import android.content.pm.PackageInstaller
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import androidx.core.content.FileProvider
 import com.example.BuildConfig
 import com.example.usb.FailureDiagnosticsReport
 import java.io.File
@@ -1342,6 +1343,56 @@ object ApkUpdateInstaller {
         }
     }
 
+    const val SYSTEM_INSTALLER_FALLBACK_MESSAGE =
+        "Android blocked the in-app install. Opening the system installer. On Xiaomi/MIUI also check Settings > Apps > USB Switcher > Other permissions (install apps)."
+
+    fun shouldLaunchSystemInstallerFallback(
+        status: Int,
+        statusMessage: String?,
+        hasVerifiedApkFile: Boolean,
+    ): Boolean {
+        if (!hasVerifiedApkFile) return false
+        if (status == PackageInstaller.STATUS_SUCCESS || status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+            return false
+        }
+        val lower = statusMessage.orEmpty().lowercase(Locale.US)
+        if (lower.contains("internal_error") ||
+            lower.contains("permission denied") ||
+            lower.contains("miui") ||
+            lower.contains("hyperos") ||
+            lower.contains("blocked")
+        ) {
+            return true
+        }
+        return when (status) {
+            PackageInstaller.STATUS_FAILURE,
+            PackageInstaller.STATUS_FAILURE_BLOCKED -> true
+            PackageInstaller.STATUS_FAILURE_ABORTED,
+            PackageInstaller.STATUS_FAILURE_CONFLICT,
+            PackageInstaller.STATUS_FAILURE_INVALID,
+            PackageInstaller.STATUS_FAILURE_STORAGE,
+            PackageInstaller.STATUS_FAILURE_INCOMPATIBLE -> false
+            else -> true
+        }
+    }
+
+    fun buildSystemInstallerIntent(context: Context, apkFile: File): Intent {
+        val uri = FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.fileprovider",
+            apkFile,
+        )
+        return Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    }
+
+    fun launchSystemInstaller(context: Context, apkFile: File): Result<Unit> = runCatching {
+        val intent = buildSystemInstallerIntent(context, apkFile)
+        context.startActivity(intent)
+    }
+
     fun buildUnknownAppSourcesSettingsIntent(context: Context): Intent {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Intent(
@@ -1446,4 +1497,5 @@ data class UpdateUiState(
     val comingSoonRemainingSec: Long = 0L,
     val workflowRunStatus: String? = null,
     val certWarningMessage: String? = null,
+    val systemInstallerFallbackMessage: String? = null,
 )

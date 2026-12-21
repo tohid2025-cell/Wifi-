@@ -39,8 +39,9 @@ object StepLogFormatter {
         vpnResult: Mt7601uVpnResult? = null,
         failureDiagnosticsReport: FailureDiagnosticsReport? = null,
         lastExitNotice: ExitReasonNotice? = null,
+        dongleMacState: DongleMacUiState? = null,
     ): String {
-        if (logs.isEmpty() && runAllState.failedSummary5Lines.isNullOrBlank() && sessionResult == null && vpnResult == null && failureDiagnosticsReport == null && lastExitNotice == null) return ""
+        if (logs.isEmpty() && runAllState.failedSummary5Lines.isNullOrBlank() && sessionResult == null && vpnResult == null && failureDiagnosticsReport == null && lastExitNotice == null && dongleMacState == null) return ""
 
         val runStartIdx = logs.indexOfLast {
             it.level == LogLevel.STEP && (
@@ -72,6 +73,10 @@ object StepLogFormatter {
 
         val currentRunLogs = if (logs.isEmpty()) emptyList() else logs.subList(runStartIdx, logs.size)
         val outLines = mutableListOf<String>()
+
+        if (dongleMacState != null) {
+            outLines += DongleMacManager.formatSummaryLine(dongleMacState)
+        }
 
         if (lastExitNotice != null) {
             outLines += "=== PREVIOUS EXIT REASON ==="

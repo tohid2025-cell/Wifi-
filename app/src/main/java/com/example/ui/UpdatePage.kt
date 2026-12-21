@@ -65,6 +65,7 @@ import com.example.update.UpdateCooldownStateMachine
 import com.example.update.UpdateErrorKind
 import com.example.update.UpdateUiState
 import com.example.usb.DiagnosticDomain
+import com.example.usb.ErrorCategory
 import com.example.usb.FailureDiagnosticInput
 import com.example.usb.FailureDiagnosticsEngine
 import com.example.usb.PlainErrorFormatter
@@ -79,6 +80,7 @@ fun UpdatePage(
     onToggleAutoCheck: (Boolean) -> Unit,
     onDownloadAndInstall: () -> Unit,
     onInstallDownloadedApk: () -> Unit,
+    onOpenSystemInstaller: () -> Unit = {},
     onOpenUnknownSourcesSettings: () -> Unit,
     onOpenReleasePage: () -> Unit,
     onClearUpdateCache: () -> Unit,
@@ -292,8 +294,15 @@ fun UpdatePage(
                                         val isComingSoon = updateState.updateAvailable &&
                                             (updateState.isUpdateComingSoon || !updateState.assetReady)
                                         val countdown = UpdateCooldownStateMachine.formatCountdown(updateState.comingSoonRemainingSec)
+                                        val errorCategory = when (updateState.errorKind) {
+                                            UpdateErrorKind.INSTALL_FAILED,
+                                            UpdateErrorKind.INSTALLER_PERMISSION,
+                                            UpdateErrorKind.PRECHECK_FAILED,
+                                            -> ErrorCategory.APK_INSTALL
+                                            else -> ErrorCategory.UPDATE_CHECK
+                                        }
                                         val displayStatus = when {
-                                            hasError -> PlainErrorFormatter.toPlainMessage(updateState.statusMessage)
+                                            hasError -> PlainErrorFormatter.toPlainMessage(updateState.statusMessage, errorCategory)
                                             updateState.isRateLimited -> {
                                                 val mins = GitHubRepoConfig.formatRateLimitRemainingMinutes(updateState.rateLimitResetUntilMs)
                                                 if (mins > 0L) {
@@ -325,6 +334,22 @@ fun UpdatePage(
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = Color(0xFFFFC107),
                                                 modifier = Modifier.testTag("update_page_cert_warning"),
+                                            )
+                                        }
+                                        if (!updateState.systemInstallerFallbackMessage.isNullOrBlank()) {
+                                            Text(
+                                                text = updateState.systemInstallerFallbackMessage,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = Color(0xFFFFC107),
+                                                modifier = Modifier.testTag("update_page_system_installer_message"),
+                                            )
+                                        }
+                                        if (!updateState.systemInstallerFallbackMessage.isNullOrBlank()) {
+                                            Text(
+                                                text = updateState.systemInstallerFallbackMessage,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = Color(0xFFFFC107),
+                                                modifier = Modifier.testTag("update_page_system_installer_message"),
                                             )
                                         }
                                         if (updateState.apkSizeBytes > 0L) {
@@ -469,6 +494,27 @@ fun UpdatePage(
                                             .testTag("update_page_allow_install_apps_button"),
                                     ) {
                                         Text(stringResource(R.string.action_allow_unknown_apps))
+                                    }
+                                }
+
+                                if (!updateState.systemInstallerFallbackMessage.isNullOrBlank() &&
+                                    updateState.downloadedApkPath != null
+                                ) {
+                                    OutlinedButton(
+                                        onClick = onOpenSystemInstaller,
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("update_page_open_system_installer_button"),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.SystemUpdate,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(stringResource(R.string.action_open_system_installer))
                                     }
                                 }
 

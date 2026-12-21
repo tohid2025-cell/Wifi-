@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -96,11 +97,32 @@ object StandaloneVpnController {
     private const val PREFS_NAME = "standalone_vpn_prefs"
     private const val KEY_EXPERIMENTAL_FULL_TRAFFIC = "experimental_full_traffic_enabled"
 
+    const val START_NOTICE =
+        "This stops the dongle VPN. Standalone mode uses the phone's own network (mobile data, Wi-Fi or Ethernet), not the dongle."
+    const val NO_INTERNET_MESSAGE =
+        "No internet network found. Turn on mobile data, Wi-Fi or connect Ethernet"
+
     private val _snapshot = MutableStateFlow(StandaloneVpnSnapshot())
     val snapshot: StateFlow<StandaloneVpnSnapshot> = _snapshot.asStateFlow()
 
     @Volatile
     private var activeService: StandaloneVpnService? = null
+
+    fun hasActiveUnderlyingNetwork(context: Context): Boolean {
+        val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return false
+        val active = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(active) ?: return false
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return false
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return false
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+    }
+
+    fun setPlainNotice(message: String?) {
+        _snapshot.update { it.copy(lastPlainNotice = message) }
+    }
 
     fun loadPrefs(context: Context) {
         val exp = context.applicationContext
@@ -125,8 +147,18 @@ object StandaloneVpnController {
 
     fun isActive(): Boolean = _snapshot.value.running
 
-    fun start(context: Context, experimentalFullTraffic: Boolean) {
+    fun start(context: Context, experimentalFullTraffic: Boolean): Boolean {
         val appCtx = context.applicationContext
+        if (!hasActiveUnderlyingNetwork(appCtx)) {
+            _snapshot.update {
+                it.copy(
+                    running = false,
+                    statusText = "Off",
+                    lastPlainNotice = NO_INTERNET_MESSAGE,
+                )
+            }
+            return false
+        }
         var notice: String? = null
         if (Mt7601uVpnController.isActive()) {
             Mt7601uVpnController.stopVpn(appCtx, "Switched to Standalone VPN Mode")
@@ -155,6 +187,7 @@ object StandaloneVpnController {
             putExtra(StandaloneVpnService.EXTRA_EXPERIMENTAL_FULL, experimentalFullTraffic)
         }
         ContextCompat.startForegroundService(appCtx, intent)
+        return true
     }
 
     fun stop(context: Context, plainNotice: String? = null) {
@@ -306,6 +339,18 @@ class StandaloneVpnService : VpnService() {
 
     private fun startTunnel(experimentalFullTraffic: Boolean) {
         stopTunnelInternal(null)
+        if (!StandaloneVpnController.hasActiveUnderlyingNetwork(this)) {
+            StandaloneVpnController.updateSnapshot {
+                it.copy(
+                    running = false,
+                    statusText = "Off",
+                    lastPlainNotice = StandaloneVpnController.NO_INTERNET_MESSAGE,
+                )
+            }
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
+        }
         val upstreamIp = DnsUpstreamPrefs.resolveStandaloneUpstreamIp(this)
         val mode = if (experimentalFullTraffic) {
             StandaloneVpnMode.FULL_TRAFFIC_EXPERIMENTAL
@@ -368,7 +413,13 @@ class StandaloneVpnService : VpnService() {
 
         tunInterface = pfd
         runningFlag.set(true)
-        workerPool = Executors.newFixedThreadPool(4)
+        workerPool = Executors.newFixedThreadPool(
+            4,
+            WorkerThreadSafety.makeDaemonThreadFactory(
+                baseName = "standalone-vpn-worker",
+                isShuttingDown = { !runningFlag.get() },
+            ),
+        )
 
         val perAppNote = if (experimentalFullTraffic && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             "Experimental mode active: per-app UDP byte counts use getConnectionOwnerUid (TCP relay is limited; not stable yet)."
@@ -398,6 +449,10 @@ class StandaloneVpnService : VpnService() {
             while (runningFlag.get()) {
                 val readLen = try {
                     inStream.read(buf)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    WorkerThreadSafety.logInterruptExit("standalone-vpn-reader")
+                    break
                 } catch (_: Exception) {
                     break
                 }
@@ -413,6 +468,10 @@ class StandaloneVpnService : VpnService() {
             }
         }, "standalone-vpn-reader").apply {
             isDaemon = true
+            uncaughtExceptionHandler = WorkerThreadSafety.makeWorkerExceptionHandler(
+                threadLabel = "standalone-vpn-reader",
+                isShuttingDown = { !runningFlag.get() },
+            )
             start()
         }
 

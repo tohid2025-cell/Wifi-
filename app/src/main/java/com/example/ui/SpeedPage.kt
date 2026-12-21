@@ -79,6 +79,7 @@ import com.example.ui.theme.GlassCardFill
 import com.example.ui.theme.GlassMeshBackground
 import com.example.ui.theme.GlassSurface
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.usb.ErrorCategory
 import com.example.usb.PlainErrorFormatter
 import com.example.usb.QuickConnectStatus
 import com.example.usb.SessionConnectionState
@@ -560,7 +561,7 @@ private fun DongleSpeedTestCard(
                     !telemetry.speedTestRunning &&
                     (summaryLower.contains("exception") || summaryLower.contains("failed") || summaryLower.contains("error"))
                 ) {
-                    PlainErrorFormatter.toPlainMessage(telemetry.speedTestSummary)
+                    PlainErrorFormatter.toPlainMessage(telemetry.speedTestSummary, ErrorCategory.NETWORK)
                 } else {
                     telemetry.speedTestSummary
                 }
